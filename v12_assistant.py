@@ -1,0 +1,2035 @@
+"""
+V12 Assistant — a Blender add-on for the V12 project.
+
+    The LLM thinks. Jev decides. Blender executes. Nothing is generated that cannot be edited.
+
+How a request flows (everything happens inside Blender; network calls run on a
+background thread so the UI never freezes):
+
+  1. Local LLM (Ollama)  splits the request into small steps          -> "System Two"
+  2. Jev (TypeSafe)      routes each step: subsystem -> category -> tool -> "System One"
+                         picks discrete options (shape, finish, light type, quality)
+                         checks destructive steps were explicitly asked for
+  3. Local LLM           fills numeric/name arguments for the chosen tool (JSON schema)
+  4. Python              validates and clamps every argument
+  5. Blender             runs typed, hand-written tool functions on the main thread
+
+The model never writes Python that gets executed. Every tool below is ordinary,
+reviewable code that produces normal, editable Blender data.
+"""
+
+bl_info = {
+    "name": "V12 Assistant (Local LLM + Jev)",
+    "author": "V12 project",
+    "version": (0, 1, 0),
+    "blender": (4, 2, 0),
+    "location": "3D Viewport > Sidebar (N) > V12",
+    "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
+    "category": "3D View",
+}
+
+import json
+import math
+import os
+import queue
+import socket
+import ssl
+import textwrap
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+
+import bmesh
+import bpy
+from mathutils import Matrix, Vector
+
+
+# =============================================================================
+# 1. Parameter specs
+# =============================================================================
+# kind "choice" parameters are decided by Jev (discrete options).
+# Every other kind is filled by the local LLM, then validated in Python.
+
+def P_obj(desc, optional=False):
+    return {"kind": "object", "desc": desc, "optional": optional, "default": ""}
+
+
+def P_num(desc, default, lo, hi):
+    return {"kind": "number", "desc": desc, "default": default, "min": lo, "max": hi}
+
+
+def P_int(desc, default, lo, hi):
+    return {"kind": "integer", "desc": desc, "default": default, "min": lo, "max": hi}
+
+
+def P_vec(desc, default):
+    return {"kind": "vector", "desc": desc, "default": list(default)}
+
+
+def P_color(desc, default):
+    return {"kind": "color", "desc": desc, "default": list(default)}
+
+
+def P_str(desc, default=""):
+    return {"kind": "string", "desc": desc, "default": default}
+
+
+def P_bool(desc, default):
+    return {"kind": "boolean", "desc": desc, "default": default}
+
+
+def P_choice(desc, options, default):
+    """options: {label: description}. Decided by a Jev Choice question."""
+    return {"kind": "choice", "desc": desc, "options": options, "default": default}
+
+
+# =============================================================================
+# 2. The router tree: subsystems -> categories -> tools
+# =============================================================================
+# These descriptions are what Jev reads. They carry most of the routing accuracy,
+# so each one says what it covers AND how it differs from its neighbours.
+
+UNSUPPORTED = (
+    "None of the other options fit: the step needs something this assistant has no tool "
+    "for, or it is not about Blender at all."
+)
+
+SUBSYSTEMS = {
+    "modeling": "Creating or changing geometry: adding basic shapes, moving/rotating/scaling "
+                "objects, modifiers (bevel, subdivision, mirror, array, thickness) and smooth "
+                "or flat shading. Not colors or materials.",
+    "texturing": "Surface appearance: materials, colors, metal/glass/plastic finishes, procedural "
+                 "patterns (wood, stone, bricks, checker) and UV unwrapping. Not lights.",
+    "rigging": "Skeletons: creating armatures/bones and binding a mesh to bones with automatic "
+               "weights so it can be posed.",
+    "animation": "Motion over time: keyframes on position, rotation or scale at a frame, and the "
+                 "scene's start/end frame and frame rate. Not physics simulations.",
+    "simulation": "Physics: objects that fall and collide (rigid body), cloth, collision objects, "
+                  "and fluid (liquid or smoke) domains, sources and obstacles.",
+    "rendering": "Lights, cameras, render engine and quality settings, resolution, and rendering "
+                 "an image or animation to disk.",
+    "scene": "Managing the scene as a whole: deleting objects and exporting to a file.",
+}
+
+CATEGORIES = {
+    "modeling": {
+        "primitives": "Adding a brand-new object with a basic shape (cube, sphere, cylinder, "
+                      "cone, plane, monkey).",
+        "transform": "Moving, rotating or scaling an existing object. Not adding new geometry.",
+        "modifiers": "Non-destructive geometry modifiers on an existing object: rounded/bevelled "
+                     "edges, smoothing subdivision, mirroring, repeating copies in a row, adding "
+                     "thickness.",
+        "shading": "Making an object's surface look smooth or faceted (smooth/flat shading). "
+                   "Not color or material.",
+    },
+    "texturing": {
+        "materials": "Giving an object a material: a solid color with a finish (metal, glass, "
+                     "plastic, rubber, glowing) or a procedural pattern (wood grain, stone, "
+                     "cells, bricks, checker).",
+        "uv": "UV unwrapping: flattening the surface into texture coordinates so image "
+              "textures map correctly.",
+    },
+    "rigging": {
+        "armature": "Creating a new armature / skeleton / chain of bones.",
+        "skinning": "Binding (parenting) a mesh to an existing armature with automatic weights "
+                    "so bones deform it.",
+    },
+    "animation": {
+        "keyframes": "Recording an object's position, rotation or scale at a specific frame.",
+        "timeline": "Setting the scene's start frame, end frame or frames per second.",
+    },
+    "simulation": {
+        "rigid_body": "Solid objects that fall under gravity, bounce, stack and collide, or "
+                      "static ground/obstacles for them.",
+        "cloth": "Fabric that drapes, hangs or blows: cloth, flags, curtains, tablecloths.",
+        "collision": "Making an object a collision obstacle that cloth or particles bump into.",
+        "fluid": "Liquid or smoke/fire simulation (Mantaflow): the container domain, the "
+                 "source that emits fluid, and obstacles inside the fluid.",
+    },
+    "rendering": {
+        "lighting": "Adding a light: sun, point bulb, area softbox or spotlight.",
+        "camera": "Adding or aiming a camera.",
+        "settings": "Render engine, quality/samples and output resolution.",
+        "output": "Actually rendering: the current frame or the whole animation to image files.",
+    },
+    "scene": {
+        "delete": "Deleting / removing an object from the scene.",
+        "export": "Exporting the scene or an object to a glTF/GLB file for other software.",
+    },
+}
+
+TOOLS = {}
+
+
+def tool(name, subsystem, category, description, params=None, destructive=None,
+         confirm=None, creates=False):
+    """Register a typed tool.
+
+    destructive: phrase for a Jev Noul check ("delete an object"); the step is blocked
+                 unless the request clearly asked for it, and always needs approval.
+    confirm:     reason the step always needs approval (e.g. writes files, long render).
+    creates:     the tool creates a new object (its `name` arg can be referenced later).
+    """
+    assert category in CATEGORIES[subsystem], (subsystem, category)
+
+    def deco(fn):
+        TOOLS[name] = {
+            "name": name, "subsystem": subsystem, "category": category,
+            "description": description, "params": params or {}, "fn": fn,
+            "destructive": destructive, "confirm": confirm, "creates": creates,
+        }
+        return fn
+    return deco
+
+
+class ToolError(Exception):
+    """Raised by tools for expected, user-readable failures."""
+
+
+# =============================================================================
+# 3. bpy helpers (main thread only)
+# =============================================================================
+
+def _scene():
+    return bpy.context.scene
+
+
+def _view_layer():
+    return bpy.context.view_layer
+
+
+def _collection():
+    try:
+        return bpy.context.view_layer.active_layer_collection.collection
+    except Exception:
+        return bpy.context.scene.collection
+
+
+def _link(obj):
+    _collection().objects.link(obj)
+
+
+def _select_only(*objs, active=None):
+    vl = _view_layer()
+    for o in vl.objects:
+        try:
+            o.select_set(False)
+        except RuntimeError:
+            pass
+    for o in objs:
+        try:
+            o.select_set(True)
+        except RuntimeError:
+            pass
+    vl.objects.active = active or (objs[0] if objs else None)
+
+
+def _override(active=None, selected=None):
+    """Context override so operators work from timers and background mode."""
+    kw = {}
+    wm = bpy.context.window_manager
+    win = bpy.context.window or (wm.windows[0] if wm and len(wm.windows) else None)
+    if win is not None:
+        kw["window"] = win
+        area = next((a for a in win.screen.areas if a.type == 'VIEW_3D'), None)
+        if area is not None:
+            kw["area"] = area
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            if region is not None:
+                kw["region"] = region
+    if active is not None:
+        kw["active_object"] = active
+        kw["object"] = active
+    if selected is not None:
+        kw["selected_objects"] = list(selected)
+        kw["selected_editable_objects"] = list(selected)
+    return bpy.context.temp_override(**kw)
+
+
+def ensure_object_mode():
+    """Data-API edits are lost in Edit/Sculpt/Pose mode, so always start in Object mode."""
+    if bpy.context.mode == 'OBJECT':
+        return
+    obj = _view_layer().objects.active
+    if obj is not None:
+        with _override(active=obj, selected=[obj]):
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def _require_mesh(obj):
+    if obj.type != 'MESH':
+        raise ToolError(f"'{obj.name}' is a {obj.type.lower()}, not a mesh")
+
+
+def _world_bbox(obj):
+    _view_layer().update()  # matrix_world is stale right after setting location
+    pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    return lo, hi
+
+
+def _aim_at(obj, target_point):
+    direction = Vector(target_point) - obj.location
+    if direction.length > 1e-6:
+        obj.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
+
+
+def _track_to(obj, target):
+    con = obj.constraints.new('TRACK_TO')
+    con.target = target
+    con.track_axis = 'TRACK_NEGATIVE_Z'
+    con.up_axis = 'UP_Y'
+
+
+def _require_saved_for_relative(path):
+    if path.startswith("//") and not bpy.data.is_saved:
+        raise ToolError("Save the .blend file first (this path is relative to it), "
+                        "or give a full folder path")
+
+
+# =============================================================================
+# 4. Tools — MODELING
+# =============================================================================
+
+SHAPES = {
+    "cube": "A box with six square faces: crates, boxes, buildings, dice.",
+    "uv_sphere": "A smooth round ball built from rings: balls, planets, eyes.",
+    "ico_sphere": "A round ball made of even triangles: rocks, low-poly spheres, geodesic domes.",
+    "cylinder": "A tube with flat round caps: cans, pillars, wheels, pipes.",
+    "cone": "A round base narrowing to a point: cones, spikes, roofs, funnels.",
+    "plane": "A single flat square: floor, ground, wall, table top, sheet of cloth.",
+    "monkey": "Suzanne, Blender's monkey head test model.",
+}
+
+
+@tool("add_primitive", "modeling", "primitives",
+      "Create a new basic mesh shape as editable geometry with UVs.",
+      params={
+          "shape": P_choice("which basic shape to create", SHAPES, "cube"),
+          "name": P_str("name for the new object (empty = use the shape name)"),
+          "size": P_num("overall size in meters (edge length or diameter)", 2.0, 0.001, 1000.0),
+          "location": P_vec("position [x, y, z] in meters", (0, 0, 0)),
+      }, creates=True)
+def t_add_primitive(a, st):
+    shape, s = a["shape"], a["size"]
+    name = a["name"].strip() or shape.replace("_", " ").title().replace(" ", "")
+    bm = bmesh.new()
+    try:
+        bm.loops.layers.uv.new("UVMap")
+        if shape == "cube":
+            bmesh.ops.create_cube(bm, size=s, calc_uvs=True)
+        elif shape == "uv_sphere":
+            bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=s / 2, calc_uvs=True)
+        elif shape == "ico_sphere":
+            bmesh.ops.create_icosphere(bm, subdivisions=3, radius=s / 2, calc_uvs=True)
+        elif shape in ("cylinder", "cone"):
+            bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=32,
+                                  radius1=s / 2, radius2=s / 2 if shape == "cylinder" else 0.0,
+                                  depth=s, calc_uvs=True)
+        elif shape == "plane":
+            bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=s / 2, calc_uvs=True)
+        elif shape == "monkey":
+            bmesh.ops.create_monkey(bm, matrix=Matrix.Scale(s / 2, 4), calc_uvs=True)
+        else:
+            raise ToolError(f"Unknown shape '{shape}'")
+        me = bpy.data.meshes.new(name)
+        bm.to_mesh(me)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new(name, me)
+    _link(obj)
+    obj.location = a["location"]
+    _select_only(obj)
+    return f"Created {shape.replace('_', ' ')} '{obj.name}' ({s:g} m)", obj
+
+
+@tool("move_object", "modeling", "transform",
+      "Move an existing object to a position, or by an offset. Not rotation or scale.",
+      params={
+          "object": P_obj("object to move"),
+          "location": P_vec("target position, or offset if relative, in meters", (0, 0, 0)),
+          "relative": P_bool("true = move BY this offset, false = move TO this position", False),
+      })
+def t_move(a, st):
+    obj = a["object"]
+    v = Vector(a["location"])
+    obj.location = obj.location + v if a["relative"] else v
+    return f"Moved '{obj.name}' to {tuple(round(x, 3) for x in obj.location)}", obj
+
+
+@tool("rotate_object", "modeling", "transform",
+      "Rotate an existing object (degrees around X, Y, Z). Not moving or scaling.",
+      params={
+          "object": P_obj("object to rotate"),
+          "rotation_degrees": P_vec("rotation [x, y, z] in degrees", (0, 0, 0)),
+          "relative": P_bool("true = rotate BY this amount, false = set this rotation", True),
+      })
+def t_rotate(a, st):
+    obj = a["object"]
+    obj.rotation_mode = 'XYZ'
+    r = Vector([math.radians(d) for d in a["rotation_degrees"]])
+    obj.rotation_euler = (Vector(obj.rotation_euler) + r) if a["relative"] else r
+    deg = tuple(round(math.degrees(x), 1) for x in obj.rotation_euler)
+    return f"Rotated '{obj.name}' to {deg} degrees", obj
+
+
+@tool("scale_object", "modeling", "transform",
+      "Scale (resize) an existing object by factors on X, Y, Z. Not moving or rotating.",
+      params={
+          "object": P_obj("object to scale"),
+          "scale": P_vec("scale factors [x, y, z]; [2,2,2] doubles the size", (1, 1, 1)),
+          "relative": P_bool("true = multiply current scale, false = set scale exactly", True),
+      })
+def t_scale(a, st):
+    obj = a["object"]
+    f = Vector([max(1e-4, x) for x in a["scale"]])
+    obj.scale = Vector(x * y for x, y in zip(obj.scale, f)) if a["relative"] else f
+    return f"Scaled '{obj.name}' to {tuple(round(x, 3) for x in obj.scale)}", obj
+
+
+@tool("add_bevel", "modeling", "modifiers",
+      "Round off / chamfer the sharp edges of a mesh (Bevel modifier). Not smoothing the "
+      "whole surface.",
+      params={
+          "object": P_obj("mesh to bevel"),
+          "width": P_num("bevel width in meters", 0.02, 0.0001, 10.0),
+          "segments": P_int("number of segments (1 = flat chamfer, 3+ = rounded)", 3, 1, 32),
+      })
+def t_bevel(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    m = obj.modifiers.new("Bevel", 'BEVEL')
+    m.width = a["width"]
+    m.segments = a["segments"]
+    m.limit_method = 'ANGLE'
+    return f"Bevel on '{obj.name}' (width {a['width']:g} m, {a['segments']} segments)", obj
+
+
+@tool("add_subdivision", "modeling", "modifiers",
+      "Smooth the whole shape by subdividing it into more, rounder faces (Subdivision "
+      "Surface). Not edge-only rounding.",
+      params={
+          "object": P_obj("mesh to subdivide"),
+          "levels": P_int("subdivision levels (each level x4 faces)", 2, 1, 5),
+      })
+def t_subsurf(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    m = obj.modifiers.new("Subdivision", 'SUBSURF')
+    m.levels = a["levels"]
+    m.render_levels = a["levels"]
+    return f"Subdivision level {a['levels']} on '{obj.name}'", obj
+
+
+@tool("add_mirror", "modeling", "modifiers",
+      "Make the mesh symmetric by mirroring it across an axis (Mirror modifier).",
+      params={
+          "object": P_obj("mesh to mirror"),
+          "axis": P_choice("axis to mirror across", {
+              "x": "Left/right symmetry (across the X axis).",
+              "y": "Front/back symmetry (across the Y axis).",
+              "z": "Top/bottom symmetry (across the Z axis).",
+          }, "x"),
+      })
+def t_mirror(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    m = obj.modifiers.new("Mirror", 'MIRROR')
+    m.use_axis = [a["axis"] == ax for ax in "xyz"]
+    return f"Mirror across {a['axis'].upper()} on '{obj.name}'", obj
+
+
+@tool("add_array", "modeling", "modifiers",
+      "Repeat the object as a row or grid of copies (Array modifier): fences, stairs, chains.",
+      params={
+          "object": P_obj("mesh to repeat"),
+          "count": P_int("number of copies including the original", 3, 2, 1000),
+          "relative_offset": P_vec("offset between copies as multiples of object size, "
+                                   "e.g. [1,0,0] = side by side along X", (1, 0, 0)),
+      })
+def t_array(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    m = obj.modifiers.new("Array", 'ARRAY')
+    m.count = a["count"]
+    m.use_relative_offset = True
+    m.relative_offset_displace = a["relative_offset"]
+    return f"Array of {a['count']} on '{obj.name}'", obj
+
+
+@tool("add_solidify", "modeling", "modifiers",
+      "Give a thin surface real thickness (Solidify modifier): walls, sheets, shells.",
+      params={
+          "object": P_obj("mesh to thicken"),
+          "thickness": P_num("thickness in meters", 0.05, 0.0001, 100.0),
+      })
+def t_solidify(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    m = obj.modifiers.new("Solidify", 'SOLIDIFY')
+    m.thickness = a["thickness"]
+    return f"Solidify {a['thickness']:g} m on '{obj.name}'", obj
+
+
+@tool("set_shading", "modeling", "shading",
+      "Make a mesh's faces render smooth (soft) or flat (faceted). Does not change geometry.",
+      params={
+          "object": P_obj("mesh to shade"),
+          "smooth": P_bool("true = smooth shading, false = flat shading", True),
+      })
+def t_shading(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    me = obj.data
+    if a["smooth"] and hasattr(me, "shade_smooth"):
+        me.shade_smooth()
+    elif not a["smooth"] and hasattr(me, "shade_flat"):
+        me.shade_flat()
+    else:
+        me.polygons.foreach_set("use_smooth", [a["smooth"]] * len(me.polygons))
+        me.update()
+    return f"{'Smooth' if a['smooth'] else 'Flat'} shading on '{obj.name}'", obj
+
+
+# =============================================================================
+# 5. Tools — TEXTURING
+# =============================================================================
+
+FINISHES = {
+    "matte": "Non-shiny, diffuse surface: chalk, unpolished paint, clay, paper, concrete.",
+    "glossy": "Shiny non-metal: glossy plastic, lacquer, ceramic glaze, car paint clear coat.",
+    "polished_metal": "Mirror-like metal: chrome, polished steel, gold or silver jewelry.",
+    "brushed_metal": "Satin/brushed or worn metal: brushed aluminium, steel, iron, copper.",
+    "glass": "Transparent and refractive: glass, water, ice, clear plastic.",
+    "rubber": "Very rough soft surface: rubber, felt, foam, fabric.",
+    "emissive": "Glows and emits light: neon tube, lamp shade, screen, lava.",
+}
+
+_FINISH_VALUES = {
+    "matte": dict(metallic=0.0, roughness=0.8),
+    "glossy": dict(metallic=0.0, roughness=0.15),
+    "polished_metal": dict(metallic=1.0, roughness=0.08),
+    "brushed_metal": dict(metallic=1.0, roughness=0.35),
+    "glass": dict(metallic=0.0, roughness=0.0, transmission=1.0, ior=1.45),
+    "rubber": dict(metallic=0.0, roughness=0.95),
+    "emissive": dict(metallic=0.0, roughness=0.5, emission=5.0),
+}
+
+
+def _set_input(node, names, value):
+    for n in names:
+        if n in node.inputs:
+            node.inputs[n].default_value = value
+            return True
+    return False
+
+
+def _new_material(name):
+    mat = bpy.data.materials.new(name)
+    try:
+        if not mat.use_nodes:
+            mat.use_nodes = True
+    except Exception:
+        pass  # Blender 5+: node materials are always on
+    bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    if bsdf is None:
+        raise ToolError("Could not find a Principled BSDF node in the new material")
+    return mat, bsdf
+
+
+def _apply_finish(bsdf, finish, rgb):
+    v = _FINISH_VALUES[finish]
+    _set_input(bsdf, ["Base Color"], (*rgb, 1.0))
+    _set_input(bsdf, ["Metallic"], v["metallic"])
+    _set_input(bsdf, ["Roughness"], v["roughness"])
+    if "transmission" in v:
+        _set_input(bsdf, ["Transmission Weight", "Transmission"], v["transmission"])
+        _set_input(bsdf, ["IOR"], v["ior"])
+    if "emission" in v:
+        _set_input(bsdf, ["Emission Color", "Emission"], (*rgb, 1.0))
+        _set_input(bsdf, ["Emission Strength"], v["emission"])
+
+
+def _assign_material(obj, mat):
+    if not hasattr(obj.data, "materials"):
+        raise ToolError(f"'{obj.name}' ({obj.type.lower()}) can't hold materials")
+    if len(obj.data.materials):
+        obj.data.materials[0] = mat
+    else:
+        obj.data.materials.append(mat)
+
+
+@tool("set_material", "texturing", "materials",
+      "Give an object a single solid color with a surface finish (metal, glass, plastic, "
+      "rubber, glowing). Not a pattern.",
+      params={
+          "object": P_obj("object to color"),
+          "color": P_color("base color [r, g, b], each 0-1", (0.8, 0.8, 0.8)),
+          "finish": P_choice("which surface finish best matches the request", FINISHES, "matte"),
+      })
+def t_set_material(a, st):
+    obj = a["object"]
+    mat, bsdf = _new_material(f"{obj.name}_{a['finish']}")
+    _apply_finish(bsdf, a["finish"], a["color"])
+    _assign_material(obj, mat)
+    return f"Material '{mat.name}' on '{obj.name}'", obj
+
+
+PATTERNS = {
+    "noise": "Cloudy organic variation: stone, dirt, rust, marble-like blotches, terrain.",
+    "voronoi": "Cells and scales: lizard skin, cracked mud, cobblestones, foam.",
+    "wave": "Bands or rings: wood grain, stripes, sand ripples.",
+    "checker": "A checkerboard of alternating squares.",
+    "bricks": "Rows of offset bricks or tiles with mortar.",
+}
+_PATTERN_NODES = {
+    "noise": ("ShaderNodeTexNoise", "Fac"),
+    "voronoi": ("ShaderNodeTexVoronoi", "Distance"),
+    "wave": ("ShaderNodeTexWave", "Fac"),
+    "checker": ("ShaderNodeTexChecker", "Fac"),
+    "bricks": ("ShaderNodeTexBrick", "Fac"),
+}
+
+
+@tool("set_procedural_material", "texturing", "materials",
+      "Give an object a procedural two-color pattern (wood grain, stone, cells, bricks, "
+      "checker) built from shader nodes. Not a single solid color.",
+      params={
+          "object": P_obj("object to texture"),
+          "pattern": P_choice("which pattern best matches the request", PATTERNS, "noise"),
+          "color_a": P_color("first pattern color [r, g, b], 0-1", (0.15, 0.1, 0.07)),
+          "color_b": P_color("second pattern color [r, g, b], 0-1", (0.6, 0.45, 0.3)),
+          "scale": P_num("pattern scale (bigger = smaller, denser detail)", 5.0, 0.01, 1000.0),
+          "finish": P_choice("which surface finish best matches the request", FINISHES, "matte"),
+      })
+def t_procedural(a, st):
+    obj = a["object"]
+    mat, bsdf = _new_material(f"{obj.name}_{a['pattern']}")
+    _apply_finish(bsdf, a["finish"], a["color_a"])
+    nt = mat.node_tree
+    node_type, out_name = _PATTERN_NODES[a["pattern"]]
+    tex = nt.nodes.new(node_type)
+    tex.location = (bsdf.location.x - 600, bsdf.location.y)
+    _set_input(tex, ["Scale"], a["scale"])
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.location = (bsdf.location.x - 320, bsdf.location.y)
+    ramp.color_ramp.elements[0].color = (*a["color_a"], 1.0)
+    ramp.color_ramp.elements[1].color = (*a["color_b"], 1.0)
+    nt.links.new(tex.outputs[out_name], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    _assign_material(obj, mat)
+    return f"Procedural {a['pattern']} material '{mat.name}' on '{obj.name}'", obj
+
+
+@tool("uv_smart_project", "texturing", "uv",
+      "Automatically UV-unwrap a mesh (Smart UV Project) so image textures map onto it.",
+      params={
+          "object": P_obj("mesh to unwrap"),
+          "angle_limit": P_num("angle in degrees above which faces are split into islands",
+                               66.0, 1.0, 89.0),
+          "island_margin": P_num("gap between UV islands (0-1)", 0.02, 0.0, 0.5),
+      })
+def t_uv(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    _select_only(obj)
+    with _override(active=obj, selected=[obj]):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.uv.smart_project(angle_limit=math.radians(a["angle_limit"]),
+                                     island_margin=a["island_margin"])
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+    return f"Smart UV unwrap on '{obj.name}'", obj
+
+
+# =============================================================================
+# 6. Tools — RIGGING
+# =============================================================================
+
+@tool("add_bone_chain", "rigging", "armature",
+      "Create a new armature with a vertical chain of connected bones, fitted to a mesh's "
+      "height if one is given.",
+      params={
+          "object": P_obj("mesh to fit the bones to (optional)", optional=True),
+          "bones": P_int("number of bones in the chain", 3, 1, 64),
+          "name": P_str("name for the new armature", "Armature"),
+      }, creates=True)
+def t_bone_chain(a, st):
+    target, n = a["object"], a["bones"]
+    if target is not None:
+        lo, hi = _world_bbox(target)
+        cx, cy, z0, height = (lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z, max(hi.z - lo.z, 0.01)
+    else:
+        cx, cy, z0, height = 0.0, 0.0, 0.0, 2.0
+    name = a["name"].strip() or "Armature"
+    arm = bpy.data.armatures.new(name)
+    obj = bpy.data.objects.new(name, arm)
+    _link(obj)
+    _select_only(obj)
+    with _override(active=obj, selected=[obj]):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            prev, step = None, height / n
+            for i in range(n):
+                b = arm.edit_bones.new(f"Bone.{i:03d}")
+                b.head = (cx, cy, z0 + i * step)
+                b.tail = (cx, cy, z0 + (i + 1) * step)
+                if prev is not None:
+                    b.parent = prev
+                    b.use_connect = True
+                prev = b
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+    obj.show_in_front = True
+    return f"Armature '{obj.name}' with {n} bones", obj
+
+
+@tool("bind_to_armature", "rigging", "skinning",
+      "Parent a mesh to an armature with automatic weights so the bones deform it.",
+      params={
+          "object": P_obj("mesh to bind"),
+          "armature": P_obj("armature object to bind to"),
+      })
+def t_bind(a, st):
+    mesh, arm = a["object"], a["armature"]
+    _require_mesh(mesh)
+    if arm.type != 'ARMATURE':
+        raise ToolError(f"'{arm.name}' is not an armature")
+    _select_only(mesh, arm, active=arm)
+    with _override(active=arm, selected=[mesh, arm]):
+        bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+    if mesh.parent != arm:
+        raise ToolError("Blender could not bind the mesh (check the console)")
+    groups = len(mesh.vertex_groups)
+    note = "" if groups else " — warning: no weights were created (bone heat failed)"
+    return f"Bound '{mesh.name}' to '{arm.name}' ({groups} vertex groups){note}", mesh
+
+
+# =============================================================================
+# 7. Tools — ANIMATION
+# =============================================================================
+
+@tool("keyframe_transform", "animation", "keyframes",
+      "Set an object's position, rotation or scale at a frame and record a keyframe.",
+      params={
+          "object": P_obj("object to animate"),
+          "frame": P_int("frame number", 1, -100000, 100000),
+          "channel": P_choice("which property is being animated", {
+              "location": "Position / moving the object.",
+              "rotation": "Rotation / turning or spinning the object.",
+              "scale": "Size / growing or shrinking the object.",
+          }, "location"),
+          "value": P_vec("value at that frame: meters for location, degrees for rotation, "
+                         "factors for scale", (0, 0, 0)),
+      })
+def t_keyframe(a, st):
+    obj, ch, v = a["object"], a["channel"], a["value"]
+    if ch == "location":
+        obj.location = v
+        path = "location"
+    elif ch == "rotation":
+        obj.rotation_mode = 'XYZ'
+        obj.rotation_euler = [math.radians(x) for x in v]
+        path = "rotation_euler"
+    else:
+        obj.scale = [max(1e-4, x) for x in v]
+        path = "scale"
+    obj.keyframe_insert(data_path=path, frame=a["frame"])
+    return f"Keyframed {ch} of '{obj.name}' at frame {a['frame']}", obj
+
+
+@tool("set_frame_range", "animation", "timeline",
+      "Set the scene's start frame, end frame and frames per second.",
+      params={
+          "start": P_int("first frame", 1, 0, 1000000),
+          "end": P_int("last frame", 250, 1, 1000000),
+          "fps": P_int("frames per second (0 = keep current)", 0, 0, 240),
+      })
+def t_frame_range(a, st):
+    sc = _scene()
+    if a["end"] < a["start"]:
+        raise ToolError("End frame is before start frame")
+    sc.frame_start, sc.frame_end = a["start"], a["end"]
+    if a["fps"]:
+        sc.render.fps = a["fps"]
+    return f"Frames {a['start']}-{a['end']} at {sc.render.fps} fps", None
+
+
+# =============================================================================
+# 8. Tools — SIMULATION
+# =============================================================================
+
+@tool("add_rigid_body", "simulation", "rigid_body",
+      "Make an object a rigid body: active objects fall and collide, passive objects are "
+      "static floors or obstacles for them.",
+      params={
+          "object": P_obj("object to make physical"),
+          "body_type": P_choice("does the object move or stay still", {
+              "active": "Moves: falls under gravity, gets knocked around.",
+              "passive": "Stays still: floor, ground, wall, table that others hit.",
+          }, "active"),
+          "shape": P_choice("collision shape that best fits the object", {
+              "convex_hull": "General solid objects; fast and stable. Good default.",
+              "box": "Boxy objects: crates, bricks, books.",
+              "sphere": "Balls and round objects that should roll.",
+              "mesh": "Exact shape incl. holes and concave parts: floors, bowls. Slower.",
+          }, "convex_hull"),
+          "mass": P_num("mass in kg (active bodies only)", 1.0, 0.001, 100000.0),
+      })
+def t_rigid(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    sc = _scene()
+    if sc.rigidbody_world is None:
+        with _override():
+            bpy.ops.rigidbody.world_add()
+    rb_type = a["body_type"].upper()
+    if obj.rigid_body is None:
+        _select_only(obj)
+        with _override(active=obj, selected=[obj]):
+            bpy.ops.rigidbody.object_add(type=rb_type)
+    rb = obj.rigid_body
+    if rb is None:
+        raise ToolError("Blender could not add a rigid body")
+    rb.type = rb_type
+    rb.collision_shape = a["shape"].upper()
+    rb.mass = a["mass"]
+    return f"Rigid body ({a['body_type']}, {a['shape']}) on '{obj.name}'", obj
+
+
+_CLOTH = {
+    "cotton": dict(mass=0.3, tension=15, compression=15, shear=15, bending=0.5),
+    "silk": dict(mass=0.15, tension=5, compression=5, shear=5, bending=0.05),
+    "denim": dict(mass=1.0, tension=40, compression=40, shear=40, bending=10),
+    "leather": dict(mass=0.4, tension=80, compression=80, shear=80, bending=150),
+    "rubber": dict(mass=3.0, tension=15, compression=15, shear=15, bending=25),
+}
+
+
+@tool("add_cloth", "simulation", "cloth",
+      "Make a mesh simulate as cloth that drapes and folds.",
+      params={
+          "object": P_obj("mesh to turn into cloth"),
+          "fabric": P_choice("which fabric behaviour fits best", {
+              "cotton": "Everyday fabric: t-shirts, sheets, tablecloths, flags.",
+              "silk": "Very light, flowing, thin fabric: silk, chiffon, curtains.",
+              "denim": "Heavy stiff fabric: jeans, canvas, heavy drapes.",
+              "leather": "Thick, stiff material that resists bending.",
+              "rubber": "Stretchy, heavy, bouncy material.",
+          }, "cotton"),
+          "quality": P_int("simulation quality steps (higher = more accurate, slower)", 5, 1, 80),
+      })
+def t_cloth(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    m = obj.modifiers.new("Cloth", 'CLOTH')
+    s, p = m.settings, _CLOTH[a["fabric"]]
+    s.quality = a["quality"]
+    s.mass = p["mass"]
+    s.tension_stiffness = p["tension"]
+    s.compression_stiffness = p["compression"]
+    s.shear_stiffness = p["shear"]
+    s.bending_stiffness = p["bending"]
+    msg = f"Cloth ({a['fabric']}) on '{obj.name}'"
+    has_subdiv = any(md.type in ('SUBSURF', 'MULTIRES') for md in obj.modifiers)
+    if len(obj.data.vertices) < 100 and not has_subdiv:
+        msg += " — tip: subdivide it first, cloth needs many vertices to fold"
+    return msg, obj
+
+
+@tool("add_collision", "simulation", "collision",
+      "Make an object a collision obstacle for cloth and particles.",
+      params={"object": P_obj("object that cloth should collide with")})
+def t_collision(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    if not any(m.type == 'COLLISION' for m in obj.modifiers):
+        obj.modifiers.new("Collision", 'COLLISION')
+    return f"Collision on '{obj.name}'", obj
+
+
+def _fluid_domains():
+    return [o for o in _scene().objects
+            if any(m.type == 'FLUID' and m.fluid_type == 'DOMAIN' for m in o.modifiers)]
+
+
+@tool("fluid_domain", "simulation", "fluid",
+      "Make an object (usually a big box) the container domain where a liquid or smoke "
+      "simulation happens.",
+      params={
+          "object": P_obj("object that becomes the domain (usually a large box)"),
+          "domain_type": P_choice("what the domain simulates", {
+              "liquid": "Water, juice, honey, splashes, pouring.",
+              "gas": "Smoke, fire, steam, mist.",
+          }, "liquid"),
+          "resolution": P_int("resolution divisions (32 preview, 64 default, 128+ final)",
+                              64, 16, 512),
+      })
+def t_fluid_domain(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    m = obj.modifiers.new("Fluid", 'FLUID')
+    m.fluid_type = 'DOMAIN'
+    ds = m.domain_settings
+    ds.domain_type = 'LIQUID' if a["domain_type"] == "liquid" else 'GAS'
+    ds.resolution_max = a["resolution"]
+    if a["domain_type"] == "liquid":
+        ds.use_mesh = True
+    obj.display_type = 'WIRE'
+    return (f"Fluid domain ({a['domain_type']}, res {a['resolution']}) on '{obj.name}'. "
+            "Bake it from Physics properties when ready."), obj
+
+
+@tool("fluid_flow", "simulation", "fluid",
+      "Make an object a fluid source that emits liquid, smoke or fire inside a domain "
+      "(or a drain that removes it).",
+      params={
+          "object": P_obj("object that emits the fluid"),
+          "flow_type": P_choice("what it emits", {
+              "liquid": "Liquid: water, paint, juice.",
+              "smoke": "Smoke only.",
+              "fire": "Fire only.",
+              "smoke_and_fire": "Both smoke and fire.",
+          }, "liquid"),
+          "behavior": P_choice("how it emits", {
+              "inflow": "Keeps emitting every frame: tap, hose, fountain, chimney.",
+              "geometry": "Its volume turns into fluid once at the start: a blob or "
+                          "falling block of water.",
+              "outflow": "Removes fluid: a drain or sink hole.",
+          }, "inflow"),
+      })
+def t_fluid_flow(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    domains = _fluid_domains()
+    if not domains:
+        raise ToolError("No fluid domain in the scene yet — make a domain first "
+                        "(e.g. 'make the big box a liquid domain')")
+    m = obj.modifiers.new("Fluid", 'FLUID')
+    m.fluid_type = 'FLOW'
+    fs = m.flow_settings
+    fs.flow_type = {"liquid": 'LIQUID', "smoke": 'SMOKE', "fire": 'FIRE',
+                    "smoke_and_fire": 'BOTH'}[a["flow_type"]]
+    fs.flow_behavior = a["behavior"].upper()
+    fs.flow_source = 'MESH'
+    lo, hi = _world_bbox(obj)
+    inside = any(all(dlo[i] <= lo[i] and hi[i] <= dhi[i] for i in range(3))
+                 for dlo, dhi in (_world_bbox(d) for d in domains))
+    msg = f"Fluid {a['behavior']} ({a['flow_type']}) on '{obj.name}'"
+    if not inside:
+        msg += " — warning: it isn't fully inside a domain, so it may emit nothing"
+    return msg, obj
+
+
+@tool("fluid_effector", "simulation", "fluid",
+      "Make an object an obstacle that fluid flows around (or a guide that pushes it).",
+      params={
+          "object": P_obj("obstacle object"),
+          "effector": P_choice("effector kind", {
+              "collision": "A solid obstacle the fluid hits and flows around.",
+              "guide": "Invisibly pushes/steers the fluid with its motion.",
+          }, "collision"),
+      })
+def t_fluid_effector(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    m = obj.modifiers.new("Fluid", 'FLUID')
+    m.fluid_type = 'EFFECTOR'
+    m.effector_settings.effector_type = a["effector"].upper()
+    return f"Fluid {a['effector']} effector on '{obj.name}'", obj
+
+
+# =============================================================================
+# 9. Tools — RENDERING
+# =============================================================================
+
+_LIGHTS = {"sun": ('SUN', 3.0), "point": ('POINT', 1000.0),
+           "area": ('AREA', 500.0), "spot": ('SPOT', 1000.0)}
+
+
+@tool("add_light", "rendering", "lighting",
+      "Add a light (sun, point bulb, area softbox or spotlight), aimed at an object or the "
+      "scene center.",
+      params={
+          "light_type": P_choice("which kind of light", {
+              "sun": "Daylight: distant parallel light, direction matters, position doesn't.",
+              "point": "A bare bulb or candle radiating in all directions.",
+              "area": "Soft studio panel or softbox; soft shadows.",
+              "spot": "A cone of light: stage spotlight, flashlight, desk lamp.",
+          }, "area"),
+          "name": P_str("name for the light", "Light"),
+          "location": P_vec("position [x, y, z] in meters", (4, -4, 5)),
+          "energy": P_num("power in watts (sun: strength); -1 = sensible default",
+                          -1.0, -1.0, 1000000.0),
+          "color": P_color("light color [r, g, b], 0-1", (1, 1, 1)),
+          "target": P_obj("object to aim at (optional)", optional=True),
+      }, creates=True)
+def t_light(a, st):
+    ltype, default_energy = _LIGHTS[a["light_type"]]
+    name = a["name"].strip() or "Light"
+    data = bpy.data.lights.new(name, ltype)
+    data.energy = default_energy if a["energy"] < 0 else a["energy"]
+    data.color = a["color"]
+    obj = bpy.data.objects.new(name, data)
+    _link(obj)
+    obj.location = a["location"]
+    if a["target"] is not None:
+        _track_to(obj, a["target"])
+    else:
+        _aim_at(obj, (0, 0, 0))
+    _select_only(obj)
+    power = f"strength {data.energy:g}" if ltype == 'SUN' else f"{data.energy:g} W"
+    return f"{a['light_type'].title()} light '{obj.name}' ({power})", obj
+
+
+@tool("add_camera", "rendering", "camera",
+      "Add a camera aimed at an object (or the scene center) and optionally make it the "
+      "active render camera.",
+      params={
+          "name": P_str("name for the camera", "Camera"),
+          "location": P_vec("position [x, y, z] in meters", (7, -7, 5)),
+          "target": P_obj("object to aim at and follow (optional)", optional=True),
+          "focal_length": P_num("lens in mm (24 wide, 50 normal, 85+ telephoto)",
+                                50.0, 5.0, 500.0),
+          "make_active": P_bool("use this camera for rendering", True),
+      }, creates=True)
+def t_camera(a, st):
+    name = a["name"].strip() or "Camera"
+    data = bpy.data.cameras.new(name)
+    data.lens = a["focal_length"]
+    obj = bpy.data.objects.new(name, data)
+    _link(obj)
+    obj.location = a["location"]
+    if a["target"] is not None:
+        _track_to(obj, a["target"])
+    else:
+        _aim_at(obj, (0, 0, 0))
+    if a["make_active"]:
+        _scene().camera = obj
+    _select_only(obj)
+    return f"Camera '{obj.name}' ({a['focal_length']:g} mm)", obj
+
+
+def _set_engine(sc, kind):
+    candidates = ["CYCLES"] if kind == "cycles" else ["BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"]
+    for c in candidates:
+        try:
+            sc.render.engine = c
+            return c
+        except TypeError:
+            continue
+    raise ToolError(f"Render engine {kind} not available")
+
+
+@tool("render_settings", "rendering", "settings",
+      "Set the render engine, quality/samples and resolution from a quality preset.",
+      params={
+          "quality": P_choice("what the render is for", {
+              "preview": "Quick look / test / draft: fast real-time EEVEE at half resolution.",
+              "work_in_progress": "Reviewing lighting and materials: Cycles at 128 samples "
+                                  "with denoising.",
+              "final": "Final, high-quality, production or portfolio output: Cycles at "
+                       "1024 samples with denoising.",
+          }, "work_in_progress"),
+          "resolution_x": P_int("width in pixels", 1920, 16, 16384),
+          "resolution_y": P_int("height in pixels", 1080, 16, 16384),
+      })
+def t_render_settings(a, st):
+    sc, q = _scene(), a["quality"]
+    sc.render.resolution_x, sc.render.resolution_y = a["resolution_x"], a["resolution_y"]
+    if q == "preview":
+        engine = _set_engine(sc, "eevee")
+        try:
+            sc.eevee.taa_render_samples = 16
+        except Exception:
+            pass
+        sc.render.resolution_percentage = 50
+    else:
+        engine = _set_engine(sc, "cycles")
+        sc.cycles.samples = 128 if q == "work_in_progress" else 1024
+        sc.cycles.use_denoising = True
+        sc.cycles.use_adaptive_sampling = True
+        sc.cycles.adaptive_threshold = 0.05 if q == "work_in_progress" else 0.01
+        sc.render.resolution_percentage = 100
+        try:
+            if bpy.context.preferences.addons["cycles"].preferences.has_active_device():
+                sc.cycles.device = 'GPU'
+        except Exception:
+            pass
+    return (f"{q.replace('_', ' ').title()} preset: {engine}, "
+            f"{a['resolution_x']}x{a['resolution_y']} @ {sc.render.resolution_percentage}%"), None
+
+
+@tool("render", "rendering", "output",
+      "Render the current frame or the whole animation to image files on disk.",
+      params={
+          "frames": P_choice("what to render", {
+              "current_frame": "A single still image of the current frame.",
+              "animation": "Every frame from start to end as an image sequence.",
+          }, "current_frame"),
+          "output_folder": P_str("folder for the images ('//' = next to the .blend file)",
+                                 "//render/"),
+          "file_format": P_choice("image format", {
+              "png": "Standard images for viewing, sharing and editing.",
+              "openexr": "High dynamic range for compositing / color grading.",
+          }, "png"),
+      }, confirm="Rendering can take a long time and writes files to disk")
+def t_render(a, st):
+    sc = _scene()
+    folder = a["output_folder"].strip() or "//render/"
+    _require_saved_for_relative(folder)
+    if sc.camera is None:
+        raise ToolError("The scene has no active camera — add one first")
+    sc.render.filepath = folder.rstrip("/\\") + "/frame_"
+    sc.render.image_settings.file_format = 'PNG' if a["file_format"] == "png" else 'OPEN_EXR'
+    anim = a["frames"] == "animation"
+    if bpy.app.background:
+        bpy.ops.render.render(animation=anim, write_still=not anim)
+    else:
+        with _override():
+            bpy.ops.render.render('INVOKE_DEFAULT', animation=anim, write_still=not anim)
+    what = f"frames {sc.frame_start}-{sc.frame_end}" if anim else f"frame {sc.frame_current}"
+    return f"Rendering {what} to {sc.render.filepath}", None
+
+
+# =============================================================================
+# 10. Tools — SCENE
+# =============================================================================
+
+@tool("delete_object", "scene", "delete",
+      "Permanently remove an object from the scene.",
+      params={"object": P_obj("object to delete")},
+      destructive="delete or remove an object from the scene")
+def t_delete(a, st):
+    obj = a["object"]
+    name = obj.name
+    bpy.data.objects.remove(obj, do_unlink=True)
+    return f"Deleted '{name}'", None
+
+
+@tool("export_gltf", "scene", "export",
+      "Export the scene, or one object, to a .glb file for game engines and the web.",
+      params={
+          "filepath": P_str("output file ('//' = next to the .blend file)", "//export.glb"),
+          "object": P_obj("export only this object (optional; empty = whole scene)",
+                          optional=True),
+      }, confirm="Writes a file to disk")
+def t_export(a, st):
+    path = a["filepath"].strip() or "//export.glb"
+    _require_saved_for_relative(path)
+    if not path.lower().endswith(".glb"):
+        path += ".glb"
+    only = a["object"]
+    if only is not None:
+        _select_only(only)
+    with _override(active=only, selected=[only] if only else None):
+        bpy.ops.export_scene.gltf(filepath=bpy.path.abspath(path), export_format='GLB',
+                                  use_selection=only is not None)
+    return f"Exported {'object ' + repr(only.name) if only else 'scene'} to {path}", only
+
+
+# =============================================================================
+# 11. Networking (background thread only — never touches bpy)
+# =============================================================================
+
+class ServiceError(Exception):
+    """A user-readable problem talking to Ollama or Jev; aborts the whole plan."""
+
+
+class _HTTPFail(Exception):
+    def __init__(self, code, detail):
+        super().__init__(f"HTTP {code}: {detail}")
+        self.code, self.detail = code, detail
+
+
+class _ConnFail(Exception):
+    pass
+
+
+def _ssl_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _http_json(method, url, body=None, headers=None, timeout=30):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    ctx = _ssl_context() if url.lower().startswith("https") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise _HTTPFail(e.code, e.read().decode("utf-8", "replace")[:600])
+    except urllib.error.URLError as e:
+        raise _ConnFail(str(e.reason))
+    except (socket.timeout, TimeoutError):
+        raise _ConnFail("timed out")
+
+
+def ollama_json(cfg, system, user, schema):
+    """One structured-output call to the local model. Returns parsed JSON."""
+    url = cfg["ollama_url"] + "/api/chat"
+    body = {
+        "model": cfg["ollama_model"],
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "stream": False,
+        "format": schema,
+        "options": {"temperature": 0},
+        "keep_alive": cfg["keep_alive"],
+    }
+    if cfg["no_think"]:
+        body["think"] = False
+    try:
+        try:
+            r = _http_json("POST", url, body, timeout=cfg["llm_timeout"])
+        except _HTTPFail as e:
+            if e.code == 400 and "think" in e.detail.lower() and "think" in body:
+                body.pop("think")  # model doesn't support the think switch
+                r = _http_json("POST", url, body, timeout=cfg["llm_timeout"])
+            else:
+                raise
+    except _HTTPFail as e:
+        if e.code == 404:
+            raise ServiceError(f"Ollama doesn't have the model '{cfg['ollama_model']}'. "
+                               f"In PowerShell run:  ollama pull {cfg['ollama_model']}")
+        raise ServiceError(f"Ollama error {e.code}: {e.detail}")
+    except _ConnFail as e:
+        raise ServiceError(f"Can't reach Ollama at {cfg['ollama_url']} ({e}). "
+                           "Is Ollama running? Start it from the Start menu.")
+    content = (r.get("message") or {}).get("content", "").strip()
+    if content.startswith("```"):
+        content = content.strip("`").split("\n", 1)[-1]
+    try:
+        return json.loads(content)
+    except ValueError:
+        raise ServiceError(f"The local model returned something that isn't JSON: {content[:200]}")
+
+
+def jev_ask(cfg, state, questions, usage):
+    """One TypeSafe System One call. Returns the `answers` map."""
+    if not cfg["jev_key"]:
+        raise ServiceError("No TypeSafe API key. Add it in Edit > Preferences > Add-ons > "
+                           "V12 Assistant (or set the TYPESAFE_API_KEY environment variable).")
+    body = {"model": cfg["jev_model"], "state": state, "questions": questions}
+    try:
+        r = _http_json("POST", cfg["jev_url"], body,
+                       headers={"Authorization": f"Bearer {cfg['jev_key']}"}, timeout=30)
+    except _HTTPFail as e:
+        if e.code in (401, 403):
+            raise ServiceError(f"TypeSafe rejected the API key (HTTP {e.code}). Check it in "
+                               "the add-on preferences.")
+        if e.code == 429:
+            raise ServiceError("TypeSafe rate limit reached — wait a moment and try again.")
+        raise ServiceError(f"Jev error {e.code}: {e.detail}")
+    except _ConnFail as e:
+        raise ServiceError(f"Can't reach Jev at {cfg['jev_url']} ({e}).")
+    usage["jev_calls"] += 1
+    usage["jev_tokens"] += int((r.get("usage") or {}).get("input_tokens", 0) or 0)
+    answers = r.get("answers")
+    if not isinstance(answers, dict):
+        raise ServiceError(f"Unexpected Jev response: {str(r)[:200]}")
+    return answers
+
+
+def _choice_result(ans):
+    probs = ans.get("probabilities") or {}
+    conf = ans.get("confidence")
+    if conf is None:
+        conf = max(probs.values()) if probs else 0.0
+    top = sorted(probs.items(), key=lambda kv: -kv[1])[:3]
+    return ans.get("choice"), float(conf), [(k, float(v)) for k, v in top]
+
+
+def _fmt_top(top):
+    return ", ".join(f"{k} {v:.0%}" for k, v in top)
+
+
+# =============================================================================
+# 12. Planner (background thread)
+# =============================================================================
+
+class StepBlocked(Exception):
+    pass
+
+
+def _capabilities_text():
+    return "\n".join(f"- {k}: {v}" for k, v in SUBSYSTEMS.items())
+
+
+DECOMPOSE_SYSTEM = """You are the planning layer of a Blender assistant. Split the user's request \
+into an ordered list of small, concrete steps.
+Rules:
+- One action per step, on one object (e.g. "Add a cube named Crate", "Bevel the edges of Crate", \
+"Give Crate a brushed metal material").
+- Keep the user's values (sizes, colors, frame numbers) in the step text.
+- Give new objects a name in the step that creates them, and use that name in later steps.
+- Do not write code. Do not name tools or Blender operators.
+- Never add steps the user did not ask for (no extra lights, cameras, renders or deletions).
+- If the request is a single action, return exactly one step.
+The assistant can work in these areas:
+"""
+
+FILL_SYSTEM = """You fill in the arguments for ONE Blender tool call. Reply only with JSON that \
+matches the schema.
+Rules:
+- Object fields: an exact object name from the scene, a name created by an earlier step of this \
+plan, "@last" (the object created or changed by the previous step) or "@active" (the currently \
+active object). For optional object fields use "" when none applies.
+- Units: meters, degrees, frames. Colors: [r, g, b] with each value from 0 to 1.
+- If the step does not specify a value, use the default shown."""
+
+
+def _schema_for(spec):
+    k = spec["kind"]
+    d = spec["desc"]
+    if k in ("object", "string"):
+        return {"type": "string", "description": d}
+    if k == "number":
+        return {"type": "number", "description": d}
+    if k == "integer":
+        return {"type": "integer", "description": d}
+    if k == "boolean":
+        return {"type": "boolean", "description": d}
+    if k in ("vector", "color"):
+        return {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                "description": d}
+    raise ValueError(k)
+
+
+def _param_doc(name, spec):
+    k = spec["kind"]
+    extra = ""
+    if k in ("number", "integer"):
+        extra = f", range {spec['min']:g}..{spec['max']:g}"
+    if k == "object":
+        extra = ", optional" if spec["optional"] else ", required"
+    return f"- {name} ({k}{extra}, default {json.dumps(spec['default'])}): {spec['desc']}"
+
+
+def coerce_args(tool_def, raw):
+    """Validate and clamp LLM/Jev output against the tool's spec. Never trusts input."""
+    out, notes = {}, []
+    for name, spec in tool_def["params"].items():
+        k, v, d = spec["kind"], raw.get(name, spec["default"]), spec["default"]
+        try:
+            if k in ("number", "integer"):
+                v = float(v)
+                if math.isnan(v) or math.isinf(v):
+                    raise ValueError
+                clamped = min(spec["max"], max(spec["min"], v))
+                if clamped != v:
+                    notes.append(f"{name} clamped to {clamped:g}")
+                v = int(round(clamped)) if k == "integer" else clamped
+            elif k in ("vector", "color"):
+                v = [float(x) for x in v][:3]
+                if len(v) != 3 or any(math.isnan(x) or math.isinf(x) for x in v):
+                    raise ValueError
+                if k == "color":
+                    if max(v) > 1.0 and max(v) <= 255.0:  # model used 0-255
+                        v = [x / 255.0 for x in v]
+                    v = [min(1.0, max(0.0, x)) for x in v]
+            elif k == "boolean":
+                v = v if isinstance(v, bool) else str(v).lower() in ("true", "1", "yes")
+            elif k in ("string", "object"):
+                v = "" if v is None else str(v).strip()
+                if k == "object" and v.lower() in ("none", "null"):
+                    v = ""
+            elif k == "choice":
+                if v not in spec["options"]:
+                    raise ValueError
+        except (TypeError, ValueError):
+            notes.append(f"{name}: invalid value, using default")
+            v = d
+        out[name] = v
+    return out, notes
+
+
+def scene_snapshot():
+    """Capture what the planner needs. Main thread only."""
+    sc, vl = _scene(), _view_layer()
+    objs = [{"name": o.name, "type": o.type.lower(),
+             "location": [round(x, 2) for x in o.location]} for o in sc.objects][:80]
+    active = vl.objects.active
+    selected = [o.name for o in vl.objects if o.select_get()][:20]
+    return {"active_object": active.name if active else None, "selected": selected,
+            "objects": objs, "frame_range": [sc.frame_start, sc.frame_end],
+            "render_engine": sc.render.engine}
+
+
+def jev_route(cfg, prompt, instr, scene, usage):
+    """Three-tier routing. Returns (tool_name, min_confidence, route_lines)."""
+    state = {"user_request": prompt, "this_step": instr,
+             "scene_objects": [f"{o['name']} ({o['type']})" for o in scene["objects"]][:40]}
+    route, confs = [], []
+
+    def ask(label, instructions, options):
+        if len(options) == 1:
+            only = next(iter(options))
+            route.append(f"{label}: {only} (only option)")
+            return only
+        crit = dict(options)
+        crit["unsupported"] = UNSUPPORTED
+        ans = jev_ask(cfg, state, {"q": {"type": "choice", "instructions": instructions,
+                                         "criteria": crit}}, usage)
+        choice, conf, top = _choice_result(ans.get("q", {}))
+        route.append(f"{label}: {choice} {conf:.0%}  [{_fmt_top(top)}]")
+        if choice == "unsupported" or choice not in options:
+            raise StepBlocked(f"No tool covers this step yet ({label}: {_fmt_top(top)})")
+        if conf < cfg["reject"]:
+            raise StepBlocked(f"Too unclear to route ({label}: {_fmt_top(top)}). "
+                              "Rephrase this step more specifically.")
+        confs.append(conf)
+        return choice
+
+    sub = ask("subsystem", "Which area of Blender handles this step of the request?", SUBSYSTEMS)
+    cat = ask("category", f"Within {sub}, which kind of operation is this step?",
+              CATEGORIES[sub])
+    tools = {n: t["description"] for n, t in TOOLS.items()
+             if t["subsystem"] == sub and t["category"] == cat}
+    tname = ask("tool", "Which tool performs exactly this step?", tools)
+    return tname, (min(confs) if confs else 1.0), route
+
+
+def build_plan(cfg, prompt, scene, report):
+    usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0}
+    t0 = time.time()
+
+    report("Local model: splitting request into steps…")
+    usage["llm_calls"] += 1
+    dec = ollama_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
+                      f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}",
+                      {"type": "object", "properties": {"steps": {
+                          "type": "array", "items": {"type": "string"},
+                          "minItems": 1, "maxItems": 12}}, "required": ["steps"]})
+    steps = [str(s).strip() for s in (dec.get("steps") or []) if str(s).strip()][:12]
+    if not steps:
+        raise ServiceError("The local model returned no steps — try rephrasing.")
+
+    known = {o["name"].lower() for o in scene["objects"]}
+    plan = []
+    for i, instr in enumerate(steps):
+        step = {"instruction": instr, "tool": "", "args": {}, "status": "blocked",
+                "reason": "", "confidence": 0.0, "route": []}
+        plan.append(step)
+        try:
+            report(f"Jev: routing step {i + 1}/{len(steps)}…")
+            tname, conf, route = jev_route(cfg, prompt, instr, scene, usage)
+            tdef = TOOLS[tname]
+            step.update(tool=tname, confidence=conf, route=route)
+            notes = []
+
+            # Numeric / name arguments: local model, constrained by a JSON schema
+            llm_params = {k: s for k, s in tdef["params"].items() if s["kind"] != "choice"}
+            raw = {}
+            if llm_params:
+                report(f"Local model: arguments for step {i + 1}…")
+                usage["llm_calls"] += 1
+                earlier = [f"{j + 1}. {p['instruction']} -> {p['tool'] or 'blocked'} "
+                           f"{json.dumps(p['args'])}" for j, p in enumerate(plan[:-1])]
+                user = (f"Tool: {tname} — {tdef['description']}\nArguments:\n" +
+                        "\n".join(_param_doc(k, s) for k, s in llm_params.items()) +
+                        f"\n\nScene: {json.dumps(scene)}\nEarlier steps in this plan:\n" +
+                        ("\n".join(earlier) or "(none)") +
+                        f"\n\nFull request: {prompt}\nThis step: {instr}")
+                schema = {"type": "object",
+                          "properties": {k: _schema_for(s) for k, s in llm_params.items()},
+                          "required": list(llm_params)}
+                raw = ollama_json(cfg, FILL_SYSTEM, user, schema)
+
+            # Discrete options: Jev, all in one batched request
+            choice_params = {k: s for k, s in tdef["params"].items() if s["kind"] == "choice"}
+            if choice_params:
+                report(f"Jev: options for step {i + 1}…")
+                qs = {k: {"type": "choice", "instructions": f"For this step: {s['desc']}?",
+                          "criteria": s["options"]} for k, s in choice_params.items()}
+                answers = jev_ask(cfg, {"user_request": prompt, "this_step": instr}, qs, usage)
+                for k, s in choice_params.items():
+                    ch, c, top = _choice_result(answers.get(k, {}))
+                    if ch in s["options"] and c >= cfg["reject"]:
+                        raw[k] = ch
+                        step["route"].append(f"{k}: {ch} {c:.0%}")
+                        if c < cfg["auto"]:
+                            notes.append(f"Jev unsure about {k} ({_fmt_top(top)})")
+                    else:
+                        raw[k] = s["default"]
+                        notes.append(f"Jev couldn't decide {k}; using '{s['default']}'")
+
+            args, cnotes = coerce_args(tdef, raw)
+            notes += cnotes
+            step["args"] = args
+
+            # Object references must exist now or be created earlier in this plan
+            for k, s in tdef["params"].items():
+                ref = args.get(k, "") if s["kind"] == "object" else None
+                if ref and ref not in ("@last", "@active") and ref.lower() not in known:
+                    notes.append(f"'{ref}' isn't in the scene")
+            if tdef["creates"] and args.get("name"):
+                known.add(args["name"].lower())
+
+            # Destructive steps: Jev checks the user actually asked for it
+            if tdef["destructive"]:
+                report(f"Jev: checking destructive step {i + 1}…")
+                ans = jev_ask(cfg, {"user_request": prompt},
+                              {"asked": {"type": "noul", "instructions":
+                                         f"Does the user's request explicitly ask to "
+                                         f"{tdef['destructive']}?"}}, usage)
+                p = float(ans.get("asked", {}).get("noul", 0.0))
+                step["route"].append(f"explicitly requested: {p:.0%}")
+                if p < 0.8:
+                    raise StepBlocked(f"Destructive, and the request didn't clearly ask to "
+                                      f"{tdef['destructive']} (Jev {p:.0%})")
+                notes.append("Destructive — needs your approval")
+
+            if tdef["confirm"]:
+                notes.append(tdef["confirm"])
+            needs_ok = (conf < cfg["auto"] or tdef["destructive"] or tdef["confirm"]
+                        or any("isn't in the scene" in n or "unsure" in n for n in notes))
+            if conf < cfg["auto"]:
+                notes.insert(0, f"Routing confidence {conf:.0%}")
+            step["status"] = "confirm" if needs_ok else "ready"
+            step["reason"] = "; ".join(notes)
+        except StepBlocked as e:
+            step["status"], step["reason"] = "blocked", str(e)
+
+    usage["seconds"] = round(time.time() - t0, 1)
+    return {"plan": plan, "usage": usage}
+
+
+def test_connections(cfg, report):
+    lines = []
+    report("Checking Ollama…")
+    try:
+        ver = _http_json("GET", cfg["ollama_url"] + "/api/version", timeout=5).get("version", "?")
+        tags = _http_json("GET", cfg["ollama_url"] + "/api/tags", timeout=5)
+        names = [m.get("name", "") for m in tags.get("models", [])]
+        want = cfg["ollama_model"]
+        if want in names or f"{want}:latest" in names:
+            lines.append(("OK", f"Ollama {ver}: model '{want}' is installed"))
+        else:
+            have = ", ".join(names) or "none"
+            lines.append(("ERROR", f"Ollama {ver} is running, but '{want}' isn't downloaded "
+                                   f"(you have: {have}). In PowerShell: ollama pull {want}"))
+    except (_ConnFail, _HTTPFail) as e:
+        lines.append(("ERROR", f"Can't reach Ollama at {cfg['ollama_url']} ({e}). "
+                               "Start Ollama from the Start menu."))
+    report("Checking Jev…")
+    try:
+        usage = {"jev_calls": 0, "jev_tokens": 0}
+        ans = jev_ask(cfg, "Add a red cube to the scene.",
+                      {"t": {"type": "choice", "instructions": "Which area?",
+                             "criteria": {"modeling": None, "audio": None}}}, usage)
+        ch, c, _ = _choice_result(ans.get("t", {}))
+        lines.append(("OK", f"Jev ({cfg['jev_model']}) answered '{ch}' at {c:.0%} "
+                            f"({usage['jev_tokens']} input tokens)"))
+    except ServiceError as e:
+        lines.append(("ERROR", str(e)))
+    return {"lines": lines}
+
+
+# =============================================================================
+# 13. Executor (main thread)
+# =============================================================================
+
+def _resolve_object(ref, st):
+    if ref == "@last":
+        obj = st["last"]
+        if obj is None:
+            raise ToolError("'@last' used, but no earlier step produced an object")
+    elif ref == "@active":
+        obj = _view_layer().objects.active
+        if obj is None:
+            raise ToolError("There is no active object")
+    else:
+        obj = st["created"].get(ref.lower()) or bpy.data.objects.get(ref)
+        if obj is None:
+            obj = next((o for o in bpy.data.objects if o.name.lower() == ref.lower()), None)
+        if obj is None:
+            raise ToolError(f"Object '{ref}' not found")
+    try:
+        obj.name  # raises ReferenceError if it was deleted
+    except ReferenceError:
+        raise ToolError(f"Object '{ref}' no longer exists")
+    return obj
+
+
+def run_step(tool_name, args, st):
+    tdef = TOOLS[tool_name]
+    resolved = {}
+    for k, spec in tdef["params"].items():
+        v = args.get(k, spec["default"])
+        if spec["kind"] == "object":
+            if not v:
+                if spec["optional"]:
+                    resolved[k] = None
+                    continue
+                raise ToolError(f"No object given for '{k}'")
+            resolved[k] = _resolve_object(v, st)
+        else:
+            resolved[k] = v
+    msg, obj = tdef["fn"](resolved, st)
+    if obj is not None:
+        st["last"] = obj
+        if tdef["creates"] and args.get("name"):
+            st["created"][args["name"].lower()] = obj
+    return msg
+
+
+def execute_plan(steps):
+    """steps: list of dicts with tool/args/status/approved. Returns list of (status, message)."""
+    ensure_object_mode()
+    st = {"last": None, "created": {}}
+    results, stopped = [], False
+    for s in steps:
+        if stopped:
+            results.append(("not_run", "Not run (an earlier step failed)"))
+            continue
+        try:
+            msg = run_step(s["tool"], s["args"], st)
+            results.append(("done", msg))
+        except ToolError as e:
+            results.append(("failed", str(e)))
+            stopped = True
+        except Exception as e:
+            traceback.print_exc()
+            results.append(("failed", f"Unexpected error: {e}"))
+            stopped = True
+    return results
+
+
+# =============================================================================
+# 14. Log text block
+# =============================================================================
+
+LOG_NAME = "V12 Log"
+
+
+def log(line):
+    txt = bpy.data.texts.get(LOG_NAME) or bpy.data.texts.new(LOG_NAME)
+    txt.write(f"[{time.strftime('%H:%M:%S')}] {line}\n")
+
+
+# =============================================================================
+# 15. Preferences
+# =============================================================================
+
+class V12Preferences(bpy.types.AddonPreferences):
+    bl_idname = __name__
+
+    ollama_url: bpy.props.StringProperty(name="Ollama URL", default="http://127.0.0.1:11434")
+    ollama_model: bpy.props.StringProperty(
+        name="Local model", default="qwen3.5:9b",
+        description="Exact Ollama model name, as shown by 'ollama list'")
+    keep_alive: bpy.props.StringProperty(
+        name="Keep model loaded for", default="5m",
+        description="How long Ollama keeps the model in GPU memory after a request "
+                    "(e.g. 30s, 5m, 0). Lower = VRAM freed sooner for Cycles")
+    no_think: bpy.props.BoolProperty(
+        name="Skip model 'thinking' (faster)", default=True,
+        description="Ask thinking models to answer directly. The model's job here is small")
+    llm_timeout: bpy.props.IntProperty(
+        name="Local model timeout (s)", default=180, min=10, max=1800,
+        description="First request also loads the model into VRAM, which can take a while")
+    jev_api_key: bpy.props.StringProperty(
+        name="TypeSafe API key", subtype='PASSWORD', default="",
+        description="Stored in Blender's preferences. Leave empty to use the "
+                    "TYPESAFE_API_KEY environment variable instead")
+    jev_url: bpy.props.StringProperty(name="Jev endpoint",
+                                      default="https://api.typesafe.ai/v1/systemone")
+    jev_model: bpy.props.StringProperty(
+        name="Jev model", default="jev-latest",
+        description="'jev-latest' follows upgrades; pin e.g. 'jev-1.13.0' for stability")
+    auto_threshold: bpy.props.FloatProperty(
+        name="Auto-run above", default=0.90, min=0.5, max=1.0, subtype='FACTOR',
+        description="Steps routed with at least this confidence run without asking")
+    reject_threshold: bpy.props.FloatProperty(
+        name="Block below", default=0.50, min=0.0, max=0.9, subtype='FACTOR',
+        description="Steps routed below this confidence are blocked")
+    autorun: bpy.props.BoolProperty(
+        name="Run immediately when every step is confident", default=True)
+
+    def draw(self, context):
+        col = self.layout.column()
+        box = col.box()
+        box.label(text="Local model (Ollama) — plans steps, fills numbers", icon='CONSOLE')
+        for p in ("ollama_url", "ollama_model", "keep_alive", "no_think", "llm_timeout"):
+            box.prop(self, p)
+        box = col.box()
+        box.label(text="Jev (TypeSafe) — routes, picks options, gates", icon='CHECKMARK')
+        for p in ("jev_api_key", "jev_url", "jev_model"):
+            box.prop(self, p)
+        box = col.box()
+        box.label(text="Gating", icon='LOCKED')
+        row = box.row()
+        row.prop(self, "auto_threshold")
+        row.prop(self, "reject_threshold")
+        box.prop(self, "autorun")
+
+
+class _Defaults:
+    """Used when the script is run from the Text Editor instead of installed."""
+    ollama_url = "http://127.0.0.1:11434"
+    ollama_model = "qwen3.5:9b"
+    keep_alive = "5m"
+    no_think = True
+    llm_timeout = 180
+    jev_api_key = ""
+    jev_url = "https://api.typesafe.ai/v1/systemone"
+    jev_model = "jev-latest"
+    auto_threshold = 0.90
+    reject_threshold = 0.50
+    autorun = True
+
+
+def get_prefs():
+    try:
+        return bpy.context.preferences.addons[__name__].preferences
+    except Exception:
+        return _Defaults
+
+
+def cfg_from_prefs():
+    p = get_prefs()
+    return {
+        "ollama_url": p.ollama_url.rstrip("/"), "ollama_model": p.ollama_model.strip(),
+        "keep_alive": p.keep_alive.strip() or "5m", "no_think": p.no_think,
+        "llm_timeout": p.llm_timeout,
+        "jev_key": (p.jev_api_key or os.environ.get("TYPESAFE_API_KEY", "")).strip(),
+        "jev_url": p.jev_url.strip(), "jev_model": p.jev_model.strip() or "jev-latest",
+        "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
+    }
+
+
+# =============================================================================
+# 16. UI state, background jobs, operators, panel
+# =============================================================================
+
+class V12Step(bpy.types.PropertyGroup):
+    instruction: bpy.props.StringProperty()
+    tool: bpy.props.StringProperty()
+    args_json: bpy.props.StringProperty()
+    status: bpy.props.StringProperty(default="ready")
+    reason: bpy.props.StringProperty()
+    route: bpy.props.StringProperty()
+    confidence: bpy.props.FloatProperty()
+    approved: bpy.props.BoolProperty(name="Approve", default=False)
+    result: bpy.props.StringProperty()
+
+
+class V12State(bpy.types.PropertyGroup):
+    prompt: bpy.props.StringProperty(
+        name="Request", default="",
+        description="What should happen in the scene? e.g. 'add a crate, bevel it and make "
+                    "it brushed metal'")
+    status: bpy.props.StringProperty(default="Ready")
+    busy: bpy.props.BoolProperty(default=False)
+    steps: bpy.props.CollectionProperty(type=V12Step)
+    show_details: bpy.props.BoolProperty(name="Show routing details", default=False)
+    test_result: bpy.props.StringProperty(default="")
+
+
+_JOB = {"q": None, "on_done": None}
+
+
+def _redraw():
+    wm = bpy.context.window_manager
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def _start_job(target, args, on_done):
+    q = queue.Queue()
+
+    def run():
+        try:
+            q.put(("done", target(*args, report=lambda m: q.put(("status", m)))))
+        except ServiceError as e:
+            q.put(("error", str(e)))
+        except Exception as e:
+            traceback.print_exc()
+            q.put(("error", f"Unexpected error: {e}"))
+
+    _JOB.update(q=q, on_done=on_done)
+    bpy.context.window_manager.v12.busy = True
+    threading.Thread(target=run, daemon=True).start()
+    bpy.app.timers.register(_poll_job, first_interval=0.1)
+
+
+def _poll_job():
+    st = bpy.context.window_manager.v12
+    q = _JOB["q"]
+    if q is None:
+        return None
+    finished = False
+    while True:
+        try:
+            kind, payload = q.get_nowait()
+        except queue.Empty:
+            break
+        if kind == "status":
+            st.status = payload
+        elif kind == "error":
+            st.status = payload
+            log(f"ERROR {payload}")
+            finished = True
+        elif kind == "done":
+            finished = True
+            st.busy = False  # must be clear before on_done, which may start the Run operator
+            try:
+                _JOB["on_done"](payload)
+            except Exception as e:
+                traceback.print_exc()
+                st.status = f"Unexpected error: {e}"
+    _redraw()
+    if finished:
+        st.busy = False
+        _JOB["q"] = None
+        _redraw()
+        return None
+    return 0.1
+
+
+def _on_plan_done(result):
+    st = bpy.context.window_manager.v12
+    cfg = cfg_from_prefs()
+    st.steps.clear()
+    for p in result["plan"]:
+        item = st.steps.add()
+        item.instruction = p["instruction"]
+        item.tool = p["tool"]
+        item.args_json = json.dumps(p["args"])
+        item.status = p["status"]
+        item.reason = p["reason"]
+        item.route = " | ".join(p["route"])
+        item.confidence = p["confidence"]
+        log(f"STEP {item.instruction!r} -> {item.tool or '-'} [{item.status}] "
+            f"{item.args_json} :: {item.route} :: {item.reason}")
+    u = result["usage"]
+    cost = u["jev_tokens"] * 0.042 / 1_000_000
+    summary = (f"{u['jev_calls']} Jev calls, {u['jev_tokens']:,} tokens (≈${cost:.5f}), "
+               f"{u['llm_calls']} local-model calls, {u['seconds']} s")
+    log(f"PLAN {summary}")
+    all_ready = len(st.steps) > 0 and all(s.status == "ready" for s in st.steps)
+    if all_ready and cfg["autorun"]:
+        st.status = f"Plan ready ({summary}) — running…"
+        _run_from_timer()
+    else:
+        st.status = f"Review the plan, then press Run. ({summary})"
+
+
+def _run_from_timer():
+    try:
+        with _override():
+            bpy.ops.v12.run('EXEC_DEFAULT')
+    except Exception:
+        traceback.print_exc()
+        _do_run(bpy.context.window_manager.v12)
+
+
+def _do_run(st):
+    for i, s in enumerate(st.steps):
+        if s.status == "blocked":
+            st.status = f"Step {i + 1} is blocked — remove it (×) or rephrase the request."
+            return False
+        if s.status == "confirm" and not s.approved:
+            st.status = f"Step {i + 1} needs your approval — tick its checkbox, then Run."
+            return False
+    todo = [s for s in st.steps if s.status not in ("done",)]
+    results = execute_plan([{"tool": s.tool, "args": json.loads(s.args_json)} for s in todo])
+    for s, (status, msg) in zip(todo, results):
+        s.status, s.result = status, msg
+        log(f"RUN {s.tool}: {status} — {msg}")
+    failed = next((i for i, s in enumerate(st.steps) if s.status == "failed"), None)
+    if failed is None:
+        st.status = f"Done — {len(todo)} step(s) applied. Ctrl+Z undoes the whole plan."
+    else:
+        st.status = (f"Step {failed + 1} failed: {st.steps[failed].result}. Earlier steps were "
+                     "applied (Ctrl+Z to undo them).")
+    _redraw()
+    return True
+
+
+class V12_OT_plan(bpy.types.Operator):
+    bl_idname = "v12.plan"
+    bl_label = "Go"
+    bl_description = "Plan the request with the local model and Jev (runs automatically if "
+    "every step is confident)"
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        prompt = st.prompt.strip()
+        if st.busy:
+            self.report({'WARNING'}, "Already working")
+            return {'CANCELLED'}
+        if not prompt:
+            self.report({'WARNING'}, "Type a request first")
+            return {'CANCELLED'}
+        cfg = cfg_from_prefs()
+        log(f"REQUEST {prompt!r} (model {cfg['ollama_model']}, Jev {cfg['jev_model']})")
+        st.steps.clear()
+        st.status = "Starting…"
+        _start_job(build_plan, (cfg, prompt, scene_snapshot()), _on_plan_done)
+        return {'FINISHED'}
+
+
+class V12_OT_run(bpy.types.Operator):
+    bl_idname = "v12.run"
+    bl_label = "Run"
+    bl_description = "Execute the planned steps (one Ctrl+Z undoes all of them)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        if st.busy:
+            return {'CANCELLED'}
+        return {'FINISHED'} if _do_run(st) else {'CANCELLED'}
+
+
+class V12_OT_remove_step(bpy.types.Operator):
+    bl_idname = "v12.remove_step"
+    bl_label = "Remove step"
+    bl_description = "Drop this step from the plan"
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        if 0 <= self.index < len(st.steps):
+            st.steps.remove(self.index)
+        return {'FINISHED'}
+
+
+class V12_OT_clear(bpy.types.Operator):
+    bl_idname = "v12.clear"
+    bl_label = "Clear"
+    bl_description = "Clear the plan"
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        st.steps.clear()
+        st.status = "Ready"
+        return {'FINISHED'}
+
+
+class V12_OT_test(bpy.types.Operator):
+    bl_idname = "v12.test"
+    bl_label = "Test connections"
+    bl_description = "Check that Ollama is running with your model and that Jev accepts your key"
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        if st.busy:
+            return {'CANCELLED'}
+        st.test_result = ""
+
+        def done(result):
+            st2 = bpy.context.window_manager.v12
+            st2.test_result = json.dumps(result["lines"])
+            ok = all(k == "OK" for k, _ in result["lines"])
+            st2.status = "Connections OK" if ok else "Connection problem — see below"
+
+        _start_job(test_connections, (cfg_from_prefs(),), done)
+        return {'FINISHED'}
+
+
+_ICONS = {"ready": 'CHECKMARK', "confirm": 'ERROR', "blocked": 'CANCEL', "done": 'CHECKBOX_HLT',
+          "failed": 'X', "not_run": 'REMOVE'}
+
+
+def _wrap(layout, text, width, icon='NONE'):
+    chars = max(18, int(width / 7.5))
+    for i, line in enumerate(textwrap.wrap(text, chars) or [""]):
+        layout.label(text=line, icon=icon if i == 0 else 'BLANK1')
+
+
+class V12_PT_panel(bpy.types.Panel):
+    bl_label = "V12 Assistant"
+    bl_idname = "V12_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "V12"
+
+    def draw(self, context):
+        st = context.window_manager.v12
+        width = context.region.width
+        layout = self.layout
+
+        col = layout.column(align=True)
+        col.prop(st, "prompt", text="")
+        row = col.row(align=True)
+        row.enabled = not st.busy
+        row.scale_y = 1.3
+        row.operator("v12.plan", icon='PLAY')
+
+        box = layout.box()
+        _wrap(box, st.status, width, icon='TIME' if st.busy else 'INFO')
+
+        if len(st.steps):
+            plan = layout.box()
+            head = plan.row()
+            head.label(text="Plan", icon='SEQUENCE')
+            head.prop(st, "show_details", text="", icon='ZOOM_IN')
+            for i, s in enumerate(st.steps):
+                sb = plan.box()
+                r = sb.row()
+                r.label(text=f"{i + 1}. {s.tool or 'no tool'}", icon=_ICONS.get(s.status, 'DOT'))
+                if s.status == "confirm":
+                    r.prop(s, "approved", text="OK")
+                if s.status not in ("done",):
+                    op = r.operator("v12.remove_step", text="", icon='PANEL_CLOSE', emboss=False)
+                    op.index = i
+                _wrap(sb, s.instruction, width - 20)
+                if s.reason and s.status in ("confirm", "blocked"):
+                    _wrap(sb, s.reason, width - 20, icon='QUESTION')
+                if s.result:
+                    _wrap(sb, s.result, width - 20, icon='FORWARD')
+                if st.show_details:
+                    if s.args_json and s.args_json != "{}":
+                        _wrap(sb, "args " + s.args_json, width - 20)
+                    if s.route:
+                        _wrap(sb, "route " + s.route, width - 20)
+            row = plan.row(align=True)
+            row.enabled = not st.busy
+            row.operator("v12.run", icon='PLAY')
+            row.operator("v12.clear", icon='TRASH')
+
+        tb = layout.box()
+        tb.operator("v12.test", icon='LINKED')
+        if st.test_result:
+            for kind, msg in json.loads(st.test_result):
+                _wrap(tb, msg, width - 20, icon='CHECKMARK' if kind == "OK" else 'ERROR')
+
+
+# =============================================================================
+# 17. Registration
+# =============================================================================
+
+classes = (V12Preferences, V12Step, V12State, V12_OT_plan, V12_OT_run, V12_OT_remove_step,
+           V12_OT_clear, V12_OT_test, V12_PT_panel)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.WindowManager.v12 = bpy.props.PointerProperty(type=V12State)
+
+
+def unregister():
+    if bpy.app.timers.is_registered(_poll_job):
+        bpy.app.timers.unregister(_poll_job)
+    del bpy.types.WindowManager.v12
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == "__main__":
+    register()
