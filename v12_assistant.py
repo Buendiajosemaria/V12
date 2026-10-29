@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 9, 2),
+    "version": (0, 10, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -2343,11 +2343,11 @@ def t_rig_vehicle(a, st):
 # =============================================================================
 # 10d. Tools — VEHICLE ANIMATION (works on rigs made by rig_vehicle)
 # =============================================================================
-# Steering keys go on the Steer bones (rotation about the bone's own Y, which points up:
-# positive = counter-clockwise from above = a LEFT turn). Driving is stored on the rig as
-# segments and baked every frame: the Root moves along a bicycle-model path that follows
-# whatever steering is keyed, and each wheel spins by distance / radius. Steering and
-# driving can be added in either order; each one re-bakes the motion.
+# Two sparse, hand-editable curves on the Root bone drive everything: "steer" (degrees,
+# + = left: counter-clockwise from above) and "distance" (meters driven). Steer bones and
+# wheels follow them through drivers (wheel spin = distance / radius). Straight driving is a
+# driver too; only a drive that turns along the steering needs its path computed (bicycle
+# model), which is stored as a few Bezier keys and refreshed by 'Update vehicle path'.
 
 _STEER_PATTERNS = {
     "left": "Turn the front wheels to the left (and back to straight).",
@@ -2394,23 +2394,6 @@ def _rig_info(arm):
     return info, fwd
 
 
-def _fcurve(arm, path, index):
-    ad = arm.animation_data
-    act = ad.action if ad else None
-    if act is None:
-        return None
-    try:
-        return act.fcurves.find(path, index=index)
-    except AttributeError:  # layered actions (Blender 4.4+): search every channelbag
-        for layer in getattr(act, "layers", []):
-            for strip in layer.strips:
-                for bag in getattr(strip, "channelbags", []):
-                    fc = bag.fcurves.find(path, index=index)
-                    if fc is not None:
-                        return fc
-    return None
-
-
 def _all_fcurves(arm):
     ad = arm.animation_data
     act = ad.action if ad else None
@@ -2427,13 +2410,118 @@ def _steer_bones(arm):
     return [pb for pb in arm.pose.bones if pb.name.startswith("Steer.")]
 
 
-def _steer_at(arm, frame):
-    """Steering angle in radians at a frame (positive = left), averaged over Steer bones."""
-    vals = []
+# The two animator-facing controls live on the Root bone as custom properties, each one a
+# single sparse F-curve: "steer" (degrees, + = left) and "distance" (meters driven). The
+# steering bones and every wheel follow them through drivers, so editing either curve by
+# hand (moving keys, changing easing) keeps wheels, steering and body consistent.
+STEER_PATH = 'pose.bones["Root"]["steer"]'
+DIST_PATH = 'pose.bones["Root"]["distance"]'
+GROUP_STEER, GROUP_DRIVE, GROUP_PATH = "Steering", "Drive", "Drive path (generated)"
+PATH_TOL_M, PATH_TOL_DEG = 0.01, 0.5
+
+
+def _ensure_controls(arm):
+    """Add the steer/distance controls and their drivers (idempotent), migrating animation
+    made by V12 0.9.0-0.9.2 (keys on Steer bones, baked every-frame drive)."""
+    root = arm.pose.bones.get("Root")
+    if root is None:
+        raise ToolError(f"'{arm.name}' has no Root bone; re-rig the vehicle")
+    for prop, desc, lo, hi in (("steer", "Steering angle in degrees (+ = left, - = right)",
+                                -60.0, 60.0),
+                               ("distance", "Meters driven (an odometer): the body moves and "
+                                            "the wheels roll with it", -1e6, 1e6)):
+        if prop not in root.keys():
+            root[prop] = 0.0
+            try:
+                root.id_properties_ui(prop).update(description=desc, min=lo, max=hi,
+                                                   soft_min=lo, soft_max=hi)
+            except Exception:
+                pass
+    info, fwd = _rig_info(arm)
+    # migrate old per-bone steering keys -> the steer curve
+    old = None
     for pb in _steer_bones(arm):
         fc = _fcurve(arm, f'pose.bones["{pb.name}"].rotation_euler', 1)
-        vals.append(fc.evaluate(frame) if fc else 0.0)
-    return sum(vals) / len(vals) if vals else 0.0
+        if fc is not None and len(fc.keyframe_points) and old is None:
+            old = [(kp.co.x, math.degrees(kp.co.y)) for kp in fc.keyframe_points]
+    if old and _fcurve(arm, STEER_PATH, -1) is None:
+        for f, v in old:
+            root["steer"] = v
+            root.keyframe_insert('["steer"]', frame=f, group=GROUP_STEER)
+    _clear_curves(arm, [f'pose.bones["{pb.name}"].rotation_euler' for pb in _steer_bones(arm)])
+    # migrate old drive segments -> the distance curve
+    try:
+        segs = json.loads(arm.get("v12_drive", "[]"))
+    except ValueError:
+        segs = []
+    if segs and _fcurve(arm, DIST_PATH, -1) is None:
+        total = 0.0
+        for sg in sorted(segs, key=lambda sg: sg["start"]):
+            _key_distance(arm, sg["start"], sg["frames"], sg["distance"], sg.get("ease", True))
+    if "v12_drive" in arm.keys():
+        del arm["v12_drive"]
+    _clear_curves(arm, [f'pose.bones["{w["bone"]}"].rotation' for w in info["wheels"]])
+    # drivers: steering bones follow "steer", wheels follow "distance"
+    for pb in _steer_bones(arm):
+        pb.rotation_mode = 'XYZ'
+        _driver(arm, pb, "rotation_euler", 1, "steer", STEER_PATH, "steer * 0.0174532925")
+    for w in info["wheels"]:
+        pb = arm.pose.bones.get(w["bone"])
+        if pb is not None:
+            pb.rotation_mode = 'XYZ'
+            k = (1.0 if w["bone"].endswith(".L") else -1.0) / max(1e-4, w["radius"])
+            _driver(arm, pb, "rotation_euler", 1, "distance", DIST_PATH, f"distance * {k:.6f}")
+    return root
+
+
+def _fcurve(arm, path, index):
+    """The F-curve for path[index] on the rig's action (index -1 = any index)."""
+    for fc in _all_fcurves(arm):
+        if fc.data_path == path and (index < 0 or fc.array_index == index):
+            return fc
+    return None
+
+
+def _driver(arm, pb, prop, index, var_name, var_path, expression):
+    ad = arm.animation_data or arm.animation_data_create()
+    path = f'pose.bones["{pb.name}"].{prop}'
+    fc = ad.drivers.find(path, index=index)
+    if fc is None:
+        fc = pb.driver_add(prop, index)
+    d = fc.driver
+    d.type = 'SCRIPTED'
+    for v in list(d.variables):
+        d.variables.remove(v)
+    v = d.variables.new()
+    v.name, v.type = var_name, 'SINGLE_PROP'
+    v.targets[0].id_type = 'OBJECT'
+    v.targets[0].id = arm
+    v.targets[0].data_path = var_path
+    d.expression = expression  # a "simple expression": runs without Python scripting
+    return fc
+
+
+def _remove_driver(arm, pb, prop, index):
+    ad = arm.animation_data
+    if ad and ad.drivers.find(f'pose.bones["{pb.name}"].{prop}', index=index) is not None:
+        pb.driver_remove(prop, index)
+
+
+def _steer_at(arm, frame):
+    """Steering angle in radians at a frame (positive = left)."""
+    fc = _fcurve(arm, STEER_PATH, -1)
+    if fc is not None:
+        return math.radians(fc.evaluate(frame))
+    root = arm.pose.bones.get("Root")
+    return math.radians(float(root.get("steer", 0.0))) if root is not None else 0.0
+
+
+def _dist_at(arm, frame):
+    fc = _fcurve(arm, DIST_PATH, -1)
+    if fc is not None:
+        return fc.evaluate(frame)
+    root = arm.pose.bones.get("Root")
+    return float(root.get("distance", 0.0)) if root is not None else 0.0
 
 
 def _clear_curves(arm, prefixes):
@@ -2453,16 +2541,141 @@ def _clear_curves(arm, prefixes):
                                 bag.fcurves.remove(fc)
 
 
-def _drive_distance(segments, frame):
-    """Distance driven (m, rig space) by a frame: each segment eases 0 -> distance."""
-    total = 0.0
-    for sg in segments:
-        t = (frame - sg["start"]) / max(1, sg["frames"])
-        t = min(1.0, max(0.0, t))
-        if sg.get("ease", True):
-            t = t * t * (3 - 2 * t)
-        total += sg["distance"] * t
-    return total
+def _flatten(kp, gap_l, gap_r):
+    """Flat handles: the value eases in and out of this key (a stop or a start)."""
+    kp.handle_left_type = kp.handle_right_type = 'FREE'
+    kp.handle_left = (kp.co.x - max(1.0, gap_l / 3), kp.co.y)
+    kp.handle_right = (kp.co.x + max(1.0, gap_r / 3), kp.co.y)
+
+
+def _key_distance(arm, start, frames, distance, ease):
+    """Two keys on the distance curve: where the drive starts and where it ends. Later keys
+    are replaced; earlier ones (and the user's edits to them) stay."""
+    root = arm.pose.bones["Root"]
+    fc = _fcurve(arm, DIST_PATH, -1)
+    d0 = fc.evaluate(start) if fc is not None and len(fc.keyframe_points) else 0.0
+    if fc is not None:
+        for kp in reversed(list(fc.keyframe_points)):
+            if kp.co.x >= start - 0.01:
+                fc.keyframe_points.remove(kp)
+    for f, v in ((start, d0), (start + frames, d0 + distance)):
+        root["distance"] = v
+        root.keyframe_insert('["distance"]', frame=f, group=GROUP_DRIVE)
+    fc = _fcurve(arm, DIST_PATH, -1)
+    pts = sorted(fc.keyframe_points, key=lambda kp: kp.co.x)
+    for i, kp in enumerate(pts):
+        if abs(kp.co.x - start) < 0.01 or abs(kp.co.x - (start + frames)) < 0.01:
+            kp.interpolation = 'BEZIER' if ease else 'LINEAR'
+            if ease:
+                gl = kp.co.x - pts[i - 1].co.x if i else frames
+                gr = pts[i + 1].co.x - kp.co.x if i + 1 < len(pts) else frames
+                _flatten(kp, gl, gr)
+    fc.update()
+    return d0
+
+
+def _fit_channel(arm, pb, prop, index, frames, values, tol, must, group):
+    """Fewest Bezier keys (auto-clamped handles) that follow the sampled values within tol:
+    start with the ends and the frames in `must`, then keep adding the worst-fit frame."""
+    path = f'pose.bones["{pb.name}"].{prop}'
+    f0 = frames[0]
+    keys = sorted({frames[0], frames[-1], *[f for f in must if frames[0] <= f <= frames[-1]]})
+    getattr(pb, prop)[index] = values[0]
+    pb.keyframe_insert(prop, index=index, frame=f0, group=group)
+    fc = _fcurve(arm, path, index)
+    for _ in range(len(frames)):
+        fc.keyframe_points.clear()
+        for f in keys:
+            kp = fc.keyframe_points.insert(f, values[f - f0], options={'FAST'})
+            kp.interpolation = 'BEZIER'
+            kp.handle_left_type = kp.handle_right_type = 'AUTO_CLAMPED'
+        fc.update()
+        err, worst = max((abs(fc.evaluate(f) - v), f) for f, v in zip(frames, values))
+        if err <= tol or worst in keys:
+            break
+        keys = sorted(keys + [worst])
+    return len(keys)
+
+
+def _update_vehicle(arm):
+    """Make the body follow the controls. Straight driving is fully live (a driver from the
+    distance curve). If the vehicle turns while driving (steering keyed during a drive), the
+    path needs integrating, so it is computed and stored as a few Bezier keys; run this again
+    after editing the steer or distance curves by hand ('Update vehicle path' in the panel).
+    Returns {mode, keys, distance, heading}."""
+    root = _ensure_controls(arm)
+    info, fwd = _rig_info(arm)
+    up = Vector((0, 0, 1))
+    left = up.cross(fwd)
+    rest = root.bone.matrix_local.to_3x3()
+    rest_inv = rest.inverted()
+    fwd_l, up_l = rest_inv @ fwd, rest_inv @ up
+    ax_f = max(range(3), key=lambda i: abs(fwd_l[i]))
+    ax_u = max(range(3), key=lambda i: abs(up_l[i]))
+    _clear_curves(arm, ['pose.bones["Root"].location', 'pose.bones["Root"].rotation'])
+    for i in range(3):
+        _remove_driver(arm, root, "location", i)
+    root.location = (0, 0, 0)
+    root.rotation_mode = 'XYZ'
+    root.rotation_euler = (0, 0, 0)
+    dfc, sfc = _fcurve(arm, DIST_PATH, -1), _fcurve(arm, STEER_PATH, -1)
+    if dfc is None or not len(dfc.keyframe_points):
+        return {"mode": "none", "keys": 0, "distance": 0.0, "heading": 0.0}
+    d_keys = [kp.co.x for kp in dfc.keyframe_points]
+    f_lo, f_hi = int(math.floor(min(d_keys))), int(math.ceil(max(d_keys)))
+    if sfc is not None and len(sfc.keyframe_points):
+        f_lo = min(f_lo, int(math.floor(sfc.keyframe_points[0].co.x)))
+    turning = any(abs(_dist_at(arm, f + 1) - _dist_at(arm, f)) > 1e-6 and
+                  abs(_steer_at(arm, f + 0.5)) > math.radians(0.1) for f in range(f_lo, f_hi))
+    total = _dist_at(arm, f_hi) - _dist_at(arm, f_lo)
+    if not turning:  # live: the body's forward position IS the distance
+        sign = 1.0 if fwd_l[ax_f] > 0 else -1.0
+        _driver(arm, root, "location", ax_f, "distance", DIST_PATH,
+                "distance" if sign > 0 else "-distance")
+        return {"mode": "straight", "keys": 0, "distance": total, "heading": 0.0}
+    if f_hi - f_lo > 20000:
+        raise ToolError("That drive is too long to compute (over 20,000 frames)")
+    wheels = info["wheels"]
+    centers = {w["bone"]: Vector(w["center"]) for w in wheels}
+    front = [c for b, c in centers.items() if ".F." in b]
+    rear = [c for b, c in centers.items() if ".B." in b] or \
+        [min(centers.values(), key=lambda c: c.dot(fwd))]
+    rear_c = sum(rear, Vector()) / len(rear)
+    wheelbase = ((sum(front, Vector()) / len(front)) - rear_c).dot(fwd) if front else 0.0
+    head = root.bone.head_local.copy()
+    lead = (head - rear_c).dot(fwd)
+    heading, pos = 0.0, rear_c.copy()
+    frames, locs, heads = [], [], []
+    prev = _dist_at(arm, f_lo)
+    for f in range(f_lo, f_hi + 1):
+        for sub in range(4):  # integrate in quarter frames
+            t = f - 1 + (sub + 1) / 4 if f > f_lo else f
+            if f == f_lo:
+                break
+            d = _dist_at(arm, t)
+            ds, prev = d - prev, d
+            delta = _steer_at(arm, t - 0.125)
+            dh = ds * math.tan(max(-1.2, min(1.2, delta))) / wheelbase if wheelbase > 1e-4 \
+                else 0.0
+            mid = heading + dh / 2
+            pos += (fwd * math.cos(mid) + left * math.sin(mid)) * ds
+            heading += dh
+        h_vec = fwd * math.cos(heading) + left * math.sin(heading)
+        center = pos + h_vec * lead
+        frames.append(f)
+        locs.append(rest_inv @ Vector((center.x - head.x, center.y - head.y, 0.0)))
+        heads.append(heading * (1.0 if up_l[ax_u] > 0 else -1.0))
+    must = sorted({int(round(x)) for x in d_keys} |
+                  {int(round(kp.co.x)) for kp in (sfc.keyframe_points if sfc else [])})
+    n = 0
+    for i in range(3):
+        vals = [v[i] for v in locs]
+        if max(vals) - min(vals) > 1e-5:
+            n += _fit_channel(arm, root, "location", i, frames, vals, PATH_TOL_M, must,
+                              GROUP_PATH)
+    n += _fit_channel(arm, root, "rotation_euler", ax_u, frames, heads,
+                      math.radians(PATH_TOL_DEG), must, GROUP_PATH)
+    return {"mode": "path", "keys": n, "distance": total, "heading": math.degrees(heading)}
 
 
 def _extend_scene_end(frame):
@@ -2471,90 +2684,6 @@ def _extend_scene_end(frame):
         sc.frame_end = int(math.ceil(frame))
         return f"; scene end frame extended to {sc.frame_end}"
     return ""
-
-
-def _bake_vehicle(arm):
-    """Bake Root motion and wheel spin from the stored drive segments and the keyed steering.
-    Returns (frames baked, distance, final heading in degrees) or None if nothing to drive."""
-    try:
-        segments = json.loads(arm.get("v12_drive", "[]"))
-    except ValueError:
-        segments = []
-    info, fwd = _rig_info(arm)
-    wheels = info["wheels"]
-    _clear_curves(arm, ['pose.bones["Root"]'] +
-                  [f'pose.bones["{w["bone"]}"].rotation' for w in wheels])
-    root = arm.pose.bones.get("Root")
-    if not segments or root is None:
-        if root is not None:
-            root.location = (0, 0, 0)
-            root.rotation_mode = 'QUATERNION'
-            root.rotation_quaternion = (1, 0, 0, 0)
-        for w in wheels:
-            pb = arm.pose.bones.get(w["bone"])
-            if pb is not None:
-                pb.rotation_mode = 'XYZ'
-                pb.rotation_euler[1] = 0.0
-        return None
-    up = Vector((0, 0, 1))
-    left = up.cross(fwd)  # rolling forward = positive rotation about the vehicle's left
-    centers = {w["bone"]: Vector(w["center"]) for w in wheels}
-    front = [c for b, c in centers.items() if ".F." in b]
-    rear = [c for b, c in centers.items() if ".B." in b] or \
-        [min(centers.values(), key=lambda c: c.dot(fwd))]
-    front_c = sum(front, Vector()) / len(front) if front else None
-    rear_c = sum(rear, Vector()) / len(rear)
-    wheelbase = (front_c - rear_c).dot(fwd) if front_c is not None else 0.0
-    rest = root.bone.matrix_local.to_3x3()
-    rest_inv = rest.inverted()
-    head = root.bone.head_local.copy()
-    lead = (head - rear_c).dot(fwd)  # root's distance ahead of the rear axle
-    # frames: from the first segment (or steering key) to the last
-    f_lo = min(sg["start"] for sg in segments)
-    f_hi = max(sg["start"] + sg["frames"] for sg in segments)
-    for pb in _steer_bones(arm):
-        fc = _fcurve(arm, f'pose.bones["{pb.name}"].rotation_euler', 1)
-        if fc and len(fc.keyframe_points):
-            f_lo = min(f_lo, int(fc.keyframe_points[0].co.x))
-    f_lo, f_hi = int(math.floor(f_lo)), int(math.ceil(f_hi))
-    if f_hi - f_lo > 20000:
-        raise ToolError("That drive is too long to bake (over 20,000 frames)")
-    root.rotation_mode = 'QUATERNION'
-    spin = {}
-    for w in wheels:
-        pb = arm.pose.bones.get(w["bone"])
-        if pb is not None:
-            pb.rotation_mode = 'XYZ'
-            spin[pb] = (1.0 if w["bone"].endswith(".L") else -1.0) / max(1e-4, w["radius"])
-    heading, pos = 0.0, rear_c.copy()
-    prev = _drive_distance(segments, f_lo)
-    for f in range(f_lo, f_hi + 1):
-        dist = _drive_distance(segments, f)
-        ds = dist - prev
-        prev = dist
-        if f > f_lo and abs(ds) > 0:
-            delta = _steer_at(arm, f - 0.5)
-            dh = ds * math.tan(max(-1.2, min(1.2, delta))) / wheelbase if wheelbase > 1e-4 else 0
-            mid = heading + dh / 2
-            pos += (fwd * math.cos(mid) + left * math.sin(mid)) * ds
-            heading += dh
-        h_vec = fwd * math.cos(heading) + left * math.sin(heading)
-        center = pos + h_vec * lead
-        move = Vector((center.x - head.x, center.y - head.y, 0.0))
-        root.location = rest_inv @ move
-        root.rotation_quaternion = Matrix.Rotation(heading, 3, rest_inv @ up).to_quaternion() \
-            if abs(heading) > 1e-9 else (1, 0, 0, 0)
-        root.keyframe_insert("location", frame=f)
-        root.keyframe_insert("rotation_quaternion", frame=f)
-        for pb, k in spin.items():
-            pb.rotation_euler[1] = k * dist
-            pb.keyframe_insert("rotation_euler", index=1, frame=f)
-    for fc in _all_fcurves(arm):  # baked every frame: straight lines between them
-        if fc.data_path.startswith('pose.bones["Root"]') or \
-                any(fc.data_path == f'pose.bones["{w["bone"]}"].rotation_euler' for w in wheels):
-            for kp in fc.keyframe_points:
-                kp.interpolation = 'LINEAR'
-    return f_hi - f_lo + 1, _drive_distance(segments, f_hi), math.degrees(heading)
 
 
 def _fps():
@@ -2582,32 +2711,30 @@ def _fps():
       })
 def t_animate_steering(a, st):
     arm = _vehicle_rig(a["rig"])
-    steer = _steer_bones(arm)
-    if not steer:
+    if not _steer_bones(arm):
         raise ToolError(f"'{arm.name}' has no steering bones (it was rigged without steering)")
+    root = _ensure_controls(arm)
     fps = _fps()
     ramp, hold = a["turn_seconds"] * fps, a["hold_seconds"] * fps
-    ang = math.radians(abs(a["angle"]))
+    ang = abs(a["angle"])
     seq = _STEER_SEQ[a["pattern"]]
-    if seq and ang < math.radians(0.5):
+    if seq and ang < 0.5:
         raise ToolError("The steering angle is 0°, so the wheels wouldn't turn")
-    curves = [_fcurve(arm, f'pose.bones["{pb.name}"].rotation_euler', i)
-              for pb in steer for i in range(3)]
-    curves = [fc for fc in curves if fc is not None]
+    fc = _fcurve(arm, STEER_PATH, -1)
     start = a["start_frame"]
     if start == 0:  # chain onto earlier steering steps instead of replacing them
-        ends = [fc.keyframe_points[-1].co.x for fc in curves if len(fc.keyframe_points)]
-        start = int(round(max(ends))) if ends else 1
-    for fc in curves:  # keys from the start frame on are replaced; earlier ones stay
+        start = int(round(fc.keyframe_points[-1].co.x)) if fc and len(fc.keyframe_points) \
+            else 1
+    start_val = math.degrees(_steer_at(arm, start)) if fc and len(fc.keyframe_points) else 0.0
+    if fc is not None:  # keys from the start frame on are replaced; earlier ones stay
         for kp in reversed(list(fc.keyframe_points)):
             if kp.co.x >= start - 0.01:
                 fc.keyframe_points.remove(kp)
-    start_val = _steer_at(arm, start) if any(len(fc.keyframe_points) for fc in curves) else 0.0
     keys = [(start, start_val)]
     f = float(start)
     for sgn in seq:
         prev_val = keys[-1][1]
-        f += ramp * (2 if prev_val and prev_val != sgn * ang else 1)  # lock to lock is longer
+        f += ramp * (2 if prev_val and prev_val * sgn < 0 else 1)  # lock to lock is longer
         keys.append((f, sgn * ang))
         f += hold
         keys.append((f, sgn * ang))
@@ -2621,19 +2748,24 @@ def t_animate_steering(a, st):
         if hold > 0:
             f += hold
             keys.append((f, 0.0))
-    for pb in steer:
-        pb.rotation_mode = 'XYZ'
-        for frame, val in keys:
-            pb.rotation_euler = (0.0, val, 0.0)
-            pb.keyframe_insert("rotation_euler", frame=frame)
+    for frame, val in keys:
+        root["steer"] = val
+        root.keyframe_insert('["steer"]', frame=frame, group=GROUP_STEER)
+    fc = _fcurve(arm, STEER_PATH, -1)
+    for kp in fc.keyframe_points:
+        kp.interpolation = 'BEZIER'
+        kp.handle_left_type = kp.handle_right_type = 'AUTO_CLAMPED'
+    fc.update()
     end = _extend_scene_end(keys[-1][0])
-    baked = _bake_vehicle(arm)
+    res = _update_vehicle(arm)
     words = {1: "left", -1: "right"}
     msg = (f"Steering on '{arm.name}': " +
-           (", then ".join(f"{words[s]} {abs(a['angle']):g}°" for s in seq) or "straight") +
-           f", frames {keys[0][0]:.0f}–{keys[-1][0]:.0f} ({fps:g} fps)")
-    if baked:
-        msg += f"; the drive was re-baked to follow it (heading change {baked[2]:+.0f}°)"
+           (", then ".join(f"{words[s]} {ang:g}°" for s in seq) or "straight") +
+           f", frames {keys[0][0]:.0f}–{keys[-1][0]:.0f} ({fps:g} fps; {len(keys)} keys on its "
+           "'steer' curve)")
+    if res["mode"] == "path":
+        msg += (f"; the drive now follows it, turning {abs(res['heading']):.0f}° "
+                f"{'left' if res['heading'] > 0 else 'right'} ({res['keys']} path keys)")
     return msg + end, arm
 
 
@@ -2646,7 +2778,7 @@ def t_animate_steering(a, st):
           "seconds": P_num("how long the drive takes", 4, 0.1, 3600),
           "start_frame": P_int("frame where the drive starts; 0 = right after any earlier "
                                "drive (or frame 1)", 0, -100000, 100000),
-          "ease": P_bool("speed up at the start and slow down at the end", True),
+          "ease": P_bool("speed up at the start and slow down to a stop at the end", True),
           "replace": P_bool("replace earlier drives on this rig instead of adding after them",
                             False),
       })
@@ -2654,40 +2786,40 @@ def t_animate_drive(a, st):
     arm = _vehicle_rig(a["rig"])
     if abs(a["distance"]) < 1e-4:
         raise ToolError("The distance is zero")
-    scale = arm.matrix_world.to_scale()
-    try:
-        segs = [] if a["replace"] else json.loads(arm.get("v12_drive", "[]"))
-    except ValueError:
-        segs = []
+    _ensure_controls(arm)
+    fc = _fcurve(arm, DIST_PATH, -1)
+    if a["replace"] and fc is not None:
+        _clear_curves(arm, [DIST_PATH])
+        arm.pose.bones["Root"]["distance"] = 0.0
+        fc = None
+    start = a["start_frame"]
+    if start == 0:
+        start = int(round(fc.keyframe_points[-1].co.x)) if fc and len(fc.keyframe_points) \
+            else 1
     frames = max(1, round(a["seconds"] * _fps()))
-    if a["start_frame"] == 0:
-        a = dict(a, start_frame=max((sg["start"] + sg["frames"] for sg in segs), default=1))
-    segs.append({"start": a["start_frame"], "frames": frames,
-                 "distance": a["distance"] / max(1e-6, (scale.x + scale.y) / 2),
-                 "ease": bool(a["ease"])})
-    arm["v12_drive"] = json.dumps(segs)
-    n, dist, heading = _bake_vehicle(arm)
-    end = _extend_scene_end(a["start_frame"] + frames)
-    turn = f"; following the steering, the vehicle ends turned {abs(heading):.0f}° " \
-        f"{'left' if heading > 0 else 'right'}" if abs(heading) >= 1 else ""
+    scale = arm.matrix_world.to_scale()
+    _key_distance(arm, start, frames, a["distance"] / max(1e-6, (scale.x + scale.y) / 2),
+                  bool(a["ease"]))
+    res = _update_vehicle(arm)
+    end = _extend_scene_end(start + frames)
+    how = ("the body and wheels follow the 'distance' curve live" if res["mode"] == "straight"
+           else f"following the steering, it turns {abs(res['heading']):.0f}° "
+                f"{'left' if res['heading'] > 0 else 'right'} overall ({res['keys']} path keys)")
     return (f"'{arm.name}' drives {abs(a['distance']):g} m "
             f"{'forward' if a['distance'] > 0 else 'in reverse'} over {a['seconds']:g} s "
-            f"(frames {a['start_frame']}–{a['start_frame'] + frames}); wheels roll to match "
-            f"({n} frames baked){turn}{end}"), arm
+            f"(frames {start}–{start + frames}, 2 keys on its 'distance' curve"
+            f"{', easing in and out' if a['ease'] else ', constant speed'}); {how}{end}"), arm
 
 
 def _vehicle_motion_text(arm):
     """Measured motion of a vehicle rig, for the visual check (one still image can't show it)."""
     out = []
-    steer = _steer_bones(arm)
-    fcs = [_fcurve(arm, f'pose.bones["{pb.name}"].rotation_euler', 1) for pb in steer]
-    fcs = [fc for fc in fcs if fc and len(fc.keyframe_points)]
-    if fcs:
-        fc = fcs[0]
-        f0, f1 = int(fc.keyframe_points[0].co.x), int(math.ceil(fc.keyframe_points[-1].co.x))
+    sfc, dfc = _fcurve(arm, STEER_PATH, -1), _fcurve(arm, DIST_PATH, -1)
+    if sfc is not None and len(sfc.keyframe_points):
+        f0, f1 = int(sfc.keyframe_points[0].co.x), int(math.ceil(sfc.keyframe_points[-1].co.x))
         phases, cur = [], None
         for f in range(f0, f1 + 1):
-            d = math.degrees(fc.evaluate(f))
+            d = sfc.evaluate(f)
             state = "left" if d > 2 else "right" if d < -2 else "straight"
             if cur is None or state != cur[0]:
                 cur = [state, f, f, abs(d)]
@@ -2696,34 +2828,36 @@ def _vehicle_motion_text(arm):
         out.append("steering over time: " + ", then ".join(
             f"{p[0]}" + (f" up to {p[3]:.0f}°" if p[0] != "straight" else "") +
             f" (frames {p[1]}–{p[2]})" for p in phases) + " (left/right from the driver's seat)")
-    try:
-        segs = json.loads(arm.get("v12_drive", "[]"))
-    except ValueError:
-        segs = []
     root = arm.pose.bones.get("Root")
-    if segs and root is not None:
-        f0 = min(sg["start"] for sg in segs)
-        f1 = max(sg["start"] + sg["frames"] for sg in segs)
-        sc = _scene()
-        keep = sc.frame_current
-        mats = []
-        for f in (f0, f1):
-            sc.frame_set(f)
-            mats.append(arm.matrix_world @ root.matrix)
-        sc.frame_set(keep)
-        moved = (mats[1].translation - mats[0].translation).length
-        info, fwd = _rig_info(arm)
-        h0 = (mats[0].to_3x3() @ (root.bone.matrix_local.to_3x3().inverted() @ fwd))
-        h1 = (mats[1].to_3x3() @ (root.bone.matrix_local.to_3x3().inverted() @ fwd))
-        turn = math.degrees(math.atan2(h0.cross(h1).z, h0.dot(h1)))
-        legs = ", then ".join(
-            f"{abs(sg['distance']):.1f} m {'forward' if sg['distance'] > 0 else 'in reverse'} "
-            f"(frames {sg['start']}–{sg['start'] + sg['frames']})"
-            for sg in sorted(segs, key=lambda sg: sg["start"]))
-        out.append(f"driving: {legs}; the body ends {moved:.1f} m from where it started, "
-                   f"heading turned {abs(turn):.0f}° {'left' if turn > 0 else 'right'}; "
-                   "wheels roll with the motion")
+    if dfc is not None and len(dfc.keyframe_points) > 1 and root is not None:
+        pts = sorted((kp.co.x, kp.co.y) for kp in dfc.keyframe_points)
+        legs = [(a, b) for a, b in zip(pts, pts[1:]) if abs(b[1] - a[1]) > 1e-4]
+        if legs:
+            f0, f1 = int(legs[0][0][0]), int(math.ceil(legs[-1][1][0]))
+            sc = _scene()
+            keep = sc.frame_current
+            mats = []
+            for f in (f0, f1):
+                sc.frame_set(f)
+                mats.append(arm.matrix_world @ root.matrix)
+            sc.frame_set(keep)
+            moved = (mats[1].translation - mats[0].translation).length
+            info, fwd = _rig_info(arm)
+            rinv = root.bone.matrix_local.to_3x3().inverted()
+            h0, h1 = mats[0].to_3x3() @ (rinv @ fwd), mats[1].to_3x3() @ (rinv @ fwd)
+            turn = math.degrees(math.atan2(h0.cross(h1).z, h0.dot(h1)))
+            desc = ", then ".join(
+                f"{abs(b[1] - a[1]):.1f} m {'forward' if b[1] > a[1] else 'in reverse'} "
+                f"(frames {a[0]:.0f}–{b[0]:.0f})" for a, b in legs)
+            out.append(f"driving: {desc}; the body ends {moved:.1f} m from where it started, "
+                       f"heading turned {abs(turn):.0f}° {'left' if turn > 0 else 'right'}; "
+                       "wheels roll with the motion")
     return "; ".join(out) if out else "not animated"
+
+
+def _vehicle_rigs_animated():
+    return [o for o in _scene().objects if o.type == 'ARMATURE' and o.get("v12_rig") and
+            _fcurve(o, DIST_PATH, -1) is not None]
 
 
 # =============================================================================
@@ -4076,12 +4210,8 @@ def scene_snapshot():
             info = json.loads(a["v12_rig"])
         except ValueError:
             continue
-        keyed = []
-        if any(_fcurve(a, f'pose.bones["{pb.name}"].rotation_euler', 1) is not None
-               for pb in _steer_bones(a)):
-            keyed.append("steering")
-        if a.get("v12_drive", "[]") not in ("", "[]"):
-            keyed.append("driving")
+        keyed = [w for w, path in (("steering", STEER_PATH), ("driving", DIST_PATH))
+                 if _fcurve(a, path, -1) is not None]
         rigs.append({"rig": a.name, "vehicle": info.get("vehicle"),
                      "wheels": [w["bone"] for w in info.get("wheels", [])],
                      "steering_bones": bool(info.get("steering")),
@@ -5758,6 +5888,7 @@ class V12State(bpy.types.PropertyGroup):
     failed_json: bpy.props.StringProperty(default="[]")
     views_dir: bpy.props.StringProperty(default="")
     plan_label: bpy.props.StringProperty(default="Plan")
+    auto_ran: bpy.props.BoolProperty(default=False)
 
 
 _JOBS = {}  # id -> poll function; each background job polls its own queue
@@ -5873,9 +6004,12 @@ def _load_plan(plan, usage, label, autorun=None):
     if autorun is None:
         autorun = cfg["autorun"]
     if all_ready and autorun:
-        st.status = f"{label} ready ({summary}) — running…"
+        st.status = f"{label} ready ({summary}) — running it now, because Jev is confident " \
+                    "about every step…"
+        st.auto_ran = True
         _run_from_timer()
     else:
+        st.auto_ran = False
         st.status = f"{label}: review the steps, then press Run. Nothing changes until you do. " \
                     f"({summary})"
 
@@ -5898,6 +6032,11 @@ def _do_run(st):
             st.status = f"Step {i + 1} needs your approval — tick its checkbox, then Run."
             return False
     todo = [s for s in st.steps if s.status not in ("done",)]
+    if not todo:
+        st.status = ("Nothing to run: every step is already applied. Plans run by themselves "
+                     "when Jev is confident about every step; untick 'Run immediately when "
+                     "every step is confident' in the preferences to always review first.")
+        return False
     cfg_dl = cfg_from_prefs()
     pending = []
     for s in todo:
@@ -5922,7 +6061,9 @@ def _do_run(st):
         log(f"RUN {s.tool}: {status} — {msg}")
     failed = next((i for i, s in enumerate(st.steps) if s.status == "failed"), None)
     if failed is None:
-        st.status = f"Done — {len(todo)} step(s) applied. Ctrl+Z undoes the whole plan."
+        how = " automatically (Jev was confident about every step)" if st.auto_ran else ""
+        st.auto_ran = False
+        st.status = f"Done — {len(todo)} step(s) applied{how}. Ctrl+Z undoes the whole plan."
         cfg = cfg_from_prefs()
         if cfg["verify"] and todo:
             skip = _skip_check_reason([s.tool for s in todo])
@@ -6221,6 +6362,30 @@ class V12_OT_open_views(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class V12_OT_update_vehicle(bpy.types.Operator):
+    bl_idname = "v12.update_vehicle"
+    bl_label = "Update vehicle path"
+    bl_description = ("After editing a vehicle's 'steer' or 'distance' curves by hand, "
+                      "recompute where the body goes when it turns. Straight driving and the "
+                      "wheels already follow your edits live")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        rigs = _vehicle_rigs_animated()
+        if not rigs:
+            self.report({'WARNING'}, "No animated vehicle rig in the scene")
+            return {'CANCELLED'}
+        ensure_object_mode()
+        msgs = []
+        for arm in rigs:
+            r = _update_vehicle(arm)
+            msgs.append(f"{arm.name}: " + ("straight, live" if r["mode"] == "straight" else
+                                           f"turns {r['heading']:+.0f}°, {r['keys']} path keys"))
+        context.window_manager.v12.status = "Vehicle path updated — " + "; ".join(msgs)
+        context.scene.frame_set(context.scene.frame_current)
+        return {'FINISHED'}
+
+
 class V12_OT_test(bpy.types.Operator):
     bl_idname = "v12.test"
     bl_label = "Test connections"
@@ -6374,7 +6539,11 @@ class V12_PT_panel(bpy.types.Panel):
                         _wrap(sb, "route " + s.route, width - 20)
             row = plan.row(align=True)
             row.enabled = not st.busy
-            row.operator("v12.run", icon='PLAY')
+            sub = row.row(align=True)
+            pending = any(s.status != "done" for s in st.steps)
+            sub.enabled = pending
+            sub.operator("v12.run", icon='PLAY',
+                         text="Run" if pending else "Applied")
             row.operator("v12.clear", icon='TRASH')
 
         vb = layout.box()
@@ -6398,6 +6567,14 @@ class V12_PT_panel(bpy.types.Panel):
         sub.enabled = bool(st.views_dir)
         sub.operator("v12.open_views", text="", icon='FILE_FOLDER')
 
+        if _vehicle_rigs_animated():
+            ab = layout.box()
+            ab.label(text="Vehicle animation", icon='AUTO')
+            _wrap(ab, "Edit the 'steer' and 'distance' curves on the Root bone (Graph Editor). "
+                      "Wheels and straight driving follow live; press this after changing "
+                      "timing on a turning drive.", width - 20)
+            ab.operator("v12.update_vehicle", icon='FILE_REFRESH')
+
         tb = layout.box()
         tb.operator("v12.test", icon='LINKED')
         if st.test_result:
@@ -6412,7 +6589,7 @@ class V12_PT_panel(bpy.types.Panel):
 
 classes = (V12Preferences, V12Step, V12Check, V12State, V12_OT_plan, V12_OT_run,
            V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_fix, V12_OT_pick_asset,
-           V12_OT_open_views,
+           V12_OT_open_views, V12_OT_update_vehicle,
            V12_OT_test,
            V12_PT_panel)
 
