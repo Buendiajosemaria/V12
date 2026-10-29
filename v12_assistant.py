@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 8, 4),
+    "version": (0, 9, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -126,8 +126,9 @@ SUBSYSTEMS = {
                  "patterns (wood, stone, bricks, checker) and UV unwrapping. Not lights.",
     "rigging": "Skeletons and rigs: creating armatures/bones, binding a mesh to bones with "
                "automatic weights, and rigging vehicles so their wheels spin and steer.",
-    "animation": "Motion over time: keyframes on position, rotation or scale at a frame, and the "
-                 "scene's start/end frame and frame rate. Not physics simulations.",
+    "animation": "Motion over time: keyframes on position, rotation or scale at a frame, "
+                 "animating a rigged vehicle (steering its wheels, driving it), and the scene's "
+                 "start/end frame and frame rate. Not physics simulations.",
     "simulation": "Physics: objects that fall and collide (rigid body), cloth, collision objects, "
                   "and fluid (liquid or smoke) domains, sources and obstacles.",
     "rendering": "Everything about cameras and lights — adding, moving, aiming, framing, "
@@ -175,7 +176,11 @@ CATEGORIES = {
                    "wheels spin, the front wheels steer and the body moves as one.",
     },
     "animation": {
-        "keyframes": "Recording an object's position, rotation or scale at a specific frame.",
+        "keyframes": "Recording an object's position, rotation or scale at a specific frame. "
+                     "Not for rigged vehicles: steering or driving a vehicle is 'vehicle'.",
+        "vehicle": "Animating a vehicle that has a rig (wheel and steering bones): turning or "
+                   "rotating its front wheels left, right or back to straight over time, or "
+                   "driving it forward or backward with the wheels rolling.",
         "timeline": "Setting the scene's start frame, end frame or frames per second.",
     },
     "simulation": {
@@ -2336,6 +2341,392 @@ def t_rig_vehicle(a, st):
 
 
 # =============================================================================
+# 10d. Tools — VEHICLE ANIMATION (works on rigs made by rig_vehicle)
+# =============================================================================
+# Steering keys go on the Steer bones (rotation about the bone's own Y, which points up:
+# positive = counter-clockwise from above = a LEFT turn). Driving is stored on the rig as
+# segments and baked every frame: the Root moves along a bicycle-model path that follows
+# whatever steering is keyed, and each wheel spins by distance / radius. Steering and
+# driving can be added in either order; each one re-bakes the motion.
+
+_STEER_PATTERNS = {
+    "left": "Turn the front wheels to the left (and back to straight).",
+    "right": "Turn the front wheels to the right (and back to straight).",
+    "left_then_right": "Steer left first, then right.",
+    "right_then_left": "Steer right first, then left.",
+    "slalom": "Weave: left, right, left, right.",
+    "straight": "Set the wheels straight (no turn) at the start frame.",
+}
+_STEER_SEQ = {"left": [1], "right": [-1], "left_then_right": [1, -1],
+              "right_then_left": [-1, 1], "slalom": [1, -1, 1, -1], "straight": []}
+
+
+def _vehicle_rig(obj):
+    """The rig_vehicle armature for obj (the rig itself, the vehicle, or one of its parts)."""
+    if obj.type == 'ARMATURE' and obj.get("v12_rig"):
+        return obj
+    for o in [obj, *_parents(obj)]:
+        if o.type == 'ARMATURE' and o.get("v12_rig"):
+            return o
+    for a in bpy.data.objects:
+        if a.type == 'ARMATURE' and a.get("v12_rig"):
+            try:
+                if json.loads(a["v12_rig"]).get("vehicle", "").lower() == obj.name.lower():
+                    return a
+            except ValueError:
+                pass
+    raise ToolError(f"'{obj.name}' has no vehicle rig yet; rig it as a vehicle first")
+
+
+def _parents(o):
+    out = []
+    while o.parent is not None and o.parent not in out:
+        o = o.parent
+        out.append(o)
+    return out
+
+
+def _rig_info(arm):
+    info = json.loads(arm["v12_rig"])
+    f = info.get("front", "-Y")
+    fwd = Vector((0, 0, 0))
+    fwd["XY".index(f[1])] = -1.0 if f[0] == "-" else 1.0
+    return info, fwd
+
+
+def _fcurve(arm, path, index):
+    ad = arm.animation_data
+    act = ad.action if ad else None
+    if act is None:
+        return None
+    try:
+        return act.fcurves.find(path, index=index)
+    except AttributeError:  # layered actions (Blender 4.4+): search every channelbag
+        for layer in getattr(act, "layers", []):
+            for strip in layer.strips:
+                for bag in getattr(strip, "channelbags", []):
+                    fc = bag.fcurves.find(path, index=index)
+                    if fc is not None:
+                        return fc
+    return None
+
+
+def _all_fcurves(arm):
+    ad = arm.animation_data
+    act = ad.action if ad else None
+    if act is None:
+        return []
+    try:
+        return list(act.fcurves)
+    except AttributeError:
+        return [fc for layer in getattr(act, "layers", []) for strip in layer.strips
+                for bag in getattr(strip, "channelbags", []) for fc in bag.fcurves]
+
+
+def _steer_bones(arm):
+    return [pb for pb in arm.pose.bones if pb.name.startswith("Steer.")]
+
+
+def _steer_at(arm, frame):
+    """Steering angle in radians at a frame (positive = left), averaged over Steer bones."""
+    vals = []
+    for pb in _steer_bones(arm):
+        fc = _fcurve(arm, f'pose.bones["{pb.name}"].rotation_euler', 1)
+        vals.append(fc.evaluate(frame) if fc else 0.0)
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def _clear_curves(arm, prefixes):
+    ad = arm.animation_data
+    act = ad.action if ad else None
+    if act is None:
+        return
+    for fc in _all_fcurves(arm):
+        if any(fc.data_path.startswith(p) for p in prefixes):
+            try:
+                act.fcurves.remove(fc)
+            except (AttributeError, RuntimeError):
+                for layer in getattr(act, "layers", []):
+                    for strip in layer.strips:
+                        for bag in getattr(strip, "channelbags", []):
+                            if fc in list(bag.fcurves):
+                                bag.fcurves.remove(fc)
+
+
+def _drive_distance(segments, frame):
+    """Distance driven (m, rig space) by a frame: each segment eases 0 -> distance."""
+    total = 0.0
+    for sg in segments:
+        t = (frame - sg["start"]) / max(1, sg["frames"])
+        t = min(1.0, max(0.0, t))
+        if sg.get("ease", True):
+            t = t * t * (3 - 2 * t)
+        total += sg["distance"] * t
+    return total
+
+
+def _extend_scene_end(frame):
+    sc = _scene()
+    if frame > sc.frame_end:
+        sc.frame_end = int(math.ceil(frame))
+        return f"; scene end frame extended to {sc.frame_end}"
+    return ""
+
+
+def _bake_vehicle(arm):
+    """Bake Root motion and wheel spin from the stored drive segments and the keyed steering.
+    Returns (frames baked, distance, final heading in degrees) or None if nothing to drive."""
+    try:
+        segments = json.loads(arm.get("v12_drive", "[]"))
+    except ValueError:
+        segments = []
+    info, fwd = _rig_info(arm)
+    wheels = info["wheels"]
+    _clear_curves(arm, ['pose.bones["Root"]'] +
+                  [f'pose.bones["{w["bone"]}"].rotation' for w in wheels])
+    root = arm.pose.bones.get("Root")
+    if not segments or root is None:
+        if root is not None:
+            root.location = (0, 0, 0)
+            root.rotation_mode = 'QUATERNION'
+            root.rotation_quaternion = (1, 0, 0, 0)
+        for w in wheels:
+            pb = arm.pose.bones.get(w["bone"])
+            if pb is not None:
+                pb.rotation_mode = 'XYZ'
+                pb.rotation_euler[1] = 0.0
+        return None
+    up = Vector((0, 0, 1))
+    left = up.cross(fwd)  # rolling forward = positive rotation about the vehicle's left
+    centers = {w["bone"]: Vector(w["center"]) for w in wheels}
+    front = [c for b, c in centers.items() if ".F." in b]
+    rear = [c for b, c in centers.items() if ".B." in b] or \
+        [min(centers.values(), key=lambda c: c.dot(fwd))]
+    front_c = sum(front, Vector()) / len(front) if front else None
+    rear_c = sum(rear, Vector()) / len(rear)
+    wheelbase = (front_c - rear_c).dot(fwd) if front_c is not None else 0.0
+    rest = root.bone.matrix_local.to_3x3()
+    rest_inv = rest.inverted()
+    head = root.bone.head_local.copy()
+    lead = (head - rear_c).dot(fwd)  # root's distance ahead of the rear axle
+    # frames: from the first segment (or steering key) to the last
+    f_lo = min(sg["start"] for sg in segments)
+    f_hi = max(sg["start"] + sg["frames"] for sg in segments)
+    for pb in _steer_bones(arm):
+        fc = _fcurve(arm, f'pose.bones["{pb.name}"].rotation_euler', 1)
+        if fc and len(fc.keyframe_points):
+            f_lo = min(f_lo, int(fc.keyframe_points[0].co.x))
+    f_lo, f_hi = int(math.floor(f_lo)), int(math.ceil(f_hi))
+    if f_hi - f_lo > 20000:
+        raise ToolError("That drive is too long to bake (over 20,000 frames)")
+    root.rotation_mode = 'QUATERNION'
+    spin = {}
+    for w in wheels:
+        pb = arm.pose.bones.get(w["bone"])
+        if pb is not None:
+            pb.rotation_mode = 'XYZ'
+            spin[pb] = (1.0 if w["bone"].endswith(".L") else -1.0) / max(1e-4, w["radius"])
+    heading, pos = 0.0, rear_c.copy()
+    prev = _drive_distance(segments, f_lo)
+    for f in range(f_lo, f_hi + 1):
+        dist = _drive_distance(segments, f)
+        ds = dist - prev
+        prev = dist
+        if f > f_lo and abs(ds) > 0:
+            delta = _steer_at(arm, f - 0.5)
+            dh = ds * math.tan(max(-1.2, min(1.2, delta))) / wheelbase if wheelbase > 1e-4 else 0
+            mid = heading + dh / 2
+            pos += (fwd * math.cos(mid) + left * math.sin(mid)) * ds
+            heading += dh
+        h_vec = fwd * math.cos(heading) + left * math.sin(heading)
+        center = pos + h_vec * lead
+        move = Vector((center.x - head.x, center.y - head.y, 0.0))
+        root.location = rest_inv @ move
+        root.rotation_quaternion = Matrix.Rotation(heading, 3, rest_inv @ up).to_quaternion() \
+            if abs(heading) > 1e-9 else (1, 0, 0, 0)
+        root.keyframe_insert("location", frame=f)
+        root.keyframe_insert("rotation_quaternion", frame=f)
+        for pb, k in spin.items():
+            pb.rotation_euler[1] = k * dist
+            pb.keyframe_insert("rotation_euler", index=1, frame=f)
+    for fc in _all_fcurves(arm):  # baked every frame: straight lines between them
+        if fc.data_path.startswith('pose.bones["Root"]') or \
+                any(fc.data_path == f'pose.bones["{w["bone"]}"].rotation_euler' for w in wheels):
+            for kp in fc.keyframe_points:
+                kp.interpolation = 'LINEAR'
+    return f_hi - f_lo + 1, _drive_distance(segments, f_hi), math.degrees(heading)
+
+
+def _fps():
+    r = _scene().render
+    return r.fps / (r.fps_base or 1.0)
+
+
+@tool("animate_steering", "animation", "vehicle",
+      "Turn (rotate) a rigged vehicle's front wheels to steer, as animation over time: left, "
+      "right, left then right, a weave, or back to straight (0°), with how fast each turn is "
+      "and how long it's held. Timing, waits and pauses are part of this one step. Use this "
+      "for any 'set the rotation of the front wheels' on a vehicle that has a rig.",
+      params={
+          "rig": P_obj("the vehicle rig, or the vehicle itself"),
+          "pattern": P_choice("the steering sequence", _STEER_PATTERNS, "left_then_right"),
+          "angle": P_num("how far the wheels turn, in degrees (the direction comes from the "
+                         "pattern, so the sign doesn't matter; 0 for straight)", 25, -45, 45),
+          "start_frame": P_int("frame where the first turn starts; 0 = right after any "
+                               "steering already animated (or frame 1)", 0, -100000, 100000),
+          "turn_seconds": P_num("seconds each turn takes (straight to full lock)", 0.5, 0.05,
+                                30),
+          "hold_seconds": P_num("seconds each turn is held before the next move (a pause or "
+                                "wait goes here)", 1.0, 0, 120),
+          "return_straight": P_bool("straighten the wheels at the end", True),
+      })
+def t_animate_steering(a, st):
+    arm = _vehicle_rig(a["rig"])
+    steer = _steer_bones(arm)
+    if not steer:
+        raise ToolError(f"'{arm.name}' has no steering bones (it was rigged without steering)")
+    fps = _fps()
+    ramp, hold = a["turn_seconds"] * fps, a["hold_seconds"] * fps
+    ang = math.radians(abs(a["angle"]))
+    seq = _STEER_SEQ[a["pattern"]]
+    if seq and ang < math.radians(0.5):
+        raise ToolError("The steering angle is 0°, so the wheels wouldn't turn")
+    curves = [_fcurve(arm, f'pose.bones["{pb.name}"].rotation_euler', i)
+              for pb in steer for i in range(3)]
+    curves = [fc for fc in curves if fc is not None]
+    start = a["start_frame"]
+    if start == 0:  # chain onto earlier steering steps instead of replacing them
+        ends = [fc.keyframe_points[-1].co.x for fc in curves if len(fc.keyframe_points)]
+        start = int(round(max(ends))) if ends else 1
+    for fc in curves:  # keys from the start frame on are replaced; earlier ones stay
+        for kp in reversed(list(fc.keyframe_points)):
+            if kp.co.x >= start - 0.01:
+                fc.keyframe_points.remove(kp)
+    start_val = _steer_at(arm, start) if any(len(fc.keyframe_points) for fc in curves) else 0.0
+    keys = [(start, start_val)]
+    f = float(start)
+    for sgn in seq:
+        prev_val = keys[-1][1]
+        f += ramp * (2 if prev_val and prev_val != sgn * ang else 1)  # lock to lock is longer
+        keys.append((f, sgn * ang))
+        f += hold
+        keys.append((f, sgn * ang))
+    if seq and a["return_straight"]:
+        f += ramp
+        keys.append((f, 0.0))
+    if not seq:  # 'straight': ease back to centre (if turned), then hold there
+        if abs(start_val) > 1e-6:
+            f += ramp
+            keys.append((f, 0.0))
+        if hold > 0:
+            f += hold
+            keys.append((f, 0.0))
+    for pb in steer:
+        pb.rotation_mode = 'XYZ'
+        for frame, val in keys:
+            pb.rotation_euler = (0.0, val, 0.0)
+            pb.keyframe_insert("rotation_euler", frame=frame)
+    end = _extend_scene_end(keys[-1][0])
+    baked = _bake_vehicle(arm)
+    words = {1: "left", -1: "right"}
+    msg = (f"Steering on '{arm.name}': " +
+           (", then ".join(f"{words[s]} {abs(a['angle']):g}°" for s in seq) or "straight") +
+           f", frames {keys[0][0]:.0f}–{keys[-1][0]:.0f} ({fps:g} fps)")
+    if baked:
+        msg += f"; the drive was re-baked to follow it (heading change {baked[2]:+.0f}°)"
+    return msg + end, arm
+
+
+@tool("animate_drive", "animation", "vehicle",
+      "Drive a rigged vehicle forward or backward over time: the body moves, every wheel "
+      "rolls by the right amount, and the vehicle turns along any steering that is animated.",
+      params={
+          "rig": P_obj("the vehicle rig, or the vehicle itself"),
+          "distance": P_num("meters to drive; negative = reverse", 10, -10000, 10000),
+          "seconds": P_num("how long the drive takes", 4, 0.1, 3600),
+          "start_frame": P_int("frame where the drive starts; 0 = right after any earlier "
+                               "drive (or frame 1)", 0, -100000, 100000),
+          "ease": P_bool("speed up at the start and slow down at the end", True),
+          "replace": P_bool("replace earlier drives on this rig instead of adding after them",
+                            False),
+      })
+def t_animate_drive(a, st):
+    arm = _vehicle_rig(a["rig"])
+    if abs(a["distance"]) < 1e-4:
+        raise ToolError("The distance is zero")
+    scale = arm.matrix_world.to_scale()
+    try:
+        segs = [] if a["replace"] else json.loads(arm.get("v12_drive", "[]"))
+    except ValueError:
+        segs = []
+    frames = max(1, round(a["seconds"] * _fps()))
+    if a["start_frame"] == 0:
+        a = dict(a, start_frame=max((sg["start"] + sg["frames"] for sg in segs), default=1))
+    segs.append({"start": a["start_frame"], "frames": frames,
+                 "distance": a["distance"] / max(1e-6, (scale.x + scale.y) / 2),
+                 "ease": bool(a["ease"])})
+    arm["v12_drive"] = json.dumps(segs)
+    n, dist, heading = _bake_vehicle(arm)
+    end = _extend_scene_end(a["start_frame"] + frames)
+    turn = f"; following the steering, the vehicle ends turned {abs(heading):.0f}° " \
+        f"{'left' if heading > 0 else 'right'}" if abs(heading) >= 1 else ""
+    return (f"'{arm.name}' drives {abs(a['distance']):g} m "
+            f"{'forward' if a['distance'] > 0 else 'in reverse'} over {a['seconds']:g} s "
+            f"(frames {a['start_frame']}–{a['start_frame'] + frames}); wheels roll to match "
+            f"({n} frames baked){turn}{end}"), arm
+
+
+def _vehicle_motion_text(arm):
+    """Measured motion of a vehicle rig, for the visual check (one still image can't show it)."""
+    out = []
+    steer = _steer_bones(arm)
+    fcs = [_fcurve(arm, f'pose.bones["{pb.name}"].rotation_euler', 1) for pb in steer]
+    fcs = [fc for fc in fcs if fc and len(fc.keyframe_points)]
+    if fcs:
+        fc = fcs[0]
+        f0, f1 = int(fc.keyframe_points[0].co.x), int(math.ceil(fc.keyframe_points[-1].co.x))
+        phases, cur = [], None
+        for f in range(f0, f1 + 1):
+            d = math.degrees(fc.evaluate(f))
+            state = "left" if d > 2 else "right" if d < -2 else "straight"
+            if cur is None or state != cur[0]:
+                cur = [state, f, f, abs(d)]
+                phases.append(cur)
+            cur[2], cur[3] = f, max(cur[3], abs(d))
+        out.append("steering over time: " + ", then ".join(
+            f"{p[0]}" + (f" up to {p[3]:.0f}°" if p[0] != "straight" else "") +
+            f" (frames {p[1]}–{p[2]})" for p in phases) + " (left/right from the driver's seat)")
+    try:
+        segs = json.loads(arm.get("v12_drive", "[]"))
+    except ValueError:
+        segs = []
+    root = arm.pose.bones.get("Root")
+    if segs and root is not None:
+        f0 = min(sg["start"] for sg in segs)
+        f1 = max(sg["start"] + sg["frames"] for sg in segs)
+        sc = _scene()
+        keep = sc.frame_current
+        mats = []
+        for f in (f0, f1):
+            sc.frame_set(f)
+            mats.append(arm.matrix_world @ root.matrix)
+        sc.frame_set(keep)
+        moved = (mats[1].translation - mats[0].translation).length
+        info, fwd = _rig_info(arm)
+        h0 = (mats[0].to_3x3() @ (root.bone.matrix_local.to_3x3().inverted() @ fwd))
+        h1 = (mats[1].to_3x3() @ (root.bone.matrix_local.to_3x3().inverted() @ fwd))
+        turn = math.degrees(math.atan2(h0.cross(h1).z, h0.dot(h1)))
+        legs = ", then ".join(
+            f"{abs(sg['distance']):.1f} m {'forward' if sg['distance'] > 0 else 'in reverse'} "
+            f"(frames {sg['start']}–{sg['start'] + sg['frames']})"
+            for sg in sorted(segs, key=lambda sg: sg["start"]))
+        out.append(f"driving: {legs}; the body ends {moved:.1f} m from where it started, "
+                   f"heading turned {abs(turn):.0f}° {'left' if turn > 0 else 'right'}; "
+                   "wheels roll with the motion")
+    return "; ".join(out) if out else "not animated"
+
+
+# =============================================================================
 # 11. Networking (background thread only — never touches bpy)
 # =============================================================================
 
@@ -3477,6 +3868,9 @@ realistic object), use ONE step: "Find a free model of a red sports car named Re
 - To rig something with wheels, use ONE step: "Rig Red Car as a vehicle". "Get a model of a \
 car and rig it" is TWO steps: "Find a free model of a car named Car" and "Rig Car as a vehicle".
 - Every action in the request needs its own step. Do not stop after the first one.
+- To animate a rigged vehicle, use ONE step per motion, with the timing inside it: "Animate \
+Car Rig steering left, then right, holding each turn 1 second", "Drive Car Rig 10 m forward \
+over 4 seconds". Never write "wait" or "pause" steps: waiting is part of the timing.
 - To position or aim several existing cameras around something, use ONE step: "Arrange all \
 cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
 lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
@@ -3593,16 +3987,87 @@ def coerce_args(tool_def, raw):
     return out, notes
 
 
+def _is_top(o):
+    """A top-level thing the user thinks of as one object: no parent, or a vehicle hung on its
+    rig object (not on a bone, which makes it one of the rig's parts)."""
+    p = o.parent
+    return p is None or (p.type == 'ARMATURE' and p.get("v12_rig") and o.parent_type == 'OBJECT')
+
+
 def scene_snapshot():
-    """Capture what the planner needs. Main thread only."""
+    """Capture what the planner needs. Main thread only. Big imported models can have hundreds
+    of parts, so rigs, cameras and lights always come first, each top-level object is listed
+    once with a count of its parts, and only then are single parts added (up to a cap).
+    '_all_names' is for code checks only and is never sent to a model."""
     sc, vl = _scene(), _view_layer()
-    objs = [{"name": o.name, "type": o.type.lower(),
-             "location": [round(x, 2) for x in o.location]} for o in sc.objects][:80]
+    allo = list(sc.objects)
+
+    def entry(o):
+        return {"name": o.name, "type": o.type.lower(),
+                "location": [round(x, 2) for x in o.matrix_world.translation]}
+    kind = {'ARMATURE': 0, 'CAMERA': 1, 'LIGHT': 2}
+    tops = sorted((o for o in allo if _is_top(o) or o.type in kind),
+                  key=lambda o: kind.get(o.type, 3))
+    owner = {}  # each part belongs to its nearest top-level ancestor
+    for o in allo:
+        if _is_top(o) or o.type in kind:
+            continue
+        p = o.parent
+        while p is not None and not _is_top(p):
+            p = p.parent
+        if p is not None:
+            owner.setdefault(p.name, []).append(o)
+    listed, objs = set(), []
+    for o in tops:
+        e = entry(o)
+        parts = owner.get(o.name, [])
+        if parts:
+            e["parts"] = len(parts)
+            e["part_examples"] = [c.name for c in parts[:6]]
+        objs.append(e)
+        listed.add(o.name)
+    cap = max(80, len(objs))
+    for o in allo:
+        if len(objs) >= cap:
+            break
+        if o.name not in listed:
+            objs.append(entry(o))
+            listed.add(o.name)
+    rigs = []
+    for a in (o for o in allo if o.type == 'ARMATURE' and o.get("v12_rig")):
+        try:
+            info = json.loads(a["v12_rig"])
+        except ValueError:
+            continue
+        keyed = []
+        if any(_fcurve(a, f'pose.bones["{pb.name}"].rotation_euler', 1) is not None
+               for pb in _steer_bones(a)):
+            keyed.append("steering")
+        if a.get("v12_drive", "[]") not in ("", "[]"):
+            keyed.append("driving")
+        rigs.append({"rig": a.name, "vehicle": info.get("vehicle"),
+                     "wheels": [w["bone"] for w in info.get("wheels", [])],
+                     "steering_bones": bool(info.get("steering")),
+                     "animated": ", ".join(keyed) or "not yet",
+                     "how_to_animate": f"one step per motion, e.g. 'Animate {a.name} steering "
+                                       f"left, then right' or 'Drive {a.name} 10 m forward'"})
     active = vl.objects.active
     selected = [o.name for o in vl.objects if o.select_get()][:20]
-    return {"active_object": active.name if active else None, "selected": selected,
-            "objects": objs, "frame_range": [sc.frame_start, sc.frame_end],
-            "render_engine": sc.render.engine}
+    out = {"active_object": active.name if active else None, "selected": selected,
+           "object_count": len(allo), "objects": objs,
+           "frame_range": [sc.frame_start, sc.frame_end], "fps": round(_fps(), 3),
+           "render_engine": sc.render.engine, "_all_names": [o.name for o in allo]}
+    if rigs:
+        out["vehicle_rigs"] = rigs
+    if len(objs) < len(allo):
+        out["note"] = (f"{len(allo) - len(objs)} more objects are parts of the listed ones and "
+                       "aren't shown")
+    return out
+
+
+def _llm_scene(scene):
+    """The snapshot as models see it (code-only keys removed)."""
+    return {k: v for k, v in scene.items() if not k.startswith("_")}
 
 
 def _tools_in(subsystem, category=None):
@@ -3617,7 +4082,12 @@ def jev_route(cfg, prompt, instr, scene, usage):
     chooses directly among the concrete tools of both instead of blocking the step.
     """
     state = {"user_request": prompt, "this_step": instr,
-             "scene_objects": [f"{o['name']} ({o['type']})" for o in scene["objects"]][:40]}
+             "scene_objects": [f"{o['name']} ({o['type']}"
+                               + (f", {o['parts']} parts" if o.get("parts") else "") + ")"
+                               for o in scene["objects"]][:40]}
+    if scene.get("vehicle_rigs"):
+        state["vehicle_rigs"] = [f"{r['rig']} rigs {r['vehicle']} (wheels "
+                                 f"{', '.join(r['wheels'])})" for r in scene["vehicle_rigs"]]
     route, confs = [], []
 
     def ask(label, instructions, options):
@@ -3713,6 +4183,30 @@ def check_steps(cfg, prompt, steps, usage, parts=None):
     return multi, p("coverage", 1.0), missing
 
 
+_WAIT = re.compile(r"^\s*(?:then\s+)?(?:wait|pause|hold(?:\s+(?:it|still|there|the\s+\w+))?|"
+                   r"stay|keep\s+\w+)\b[^.]*?\b(\d+(?:\.\d+)?)\s*(?:s\b|secs?\b|seconds?\b|"
+                   r"frames?\b)", re.IGNORECASE)
+
+
+def _fold_waits(steps):
+    """'Wait for 5 seconds' isn't an action: fold it into the step before it as timing
+    ('…, then hold for 5 seconds'), or into the next one if it comes first."""
+    out, pending = [], ""
+    for st_ in steps:
+        m = _WAIT.match(st_)
+        if m and len(st_) < 80:
+            what = st_.strip().rstrip(".")
+            what = what[:1].lower() + what[1:]
+            if out:
+                out[-1] = out[-1].rstrip(".") + f", then {what}"
+            else:
+                pending = pending or f"{what[:1].upper() + what[1:]} first, then "
+            continue
+        out.append(pending + st_[:1].lower() + st_[1:] if pending else st_)
+        pending = ""
+    return out or steps
+
+
 _STEPS_SCHEMA = {"type": "object", "properties": {"steps": {
     "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 12}},
     "required": ["steps"]}
@@ -3724,7 +4218,7 @@ def build_plan(cfg, prompt, scene, report):
 
     report("Planner: splitting request into steps…")
     dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
-                   f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}", _STEPS_SCHEMA, usage)
+                   f"Scene: {json.dumps(_llm_scene(scene))}\n\nRequest: {prompt}", _STEPS_SCHEMA, usage)
     steps = [str(s).strip() for s in (dec.get("steps") or []) if str(s).strip()][:12]
     if not steps:
         raise ServiceError("The planner returned no steps — try rephrasing.")
@@ -3749,7 +4243,7 @@ def build_plan(cfg, prompt, scene, report):
                             "the request asks for.")
         report("Planner: fixing the steps…")
         dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
-                       f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}\n\n"
+                       f"Scene: {json.dumps(_llm_scene(scene))}\n\nRequest: {prompt}\n\n"
                        "Your previous steps:\n" +
                        "\n".join(f"{i + 1}. {x}" for i, x in enumerate(steps)) +
                        "\n\nProblems to fix:\n- " + "\n- ".join(problems), _STEPS_SCHEMA, usage)
@@ -3760,6 +4254,8 @@ def build_plan(cfg, prompt, scene, report):
             if missing:
                 report("Jev: checking the new steps…")
                 _, _, missing = check_steps(cfg, prompt, steps, usage, missing)
+
+    steps = _fold_waits(steps)
 
     # Still missing after the retry: add the user's own words as the step. Jev routes it
     # like any other step, and earlier steps tell the planner what 'it' refers to.
@@ -3783,7 +4279,8 @@ def build_plan(cfg, prompt, scene, report):
 def route_steps(cfg, prompt, steps, scene, report, usage):
     """Route each step to a tool, fill its arguments, and gate it. `prompt` is always the
     user's own request, so safety checks (e.g. 'did they ask to delete?') use their words."""
-    known = {o["name"].lower() for o in scene["objects"]}
+    known = {n.lower() for n in scene.get("_all_names") or
+             [o["name"] for o in scene["objects"]]}
     blocked_makers = {}  # name -> step number of a blocked step that would have created it
     plan = []
     for i, instr in enumerate(steps):
@@ -3807,7 +4304,7 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
                            f"{json.dumps(p['args'])}" for j, p in enumerate(plan[:-1])]
                 user = (f"Tool: {tname} — {tdef['description']}\nArguments:\n" +
                         "\n".join(_param_doc(k, s) for k, s in llm_params.items()) +
-                        f"\n\nScene: {json.dumps(scene)}\nEarlier steps in this plan:\n" +
+                        f"\n\nScene: {json.dumps(_llm_scene(scene))}\nEarlier steps in this plan:\n" +
                         ("\n".join(earlier) or "(none)") +
                         f"\n\nFull request: {prompt}\nThis step: {instr}")
                 schema = {"type": "object",
@@ -3819,9 +4316,16 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
             choice_params = {k: s for k, s in tdef["params"].items() if s["kind"] == "choice"}
             if choice_params:
                 report(f"Jev: options for step {i + 1}…")
-                qs = {k: {"type": "choice", "instructions": f"For this step: {s['desc']}?",
-                          "criteria": s["options"]} for k, s in choice_params.items()}
-                answers = jev_ask(cfg, {"user_request": prompt, "this_step": instr}, qs, usage)
+                qs = {k: {"type": "choice", "instructions":
+                          f"Decide for THIS step only ({s['desc']}). The other steps of the "
+                          "plan already do the rest of the request, so pick what this step's "
+                          "own words ask for.", "criteria": s["options"]}
+                      for k, s in choice_params.items()}
+                others = [f"{j + 1}. {x}" for j, x in enumerate(steps) if j != i]
+                jstate = {"user_request": prompt, "this_step": instr}
+                if others:
+                    jstate["other_steps_in_plan"] = others
+                answers = jev_ask(cfg, jstate, qs, usage)
                 for k, s in choice_params.items():
                     ch, c, top = _choice_result(answers.get(k, {}))
                     if ch in s["options"] and c >= cfg["reject"]:
@@ -3829,9 +4333,14 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
                         step["route"].append(f"{k}: {ch} {c:.0%}")
                         if c < cfg["auto"]:
                             notes.append(f"Jev unsure about {k} ({_fmt_top(top)})")
+                    elif top and top[0][0] in s["options"]:
+                        raw[k] = top[0][0]  # Jev's best guess beats a blind default
+                        step["route"].append(f"{k}: {top[0][0]} {top[0][1]:.0%} (best guess)")
+                        notes.append(f"Jev unsure about {k}; took its best guess "
+                                     f"'{top[0][0]}' ({_fmt_top(top)})")
                     else:
                         raw[k] = s["default"]
-                        notes.append(f"Jev couldn't decide {k}; using '{s['default']}'")
+                        notes.append(f"Jev unsure about {k}; using '{s['default']}'")
 
             args, cnotes = coerce_args(tdef, raw)
             step["args"] = args
@@ -4345,7 +4854,7 @@ def scene_facts(focus=()):
             wl = "; ".join(f"{w['bone']} (radius {w['radius']:.2f} m)" for w in info["wheels"])
             lines.append(f"- {r.name} rigs {info['vehicle']}: {len(r.data.bones)} bones; wheels "
                          f"{wl}; steering {'yes' if info['steering'] else 'no'}; front "
-                         f"{info['front']}.")
+                         f"{info['front']}. Animation: {_vehicle_motion_text(r)}.")
     lights = [o for o in sc.objects if o.type == 'LIGHT']
     if lights:
         lines.append("Lights:")
