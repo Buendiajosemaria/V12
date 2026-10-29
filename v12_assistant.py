@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 8, 0),
+    "version": (0, 8, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -1982,6 +1982,7 @@ def _add_credit(line):
                         "size)", 0.0, 0.0, 1000.0),
           "location": P_vec("where its bottom center goes [x, y, z] in meters", (0, 0, 0)),
           "asset": P_internal("the library model chosen while planning"),
+          "candidates": P_internal("every model found, for the thumbnail picker"),
       }, creates=True,
       confirm="Downloads a model from the internet — check its license before you run it")
 def t_import_asset(a, st):
@@ -2895,17 +2896,59 @@ def _describe_candidate(c):
     return "; ".join(bits)
 
 
-def pick_asset(cfg, request, step, query, cands, usage, report):
-    """Jev chooses among the candidates (with up to 4 thumbnails) or answers 'none'."""
+def fetch_thumbnails(cfg, cands, report):
+    """Download every candidate's thumbnail (4 at a time, cached on disk). Sets c['thumb_path']
+    for the panel and returns {candidate index: (mime, base64)} for images Jev can take."""
+    from concurrent.futures import ThreadPoolExecutor
+    folder = os.path.join(cfg["asset_cache"], "thumbs")
+    os.makedirs(folder, exist_ok=True)
+
+    def one(c):
+        if not c.get("thumb"):
+            return "", None
+        base = os.path.join(folder, _safe_name(f"{c['source']}_{c['id']}"))
+        data, path = None, ""
+        for ext in (".png", ".jpg", ".webp"):
+            if os.path.isfile(base + ext):
+                path = base + ext
+                with open(path, "rb") as f:
+                    data = f.read()
+                break
+        if data is None:
+            try:
+                data = _http_bytes(c["thumb"], timeout=15, max_bytes=4_000_000)
+            except (_HTTPFail, _ConnFail, ServiceError):
+                return "", None
+            ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg" if data[:2] == b"\xff\xd8" \
+                else ".webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else ""
+            if not ext:
+                return "", None
+            path = base + ext
+            with open(path, "wb") as f:
+                f.write(data)
+        info = _image_dims(data)
+        ok = info and 280 <= min(info[1:]) and max(info[1:]) <= 1568
+        return path, ((info[0], base64.b64encode(data).decode("ascii")) if ok else None)
+    report(f"Fetching {len(cands)} thumbnails…")
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(one, cands))
+    jev = {}
+    for i, (c, (path, img)) in enumerate(zip(cands, results)):
+        c["thumb_path"] = path
+        if img:
+            jev[i] = img
+    return jev
+
+
+def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None):
+    """Jev chooses among the candidates (with up to 4 thumbnails) or answers 'none'.
+    Returns (pick or None, confidence, top, thumbnails seen, {candidate index: probability})."""
     keyed = {f"m{i + 1}": c for i, c in enumerate(cands)}
     crit = {k: _describe_candidate(c) for k, c in keyed.items()}
     crit["none"] = "None of these is what the user asked for."
-    report("Fetching thumbnails…")
-    thumbs = []
-    for k, c in list(keyed.items())[:4]:
-        t = _fetch_thumb(c.get("thumb"))
-        if t:
-            thumbs.append((k, t))
+    if jev_images is None:
+        jev_images = fetch_thumbnails(cfg, cands, report)
+    thumbs = [(f"m{i + 1}", img) for i, img in sorted(jev_images.items())][:4]
     head = (f"User request: {request}\nThis step: {step}\nSearched for: {query}\n"
             "Candidate models:\n" + "\n".join(f"{k}: {v}" for k, v in crit.items()
                                              if k != "none"))
@@ -2925,39 +2968,93 @@ def pick_asset(cfg, request, step, query, cands, usage, report):
         thumbs = []
         ans = jev_ask(cfg, state[0], q, usage)
     choice, conf, top = _choice_result(ans.get("pick", {}))
-    return keyed.get(choice), conf, top, len(thumbs)
+    probs = ans.get("pick", {}).get("probabilities") or {}
+    per = {i: float(probs.get(f"m{i + 1}", 0.0)) for i in range(len(cands))}
+    return keyed.get(choice), conf, top, len(thumbs), per
 
 
 _ASSET_KEYS = ("source", "source_label", "id", "title", "author", "author_url", "license",
                "license_label", "license_url", "page", "faces", "size_mb", "tags")
 
 
+def _query_variants(query, step):
+    """The planner's query first, then broader ones: the object named in the step ('a car'),
+    then the last word of the query ('red sports car' -> 'car')."""
+    out = [query]
+    m = re.search(r"model of (?:an? |the |some )?(.+?)(?: named | called | scaled | about | that"
+                  r" |,|\.|$)", step, re.IGNORECASE)
+    if m:
+        out.append(m.group(1))
+    toks = _tokens(query)
+    if len(toks) > 1:
+        out.append(toks[-1])
+    seen, res = set(), []
+    for q in out:
+        q = " ".join(str(q).split())
+        if q and q.lower() not in seen:
+            seen.add(q.lower())
+            res.append(q)
+    return res
+
+
+def _candidate_record(c, jev_prob=None):
+    rec = {k: c.get(k) for k in _ASSET_KEYS}
+    rec["thumb_path"] = c.get("thumb_path", "")
+    rec["jev"] = jev_prob
+    return rec
+
+
 def prepare_import_asset(cfg, request, step, args, usage, report):
-    """Planning hook for import_asset: search, filter, let Jev pick, record the choice."""
-    query = args.get("query") or step
-    cands, skipped, errors, sources = search_assets(cfg, query, report)
+    """Planning hook for import_asset: search (broadening if needed), fetch thumbnails, let
+    Jev pick, and keep every candidate so the user can choose differently in the panel."""
+    tried, all_skipped, all_errors, sources = [], {}, [], []
+    cands, ids = [], set()
+    for q in _query_variants(args.get("query") or step, step):
+        if len(cands) >= 6:  # enough to choose from; broader words only fill a thin result
+            break
+        tried.append(q)
+        found, skipped, errors, sources = search_assets(cfg, q, report)
+        for k, n in skipped.items():
+            all_skipped[k] = all_skipped.get(k, 0) + n
+        all_errors += [e for e in errors if e not in all_errors]
+        for c in found:
+            if (c["source"], c["id"]) not in ids:
+                ids.add((c["source"], c["id"]))
+                cands.append(c)
+        if cands and "query" not in args.get("_found_by", ""):
+            args.setdefault("_found_by", q)
+    cands = cands[:8]
+    if cands:
+        args["query"] = args.pop("_found_by", tried[0])
+    args.pop("_found_by", None)
     if not cands:
         why = []
         if not sources:
             why.append("no model library is enabled in the preferences")
-        why += errors
-        why += [f"{n} skipped: {k}" for k, n in skipped.items()]
+        why += all_errors
+        why += [f"{n} skipped: {k}" for k, n in all_skipped.items()]
         if "Sketchfab" not in sources:
-            why.append("add a Sketchfab API token in the preferences to search far more models")
-        raise StepBlocked(f"No usable free model found for '{query}'" +
+            why.append("Poly Haven is mostly props and furniture; add a Sketchfab API token in "
+                       "the preferences to search far more models")
+        raise StepBlocked("No usable free model found for " +
+                          " / ".join(f"'{q}'" for q in tried) +
                           (" (" + "; ".join(why) + ")" if why else "") + ".")
-    pick, conf, top, n_thumbs = pick_asset(cfg, request, step, query, cands, usage, report)
+    jev_images = fetch_thumbnails(cfg, cands, report)
+    pick, conf, top, n_thumbs, per = pick_asset(cfg, request, step, args["query"], cands, usage,
+                                                report, jev_images)
+    args["candidates"] = json.dumps([_candidate_record(c, per.get(i))
+                                     for i, c in enumerate(cands)])
     if pick is None or conf < cfg["reject"]:
-        raise StepBlocked(f"None of the {len(cands)} free models found for '{query}' fits well "
-                          f"enough (Jev: {_fmt_top(top)}). Try other words, or add a Sketchfab "
-                          "token for more choice.")
+        args["asset"] = ""
+        raise StepBlocked(f"Jev doesn't think any of the {len(cands)} free models found for "
+                          f"'{args['query']}' fits ({_fmt_top(top)}). Pick one below if it "
+                          "does, or remove this step.", step_args=args)
     args["asset"] = json.dumps({k: pick.get(k) for k in _ASSET_KEYS})
     size = f", about {pick['size_mb']:.0f} MB" if pick.get("size_mb") else ""
     faces = f", {pick['faces']:,} faces" if pick.get("faces") else ""
     notes = [f"Downloads '{pick['title']}' by {pick['author']} from {pick['source_label']}"
              f" — {pick['license_label']}{faces}{size}",
-             f"Jev picked it from {len(cands)} candidates ({conf:.0%}, looked at {n_thumbs} "
-             "thumbnails)"]
+             f"Jev's pick of {len(cands)} candidates ({conf:.0%}); choose another below"]
     if conf < cfg["auto"]:
         notes.append(f"Jev unsure ({_fmt_top(top)})")
     return args, notes
@@ -3132,7 +3229,9 @@ TOOLS["import_asset"]["prepare"] = prepare_import_asset
 # =============================================================================
 
 class StepBlocked(Exception):
-    pass
+    def __init__(self, msg="", step_args=None):
+        super().__init__(msg)
+        self.step_args = step_args
 
 
 def _capabilities_text():
@@ -3412,6 +3511,7 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
     """Route each step to a tool, fill its arguments, and gate it. `prompt` is always the
     user's own request, so safety checks (e.g. 'did they ask to delete?') use their words."""
     known = {o["name"].lower() for o in scene["objects"]}
+    blocked_makers = {}  # name -> step number of a blocked step that would have created it
     plan = []
     for i, instr in enumerate(steps):
         step = {"instruction": instr, "tool": "", "args": {}, "status": "blocked",
@@ -3461,6 +3561,7 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
                         notes.append(f"Jev couldn't decide {k}; using '{s['default']}'")
 
             args, cnotes = coerce_args(tdef, raw)
+            step["args"] = args
             if tdef.get("prepare"):  # e.g. search the model libraries; Jev picks the model
                 args, pnotes = tdef["prepare"](cfg, prompt, instr, args, usage, report)
                 cnotes += pnotes
@@ -3471,7 +3572,11 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
             for k, s in tdef["params"].items():
                 ref = args.get(k, "") if s["kind"] == "object" else None
                 if ref and ref not in ("@last", "@active") and ref.lower() not in known:
-                    notes.append(f"'{ref}' isn't in the scene")
+                    if ref.lower() in blocked_makers:
+                        notes.append(f"waits for step {blocked_makers[ref.lower()]}, which makes "
+                                     f"'{ref}' but is blocked")
+                    else:
+                        notes.append(f"'{ref}' isn't in the scene")
             if tdef["creates"] and args.get("name"):
                 known.add(args["name"].lower())
 
@@ -3492,13 +3597,19 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
             if tdef["confirm"]:
                 notes.append(tdef["confirm"])
             needs_ok = (conf < cfg["auto"] or tdef["destructive"] or tdef["confirm"]
-                        or any("isn't in the scene" in n or "unsure" in n for n in notes))
+                        or any("isn't in the scene" in n or "unsure" in n or "waits for" in n
+                               for n in notes))
             if conf < cfg["auto"]:
                 notes.insert(0, f"Routing confidence {conf:.0%}")
             step["status"] = "confirm" if needs_ok else "ready"
             step["reason"] = "; ".join(notes)
         except StepBlocked as e:
             step["status"], step["reason"] = "blocked", str(e)
+            if e.step_args is not None:
+                step["args"] = e.step_args
+            made = step["args"].get("name") if isinstance(step["args"], dict) else None
+            if step["tool"] and TOOLS[step["tool"]]["creates"] and made:
+                blocked_makers[made.lower()] = i + 1
     return plan
 
 
@@ -5148,6 +5259,41 @@ class V12_OT_fix(bpy.types.Operator):
         return {'FINISHED'} if start_fix(context.window_manager.v12) else {'CANCELLED'}
 
 
+class V12_OT_pick_asset(bpy.types.Operator):
+    bl_idname = "v12.pick_asset"
+    bl_label = "Use this model"
+    bl_description = ("Use this model for the step. You still approve the download (OK) and "
+                      "press Run; nothing is downloaded before that")
+    step: bpy.props.IntProperty()
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        if st.busy or not 0 <= self.step < len(st.steps):
+            return {'CANCELLED'}
+        s = st.steps[self.step]
+        cands, _ = _step_candidates(s)
+        if not 0 <= self.index < len(cands):
+            return {'CANCELLED'}
+        c = cands[self.index]
+        args = json.loads(s.args_json or "{}")
+        args["asset"] = json.dumps({k: c.get(k) for k in _ASSET_KEYS})
+        s.args_json = json.dumps(args)
+        lic = c.get("license_label") or c.get("license")
+        s.reason = (f"Downloads '{c['title']}' by {c['author']} from {c['source_label']} — "
+                    f"{lic}; your pick; {TOOLS['import_asset']['confirm']}")
+        s.status, s.approved = "confirm", False
+        waiting = f"waits for step {self.step + 1}, which makes"
+        for later in list(st.steps)[self.step + 1:]:
+            if waiting in later.reason:  # that step is no longer blocked
+                later.reason = "; ".join(
+                    (f"uses the model from step {self.step + 1}" if part.startswith(waiting)
+                     else part) for part in later.reason.split("; "))
+        log(f"PICKED {c['title']} ({c['source_label']}) for step {self.step + 1}")
+        st.status = f"Using '{c['title']}'. Tick OK on step {self.step + 1}, then press Run."
+        return {'FINISHED'}
+
+
 class V12_OT_open_views(bpy.types.Operator):
     bl_idname = "v12.open_views"
     bl_label = "Open views"
@@ -5184,12 +5330,84 @@ class V12_OT_test(bpy.types.Operator):
         return {'FINISHED'}
 
 
+_PREVIEWS = {"coll": None}
+
+
+def _thumb_icon(path):
+    """icon_id of a thumbnail file (loaded once into a preview collection), or 0."""
+    pc = _PREVIEWS["coll"]
+    if pc is None or not path or not os.path.isfile(path):
+        return 0
+    if path not in pc:
+        try:
+            pc.load(path, path, 'IMAGE')
+        except Exception:
+            return 0
+    return pc[path].icon_id
+
+
+_SHORT_LICENSE = {"cc0": "CC0", "by": "CC BY", "by-sa": "CC BY-SA", "by-nc": "CC BY-NC",
+                  "by-nc-sa": "CC BY-NC-SA"}
+
+
+def _step_candidates(s):
+    try:
+        args = json.loads(s.args_json or "{}")
+        cands = json.loads(args.get("candidates") or "[]")
+        chosen = json.loads(args.get("asset") or "{}") if args.get("asset") else {}
+    except (ValueError, TypeError):
+        return [], {}
+    return cands, chosen
+
+
+def _draw_candidates(layout, step_index, s, width):
+    cands, chosen = _step_candidates(s)
+    if not cands or s.status == "done":
+        return
+    box = layout.box()
+    box.label(text="Models found — Use one, or open its page", icon='IMAGE_DATA')
+    sc = _ui_scale()
+    cols = 2 if width >= 260 * sc else 1
+    chars = max(10, int((width / cols - 30 * sc) / (7.0 * sc)))
+    grid = box.grid_flow(row_major=True, columns=cols, even_columns=True, even_rows=False,
+                         align=False)
+    for j, c in enumerate(cands):
+        cell = grid.box().column(align=True)
+        icon = _thumb_icon(c.get("thumb_path", ""))
+        if icon:
+            cell.template_icon(icon_value=icon, scale=5.0 if cols == 2 else 7.0)
+        else:
+            cell.label(text="no preview", icon='IMAGE')
+        title = c.get("title") or "?"
+        cell.label(text=title if len(title) <= chars else title[:chars - 1] + "…")
+        info = f"{c.get('source_label', '')} · {_SHORT_LICENSE.get(c.get('license'), '?')}"
+        if c.get("jev") is not None:
+            info += f" · Jev {c['jev']:.0%}"
+        cell.label(text=info)
+        is_chosen = chosen.get("id") == c.get("id") and chosen.get("source") == c.get("source")
+        row = cell.row(align=True)
+        row.enabled = s.status != "done"
+        op = row.operator("v12.pick_asset", text="Chosen" if is_chosen else "Use",
+                          icon='CHECKMARK' if is_chosen else 'NONE', depress=is_chosen)
+        op.step, op.index = step_index, j
+        if c.get("page"):
+            row.operator("wm.url_open", text="", icon='URL').url = c["page"]
+
+
 _ICONS = {"ready": 'CHECKMARK', "confirm": 'ERROR', "blocked": 'CANCEL', "done": 'CHECKBOX_HLT',
           "failed": 'X', "not_run": 'REMOVE'}
 
 
+def _ui_scale():
+    try:
+        return max(0.5, bpy.context.preferences.system.ui_scale)
+    except Exception:
+        return 1.0
+
+
 def _wrap(layout, text, width, icon='NONE'):
-    chars = max(18, int(width / 7.5))
+    sc = _ui_scale()  # region width is in pixels; characters get wider as the UI scales up
+    chars = max(16, int((width - 40 * sc) / (7.4 * sc)))
     for i, line in enumerate(textwrap.wrap(text, chars) or [""]):
         layout.label(text=line, icon=icon if i == 0 else 'BLANK1')
 
@@ -5235,6 +5453,8 @@ class V12_PT_panel(bpy.types.Panel):
                     _wrap(sb, s.reason, width - 20, icon='QUESTION')
                 if s.result:
                     _wrap(sb, s.result, width - 20, icon='FORWARD')
+                if s.tool == "import_asset":
+                    _draw_candidates(sb, i, s, width - 20)
                 if st.show_details:
                     if s.args_json and s.args_json != "{}":
                         _wrap(sb, "args " + s.args_json, width - 20)
@@ -5279,12 +5499,15 @@ class V12_PT_panel(bpy.types.Panel):
 # =============================================================================
 
 classes = (V12Preferences, V12Step, V12Check, V12State, V12_OT_plan, V12_OT_run,
-           V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_fix, V12_OT_open_views,
+           V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_fix, V12_OT_pick_asset,
+           V12_OT_open_views,
            V12_OT_test,
            V12_PT_panel)
 
 
 def register():
+    import bpy.utils.previews
+    _PREVIEWS["coll"] = bpy.utils.previews.new()
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.v12 = bpy.props.PointerProperty(type=V12State)
@@ -5295,6 +5518,10 @@ def unregister():
         if bpy.app.timers.is_registered(poll):
             bpy.app.timers.unregister(poll)
     _JOBS.clear()
+    if _PREVIEWS["coll"] is not None:
+        import bpy.utils.previews
+        bpy.utils.previews.remove(_PREVIEWS["coll"])
+        _PREVIEWS["coll"] = None
     del bpy.types.WindowManager.v12
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
