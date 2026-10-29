@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 6, 0),
+    "version": (0, 7, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -34,6 +34,7 @@ import json
 import math
 import os
 import queue
+import re
 import socket
 import ssl
 import tempfile
@@ -2665,7 +2666,7 @@ def _color_name(rgb_linear):
     if v < 0.25:
         return "black"
     if sat < 0.2:
-        return "white" if v > 0.85 else "light grey" if v > 0.6 else "grey" if v > 0.35 \
+        return "white" if v > 0.96 else "light grey" if v > 0.7 else "grey" if v > 0.4 \
             else "dark grey"
     hue = h * 360
     for limit, name in ((15, "red"), (40, "orange"), (70, "yellow"), (165, "green"),
@@ -2678,11 +2679,13 @@ def _color_name(rgb_linear):
 
 
 def _material_desc(obj):
+    """e.g. 'glossy metallic light grey (metallic 1.00, roughness 0.08)'."""
     mats = [sl.material for sl in getattr(obj, "material_slots", []) if sl.material]
     if not mats:
         return "no material"
     m = mats[0]
-    rgb, metal, patterned, clear = list(m.diffuse_color[:3]), m.metallic, False, False
+    rgb, metal, rough = list(m.diffuse_color[:3]), m.metallic, m.roughness
+    patterned, transm, emit = False, 0.0, 0.0
     try:
         bsdf = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
         base = bsdf.inputs["Base Color"]
@@ -2690,14 +2693,25 @@ def _material_desc(obj):
         if not patterned:
             rgb = list(base.default_value[:3])
         metal = bsdf.inputs["Metallic"].default_value
+        rough = bsdf.inputs["Roughness"].default_value
         for n in ("Transmission Weight", "Transmission"):
-            if n in bsdf.inputs and bsdf.inputs[n].default_value > 0.5:
-                clear = True
+            if n in bsdf.inputs:
+                transm = bsdf.inputs[n].default_value
+                break
+        if "Emission Strength" in bsdf.inputs:
+            emit = bsdf.inputs["Emission Strength"].default_value
     except Exception:
         pass
-    words = (["see-through"] if clear else []) + (["metallic"] if metal > 0.5 else []) + \
+    finish = "glossy" if rough < 0.25 else "satin" if rough < 0.6 else "matte"
+    words = [finish] + (["see-through"] if transm > 0.5 else []) + \
+        (["glowing"] if emit > 0.5 else []) + (["metallic"] if metal > 0.5 else []) + \
         (["patterned"] if patterned else []) + [_color_name(rgb)]
-    return " ".join(words)
+    values = f"metallic {metal:.2f}, roughness {rough:.2f}"
+    if transm > 0.01:
+        values += f", transmission {transm:.2f}"
+    if emit > 0.01:
+        values += f", emission {emit:.1f}"
+    return f"{' '.join(words)} ({values})"
 
 
 def _camera_view_of(cam, box):
@@ -2751,8 +2765,13 @@ def scene_facts(focus=()):
     focus = [o for o in focus if o is not None and _alive(o)]
     focus_roots = {_top_level(o) for o in focus}
     roots = [o for o in sc.objects if o.parent is None and _has_geometry(o) and _renders(o)]
-    roots.sort(key=lambda o: (o not in focus_roots, o.name))
     boxes = {o: _hierarchy_bbox(o) for o in roots}
+    # Changed objects first, then the nearest ones: in a big scene only 25 are listed.
+    fb = [boxes[o] for o in roots if o in focus_roots]
+    fc = sum(((b[0] + b[1]) / 2 for b in fb), Vector()) / len(fb) if fb else None
+    roots.sort(key=lambda o: (o not in focus_roots,
+                              ((boxes[o][0] + boxes[o][1]) / 2 - fc).length if fc else 0,
+                              o.name))
     lines = ["Units: meters. Z is up; the ground is z = 0. Front = -Y, back = +Y, "
              "left = -X, right = +X. Size = width (X) x length (Y) x height (Z)."]
     lines.append("Objects:" if roots else "Objects: none that render.")
@@ -2787,9 +2806,20 @@ def scene_facts(focus=()):
     if cams:
         lines.append("Cameras (what each one sees):")
         targets = [o for o in roots if not _is_ground_like(boxes[o])][:5]
+        subject = targets[0] if targets else None
+        azimuths = []
         for cam in cams[:6]:
             p = cam.matrix_world.translation
             seen = []
+            where = ""
+            if subject is not None:
+                cc = (boxes[subject][0] + boxes[subject][1]) / 2
+                v = p - cc
+                az = math.degrees(math.atan2(v.x, -v.y))
+                el = math.degrees(math.atan2(v.z, math.hypot(v.x, v.y)))
+                azimuths.append(az)
+                where = (f" looks at {subject.name} from the {_side_name(az)} "
+                         f"({el:.0f}° {'above' if el >= 0 else 'below'}), {v.length:.1f} m away;")
             for t in targets:
                 status, span = _camera_view_of(cam, boxes[t])
                 extra = f", spans {min(span, 9.99):.0%} of the frame" if "in frame" in status \
@@ -2797,8 +2827,23 @@ def scene_facts(focus=()):
                 seen.append(f"{t.name} {status}{extra}")
             active = ", active" if sc.camera == cam else ""
             lens = f"{cam.data.lens:g} mm" if cam.data.type == 'PERSP' else cam.data.type.lower()
-            lines.append(f"- {cam.name} ({lens}{active}) at ({p.x:.1f}, {p.y:.1f}, {p.z:.1f}): "
-                         + ("; ".join(seen) or "nothing to see") + ".")
+            lines.append(f"- {cam.name} ({lens}{active}) at ({p.x:.1f}, {p.y:.1f}, {p.z:.1f}):"
+                         f"{where} " + ("; ".join(seen) or "nothing to see") + ".")
+        if len(azimuths) >= 2:
+            a = sorted(x % 360 for x in azimuths)
+            gaps = [(a[(i + 1) % len(a)] - a[i]) % 360 for i in range(len(a))]
+            arc = 360 - max(gaps) if max(gaps) > 0 else 0
+            sides = sorted({_side_name(x) for x in azimuths})
+            note = "all from the SAME side" if arc < 20 else \
+                "spread around it" if arc >= 180 else "within one part of the circle"
+            lines.append(f"Camera spread around {subject.name}: their directions cover {arc:.0f}° "
+                         f"of the circle ({note}; sides: {', '.join(sides)}).")
+        lenses = [c.data.lens for c in cams[:6] if c.data.type == 'PERSP']
+        if len(lenses) >= 2:
+            diff = "all different" if len(set(round(x) for x in lenses)) == len(lenses) else \
+                "some are the SAME"
+            lines.append("Focal lengths: " + ", ".join(f"{x:g} mm" for x in lenses) +
+                         f" ({diff}).")
     lights = [o for o in sc.objects if o.type == 'LIGHT']
     if lights:
         lines.append("Lights:")
@@ -2986,19 +3031,94 @@ def capture_views(focus, cfg):
 
 
 CHECKS_SYSTEM = """You write acceptance checks for a Blender scene that an assistant just \
-changed. Return 2 to 6 yes/no questions whose answer is YES when the user's request was \
-carried out well.
+changed. Return 2 to 6 checks. Each check has:
+- question: a yes/no question whose answer is YES when the request was carried out well.
+- tests: the exact words of the user's request that the question checks, or "sanity" for a \
+physical sanity check.
 Rules:
-- One fact per question, answerable from rendered views of the scene and the exact \
-measurements provided.
-- Check what the request asked for. Add physical sanity checks only for the objects involved: \
-things rest on what they should (nothing floats or sinks into something unless asked), the \
-parts of one object touch each other, and subjects are fully in frame for cameras that were \
-asked to show them.
-- Phrase every question so that YES means good.
-- Name objects and describe them, e.g. "Does the red car (Red Car) rest on top of the Crate?"
-- Never ask about what can't be seen or measured (weight, sound, intent) or about anything the \
-request didn't involve."""
+- One fact per question. Never join two things with "or".
+- Test the OUTCOME the user asked for, not the current numbers. Never copy coordinates, sizes \
+or other values from the measurements into a question.
+  Bad: "Is Camera1 at (-5.8, -5.8, 3.0) with a 50 mm lens?"
+  Good: "Do the three cameras have different focal lengths?"
+  Good: "Do the cameras look at the Crate from clearly different directions?"
+- Never add details the request didn't give (colors, sizes, positions, counts).
+  Bad (request said "glossy metallic"): "Is the Crate's material glossy and metallic grey?"
+  Good: "Is the Crate's material glossy and metallic?"
+- At most 2 sanity checks, only for objects involved: things rest on what they should, the \
+parts of one object touch each other, subjects are fully in frame for cameras meant to show \
+them.
+- Name objects as they are named in the scene."""
+
+CHECK_SCHEMA = {"type": "object", "properties": {"checks": {
+    "type": "array", "minItems": 1, "maxItems": 6, "items": {
+        "type": "object", "properties": {"question": {"type": "string"},
+                                         "tests": {"type": "string"}},
+        "required": ["question", "tests"]}}}, "required": ["checks"]}
+
+_COORDS = re.compile(r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)")
+_OR = re.compile(r"\bor\b", re.IGNORECASE)
+
+
+def _check_issue(q):
+    if _COORDS.search(q):
+        return "copies coordinates from the measurements instead of testing the request"
+    if _OR.search(q):
+        return "asks two things joined by 'or'"
+    return ""
+
+
+def _parse_checks(out):
+    items = []
+    for it in out.get("checks") or []:
+        if isinstance(it, str):
+            q, t = it, ""
+        elif isinstance(it, dict):
+            q, t = str(it.get("question") or ""), str(it.get("tests") or "")
+        else:
+            continue
+        q = " ".join(q.split())
+        if q:
+            items.append((q if q.endswith("?") else q + "?", t.strip()))
+    return items
+
+
+def _screen_checks(cfg, request, items, usage):
+    """Drop checks that can't test the request. Code catches copied numbers and 'or'
+    questions; Jev decides whether a check adds something the user never asked for."""
+    kept, rejected, seen, sanity = [], [], set(), 0
+    for q, t in items:
+        if q.lower() in seen:
+            continue
+        seen.add(q.lower())
+        issue = _check_issue(q)
+        if issue:
+            rejected.append((q, issue))
+            continue
+        is_sanity = t.lower().strip(" .\"'") == "sanity"
+        if is_sanity:
+            if sanity >= 2:
+                rejected.append((q, "more than 2 sanity checks"))
+                continue
+            sanity += 1
+        kept.append((q, is_sanity))
+    asks = {f"r{i}": {"type": "noul", "instructions":
+                      f'Does the question "{q}" test only something the user\'s request asks '
+                      "for, without adding any detail the request doesn't mention (such as a "
+                      "color, size, position or number the user never gave)?"}
+            for i, (q, sane) in enumerate(kept) if not sane}
+    answers, items_ = {}, list(asks.items())
+    for k in range(0, len(items_), 8):
+        answers.update(jev_ask(cfg, {"user_request": request}, dict(items_[k:k + 8]), usage))
+    out = []
+    for i, (q, sane) in enumerate(kept):
+        p = float(answers.get(f"r{i}", {}).get("noul", 1.0)) if not sane else 1.0
+        if p < 0.5:
+            rejected.append((q, f"adds something the request didn't ask for (Jev {p:.0%})"))
+        else:
+            out.append(q)
+    return out, rejected
+
 
 FIX_SYSTEM = """You are the planning layer of a Blender assistant. It carried out the user's \
 request, but some checks of the result FAILED. Write the steps that fix the failed checks.
@@ -3019,20 +3139,28 @@ PASS_THRESHOLD = 0.5
 
 
 def write_checks(cfg, request, facts, usage):
-    out = llm_json(cfg, CHECKS_SYSTEM,
-                   f"User request: {request}\n\nThe scene after the change (exact):\n{facts}",
-                   {"type": "object", "properties": {"checks": {
-                       "type": "array", "items": {"type": "string"},
-                       "minItems": 1, "maxItems": 6}}, "required": ["checks"]}, usage)
-    checks, seen = [], set()
-    for q in out.get("checks") or []:
-        q = " ".join(str(q).split())
-        if q and q.lower() not in seen:
-            seen.add(q.lower())
-            checks.append(q if q.endswith("?") else q + "?")
+    """Planner proposes checks, screening removes bad ones, one retry if too few survive.
+    Returns (checks, rejected [(question, why)])."""
+    user = f"User request: {request}\n\nThe scene after the change (exact):\n{facts}"
+    checks, rejected = _screen_checks(
+        cfg, request, _parse_checks(llm_json(cfg, CHECKS_SYSTEM, user, CHECK_SCHEMA, usage)),
+        usage)
+    if len(checks) < 2:
+        retry = user + "\n\nThese checks were rejected; write better ones:\n" + \
+            "\n".join(f"- {q} ({why})" for q, why in rejected)
+        if checks:
+            retry += "\nAlready accepted (don't repeat): " + "; ".join(checks)
+        more, rej2 = _screen_checks(
+            cfg, request, _parse_checks(llm_json(cfg, CHECKS_SYSTEM, retry, CHECK_SCHEMA,
+                                                 usage)), usage)
+        have = {c.lower() for c in checks}
+        checks += [q for q in more if q.lower() not in have]
+        rejected += rej2
     if not checks:
-        raise ServiceError("The planner didn't write any checks for this request.")
-    return checks[:6]
+        raise ServiceError("The planner couldn't write usable checks for this request (they "
+                           "copied numbers or added things you didn't ask for). Try again, or "
+                           "switch the planner to OpenRouter.")
+    return checks[:6], rejected
 
 
 def _check_state(request, facts, views, text_only):
@@ -3090,29 +3218,29 @@ def plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report, usag
     return route_steps(cfg, request, steps, scene, report, usage)
 
 
-def verify_job(cfg, request, checks, facts, views, prev_steps, scene, round_no, report):
-    """Background: (write checks) -> Jev judges -> (planner fixes). No bpy access."""
+def verify_job(cfg, request, checks, facts, views, round_no, report):
+    """Background: (write checks) -> Jev judges. Never changes the scene. No bpy access."""
     usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0, "llm_cost": 0.0}
     t0 = time.time()
+    rejected = []
     if not checks:
         report("Planner: writing checks for the result…")
-        checks = write_checks(cfg, request, facts, usage)
+        checks, rejected = write_checks(cfg, request, facts, usage)
     report(f"Jev: looking at {len(views)} view(s)…" if views else "Jev: checking the result…")
     results, text_only = judge_checks(cfg, request, facts, views, checks, usage)
-    failed = [(q, p) for q, p in results if p < PASS_THRESHOLD]
-    plan, stop = None, ""
-    if failed:
-        if round_no >= cfg.get("max_fix_rounds", 2):
-            stop = "no fix rounds left"
-        else:
-            report("Planner: working out fixes…")
-            plan = plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report,
-                            usage)
-            if not plan:
-                stop = "the planner found no fix with the available tools"
     usage["seconds"] = round(time.time() - t0, 1)
-    return {"checks": results, "plan": plan, "usage": usage, "text_only": text_only,
-            "round": round_no, "stop": stop}
+    return {"checks": results, "rejected": rejected, "usage": usage, "text_only": text_only,
+            "round": round_no}
+
+
+def fix_job(cfg, request, facts, views, failed, prev_steps, scene, report):
+    """Background: plan steps for the failed checks the user chose. Returns a plan to review."""
+    usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0, "llm_cost": 0.0}
+    t0 = time.time()
+    report("Planner: working out fixes…")
+    plan = plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report, usage)
+    usage["seconds"] = round(time.time() - t0, 1)
+    return {"plan": plan, "usage": usage, "failed": failed}
 
 
 # =============================================================================
@@ -3258,9 +3386,13 @@ class V12Preferences(bpy.types.AddonPreferences):
         name="Check the result after each run", default=True,
         description="Render a few views, let Jev answer yes/no checks about them, and plan "
                     "fixes for what fails")
+    auto_fix: bpy.props.BoolProperty(
+        name="Fix automatically", default=False,
+        description="Plan AND run fixes for failed checks without asking. Off: failed checks "
+                    "are reported, you choose which to fix, and fix plans wait for Run")
     max_fix_rounds: bpy.props.IntProperty(
-        name="Fix rounds", default=2, min=0, max=3,
-        description="How many times failed checks may trigger an automatic fix plan")
+        name="Automatic fix rounds", default=2, min=0, max=3,
+        description="With 'Fix automatically' on: how many fix rounds may run in a row")
     view_res: bpy.props.IntProperty(
         name="View size (px)", default=768, min=320, max=1568,
         description="Size of each checked view. Jev accepts 280-1568 px per side")
@@ -3303,8 +3435,11 @@ class V12Preferences(bpy.types.AddonPreferences):
                   icon='HIDE_OFF')
         box.prop(self, "verify_after_run")
         row = box.row()
-        row.prop(self, "max_fix_rounds")
-        row.prop(self, "max_views")
+        row.prop(self, "auto_fix")
+        sub = row.row()
+        sub.enabled = self.auto_fix
+        sub.prop(self, "max_fix_rounds")
+        box.prop(self, "max_views")
         row = box.row()
         row.prop(self, "view_res")
         row.prop(self, "vision_planner")
@@ -3331,6 +3466,7 @@ class _Defaults:
     jev_model_override = ""
     jev_url_override = ""
     verify_after_run = True
+    auto_fix = False
     max_fix_rounds = 2
     view_res = 768
     max_views = 4
@@ -3386,7 +3522,8 @@ def cfg_from_prefs():
         "jev_key": key, "jev_provider_name": prov, "jev_url": jurl, "jev_model": jmodel,
         "jev_url_overridden": overridden,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
-        "verify": p.verify_after_run, "max_fix_rounds": p.max_fix_rounds,
+        "verify": p.verify_after_run, "auto_fix": p.auto_fix,
+        "max_fix_rounds": p.max_fix_rounds,
         "view_res": p.view_res, "max_views": p.max_views, "vision_planner": p.vision_planner,
     }
 
@@ -3411,6 +3548,10 @@ class V12Check(bpy.types.PropertyGroup):
     question: bpy.props.StringProperty()
     prob: bpy.props.FloatProperty()
     passed: bpy.props.BoolProperty()
+    use: bpy.props.BoolProperty(
+        name="Fix", default=True,
+        description="Include this failed check in the fix. Untick it if the check is wrong: it "
+                    "is then ignored")
 
 
 class V12State(bpy.types.PropertyGroup):
@@ -3518,7 +3659,7 @@ def _usage_summary(u):
             f"{u.get('seconds', 0)} s")
 
 
-def _load_plan(plan, usage, label):
+def _load_plan(plan, usage, label, autorun=None):
     st = bpy.context.window_manager.v12
     cfg = cfg_from_prefs()
     st.plan_label = label
@@ -3539,11 +3680,14 @@ def _load_plan(plan, usage, label):
     summary = _usage_summary(usage)
     log(f"{label.upper()} {summary}")
     all_ready = len(st.steps) > 0 and all(s.status == "ready" for s in st.steps)
-    if all_ready and cfg["autorun"]:
+    if autorun is None:
+        autorun = cfg["autorun"]
+    if all_ready and autorun:
         st.status = f"{label} ready ({summary}) — running…"
         _run_from_timer()
     else:
-        st.status = f"{label}: review it, then press Run. ({summary})"
+        st.status = f"{label}: review the steps, then press Run. Nothing changes until you do. " \
+                    f"({summary})"
 
 
 def _run_from_timer():
@@ -3579,7 +3723,7 @@ def _do_run(st):
             if skip:
                 st.status += f" (Visual check skipped: {skip}.)"
             else:
-                begin_visual_check(st, touched, st.verify_round, cfg)
+                begin_visual_check(st, touched, st.verify_round, cfg, after_run=True)
     else:
         st.status = (f"Step {failed + 1} failed: {st.steps[failed].result}. Earlier steps were "
                      "applied (Ctrl+Z to undo them).")
@@ -3598,7 +3742,7 @@ def _skip_check_reason(tools):
     return ""
 
 
-def begin_visual_check(st, focus, round_no, cfg=None, keep_checks=None):
+def begin_visual_check(st, focus, round_no, cfg=None, keep_checks=None, after_run=False):
     """Main thread: capture views + measurements, then judge/fix on a background job."""
     cfg = cfg or cfg_from_prefs()
     request = st.last_request or st.prompt.strip()
@@ -3623,26 +3767,36 @@ def begin_visual_check(st, focus, round_no, cfg=None, keep_checks=None):
                                             for v in views))
     log("FACTS\n" + facts)
     checks = [c.question for c in st.checks] if keep_checks else []
-    prev = [f"{s.instruction} -> {s.tool or 'no tool'} ({s.status})" for s in st.steps]
-    _start_job(verify_job, (cfg, request, checks, facts,
-                            [{"label": v["label"], "b64": v["b64"]} for v in views], prev,
-                            scene_snapshot(), round_no), _on_verify_done,
-               on_error=lambda msg: f"Plan applied, but the visual check couldn't run: {msg}")
+    light_views = [{"label": v["label"], "b64": v["b64"]} for v in views]
+    _LAST_CAPTURE.update(request=request, facts=facts, views=light_views)
+    _start_job(verify_job, (cfg, request, checks, facts, light_views, round_no),
+               _on_verify_done,
+               on_error=lambda msg: ("Plan applied, but the visual check couldn't run: "
+                                     if after_run else "The visual check couldn't run: ") + msg)
     return True
+
+
+_LAST_CAPTURE = {}  # facts + views of the latest check, reused when the user asks for a fix
 
 
 def _on_verify_done(result):
     st = bpy.context.window_manager.v12
+    cfg = cfg_from_prefs()
     try:
         prev_failed = set(json.loads(st.failed_json or "[]"))
     except ValueError:
         prev_failed = set()
+    ignored = {c.question for c in st.checks if not c.passed and not c.use}
     st.checks.clear()
     for q, p in result["checks"]:
         c = st.checks.add()
         c.question, c.prob, c.passed = q, p, p >= PASS_THRESHOLD
+        c.use = q not in ignored
         log(f"CHECK {'PASS' if c.passed else 'FAIL'} {p:.0%} {q}")
-    failed = [q for q, p in result["checks"] if p < PASS_THRESHOLD]
+    for q, why in result.get("rejected", []):
+        log(f"CHECK REJECTED {q} — {why}")
+    failed = [q for q, p in result["checks"] if p < PASS_THRESHOLD and q not in ignored]
+    n_ignored = sum(1 for q, p in result["checks"] if p < PASS_THRESHOLD and q in ignored)
     st.failed_json = json.dumps(failed)
     n, k = len(result["checks"]), len(failed)
     u = result["usage"]
@@ -3650,18 +3804,49 @@ def _on_verify_done(result):
     mode = " (judged from measurements only: Jev didn't accept the images)" \
         if result["text_only"] else ""
     log(f"VERIFY round {result['round']}: {n - k}/{n} passed{mode} :: {_usage_summary(u)}")
+    ign = f", {n_ignored} ignored" if n_ignored else ""
     if not failed:
-        st.status = f"Visual check passed: {n} of {n}{mode}. (≈${cost:.5f})"
+        st.status = f"Visual check passed: {n - n_ignored} of {n}{ign}{mode}. (≈${cost:.5f})"
         return
     if result["round"] > 0 and set(failed) == prev_failed:
-        st.status = (f"{k} of {n} checks still fail after the fix — over to you. See the checks "
-                     "below; Ctrl+Z undoes the fix.")
+        st.status = (f"{k} of {n} checks still fail after the fix. Untick any you disagree with, "
+                     "or press Plan fix to try again. Ctrl+Z undoes the fix.")
         return
+    if cfg["auto_fix"] and result["round"] < cfg["max_fix_rounds"]:
+        start_fix(st, cfg)
+        return
+    st.status = (f"{k} of {n} checks failed{ign}{mode}. Untick any check you think is wrong, "
+                 "then press Plan fix. Nothing changes until you Run the fix.")
+
+
+def start_fix(st, cfg=None):
+    """Plan fixes for the failed checks the user kept ticked (background job)."""
+    cfg = cfg or cfg_from_prefs()
+    failed = [(c.question, c.prob) for c in st.checks if not c.passed and c.use]
+    if not failed:
+        st.status = "No failed checks are ticked for fixing."
+        return False
+    if _LAST_CAPTURE.get("request") != (st.last_request or st.prompt.strip()):
+        st.status = "Press Check result first, so the fix is planned from the current scene."
+        return False
+    prev = [f"{s.instruction} -> {s.tool or 'no tool'} ({s.status})" for s in st.steps]
+    _start_job(fix_job, (cfg, _LAST_CAPTURE["request"], _LAST_CAPTURE["facts"],
+                         _LAST_CAPTURE["views"], failed, prev, scene_snapshot()), _on_fix_done)
+    return True
+
+
+def _on_fix_done(result):
+    st = bpy.context.window_manager.v12
+    cfg = cfg_from_prefs()
     if not result["plan"]:
-        st.status = f"{k} of {n} checks failed — {result['stop']}. See the checks below."
+        st.status = ("The planner found no fix with the available tools. The failed checks may "
+                     "need a manual change, or may be wrong (untick them).")
         return
-    st.verify_round = result["round"] + 1
-    _load_plan(result["plan"], u, f"Fix round {st.verify_round}")
+    st.verify_round += 1
+    for q, p in result["failed"]:
+        log(f"FIXING {p:.0%} {q}")
+    _load_plan(result["plan"], result["usage"], f"Proposed fix {st.verify_round}",
+               autorun=cfg["auto_fix"] and cfg["autorun"])
 
 
 class V12_OT_plan(bpy.types.Operator):
@@ -3726,6 +3911,7 @@ class V12_OT_clear(bpy.types.Operator):
         st.steps.clear()
         st.checks.clear()
         st.verify_round, st.failed_json, st.plan_label = 0, "[]", "Plan"
+        _LAST_CAPTURE.clear()
         st.status = "Ready"
         return {'FINISHED'}
 
@@ -3744,7 +3930,7 @@ class V12_OT_check(bpy.types.Operator):
         if not request:
             self.report({'WARNING'}, "Type the request to check against first")
             return {'CANCELLED'}
-        same = request == st.last_request and len(st.checks) > 0
+        same = request == st.last_request and len(st.checks) > 0  # keep checks + ignores
         if not same:
             st.checks.clear()
             st.failed_json = "[]"
@@ -3752,6 +3938,21 @@ class V12_OT_check(bpy.types.Operator):
         focus = [o for o in context.view_layer.objects if o.select_get()]
         ok = begin_visual_check(st, focus, 0, keep_checks=same)
         return {'FINISHED'} if ok else {'CANCELLED'}
+
+
+class V12_OT_fix(bpy.types.Operator):
+    bl_idname = "v12.fix"
+    bl_label = "Plan fix"
+    bl_description = ("Plan steps that fix the ticked failed checks. The plan is shown for you "
+                      "to review; nothing changes until you press Run")
+
+    @classmethod
+    def poll(cls, context):
+        st = context.window_manager.v12
+        return not st.busy and any(not c.passed and c.use for c in st.checks)
+
+    def execute(self, context):
+        return {'FINISHED'} if start_fix(context.window_manager.v12) else {'CANCELLED'}
 
 
 class V12_OT_open_views(bpy.types.Operator):
@@ -3853,17 +4054,24 @@ class V12_PT_panel(bpy.types.Panel):
 
         vb = layout.box()
         head = vb.row()
-        rnd = f" · fix round {st.verify_round}" if st.verify_round else ""
+        rnd = f" · after fix {st.verify_round}" if st.verify_round else ""
         head.label(text=f"Visual check{rnd}", icon='HIDE_OFF')
         for c in st.checks:
-            _wrap(vb, f"{c.prob:.0%}  {c.question}", width - 20,
-                  icon='CHECKMARK' if c.passed else 'X')
+            if c.passed:
+                _wrap(vb, f"{c.prob:.0%}  {c.question}", width - 20, icon='CHECKMARK')
+                continue
+            r = vb.row()
+            r.label(text=f"{c.prob:.0%}  {'failed' if c.use else 'ignored'}",
+                    icon='X' if c.use else 'REMOVE')
+            r.prop(c, "use", text="Fix")
+            _wrap(vb, c.question, width - 20, icon='BLANK1')
         row = vb.row(align=True)
         row.enabled = not st.busy
         row.operator("v12.check", icon='VIEWZOOM')
+        row.operator("v12.fix", icon='MODIFIER')
         sub = row.row(align=True)
         sub.enabled = bool(st.views_dir)
-        sub.operator("v12.open_views", icon='FILE_FOLDER')
+        sub.operator("v12.open_views", text="", icon='FILE_FOLDER')
 
         tb = layout.box()
         tb.operator("v12.test", icon='LINKED')
@@ -3877,7 +4085,8 @@ class V12_PT_panel(bpy.types.Panel):
 # =============================================================================
 
 classes = (V12Preferences, V12Step, V12Check, V12State, V12_OT_plan, V12_OT_run,
-           V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_open_views, V12_OT_test,
+           V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_fix, V12_OT_open_views,
+           V12_OT_test,
            V12_PT_panel)
 
 
