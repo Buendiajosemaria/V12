@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 7, 0),
+    "version": (0, 8, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -30,6 +30,8 @@ bl_info = {
 
 import base64
 import colorsys
+import hashlib
+import io
 import json
 import math
 import os
@@ -37,13 +39,16 @@ import queue
 import re
 import socket
 import ssl
+import shutil
 import tempfile
 import textwrap
 import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 
 import bmesh
 import bpy
@@ -89,6 +94,11 @@ def P_parts(desc):
     return {"kind": "parts", "desc": desc, "default": []}
 
 
+def P_internal(desc):
+    """Filled by code during planning (e.g. the chosen library model), never by a model."""
+    return {"kind": "internal", "desc": desc, "default": ""}
+
+
 def P_choice(desc, options, default):
     """options: {label: description}. Decided by a Jev Choice question."""
     return {"kind": "choice", "desc": desc, "options": options, "default": default}
@@ -114,8 +124,8 @@ SUBSYSTEMS = {
                 "or arranging cameras and lights belongs to rendering.",
     "texturing": "Surface appearance: materials, colors, metal/glass/plastic finishes, procedural "
                  "patterns (wood, stone, bricks, checker) and UV unwrapping. Not lights.",
-    "rigging": "Skeletons: creating armatures/bones and binding a mesh to bones with automatic "
-               "weights so it can be posed.",
+    "rigging": "Skeletons and rigs: creating armatures/bones, binding a mesh to bones with "
+               "automatic weights, and rigging vehicles so their wheels spin and steer.",
     "animation": "Motion over time: keyframes on position, rotation or scale at a frame, and the "
                  "scene's start/end frame and frame rate. Not physics simulations.",
     "simulation": "Physics: objects that fall and collide (rigid body), cloth, collision objects, "
@@ -124,6 +134,9 @@ SUBSYSTEMS = {
                  "spreading or arranging them around objects — plus render engine, quality, "
                  "resolution, and rendering an image or animation to disk.",
     "scene": "Managing the scene as a whole: deleting objects and exporting to a file.",
+    "assets": "Getting a READY-MADE 3D model (vehicle, furniture, prop, plant, character...) from "
+              "a free online model library and importing it, instead of building it from "
+              "basic shapes.",
 }
 
 CATEGORIES = {
@@ -158,6 +171,8 @@ CATEGORIES = {
         "armature": "Creating a new armature / skeleton / chain of bones.",
         "skinning": "Binding (parenting) a mesh to an existing armature with automatic weights "
                     "so bones deform it.",
+        "vehicle": "Rigging a model that has wheels (car, truck, cart, toy car): bones so the "
+                   "wheels spin, the front wheels steer and the body moves as one.",
     },
     "animation": {
         "keyframes": "Recording an object's position, rotation or scale at a specific frame.",
@@ -184,19 +199,25 @@ CATEGORIES = {
         "delete": "Deleting / removing an object from the scene.",
         "export": "Exporting the scene or an object to a glTF/GLB file for other software.",
     },
+    "assets": {
+        "library": "Finding a free ready-made model that matches a description (e.g. 'a red "
+                   "car', 'a wooden chair') and importing it into the scene.",
+    },
 }
 
 TOOLS = {}
 
 
 def tool(name, subsystem, category, description, params=None, destructive=None,
-         confirm=None, creates=False):
+         confirm=None, creates=False, prepare=None):
     """Register a typed tool.
 
     destructive: phrase for a Jev Noul check ("delete an object"); the step is blocked
                  unless the request clearly asked for it, and always needs approval.
     confirm:     reason the step always needs approval (e.g. writes files, long render).
     creates:     the tool creates a new object (its `name` arg can be referenced later).
+    prepare:     optional background hook run while planning: (cfg, request, step, args,
+                 usage, report) -> (args, notes); may raise StepBlocked.
     """
     assert category in CATEGORIES[subsystem], (subsystem, category)
 
@@ -205,6 +226,7 @@ def tool(name, subsystem, category, description, params=None, destructive=None,
             "name": name, "subsystem": subsystem, "category": category,
             "description": description, "params": params or {}, "fn": fn,
             "destructive": destructive, "confirm": confirm, "creates": creates,
+            "prepare": prepare,
         }
         return fn
     return deco
@@ -305,7 +327,8 @@ def _hierarchy_bbox(obj):
     """World bbox of an object plus everything parented under it (an empty that groups parts
     measures as the whole group)."""
     _view_layer().update()
-    geo = [o for o in [obj, *obj.children_recursive] if o.type in _GEOMETRY_TYPES]
+    geo = [o for o in [obj, *obj.children_recursive] if o.type in _GEOMETRY_TYPES and
+           (o is obj or not o.get("v12_base_piece"))]
     if not geo or (len(geo) == 1 and geo[0] == obj):
         return _world_bbox(obj)
     boxes = [_world_bbox(o) for o in geo]
@@ -1891,6 +1914,421 @@ def t_build_assembly(a, st):
 
 
 # =============================================================================
+# 10c. Tools — LIBRARY MODELS and VEHICLE RIGS
+# =============================================================================
+
+CREDITS_NAME = "V12 Credits"
+
+
+def _move_to_collection(obj, coll):
+    for c in list(obj.users_collection):
+        if c != coll:
+            c.objects.unlink(obj)
+    if coll not in obj.users_collection:
+        coll.objects.link(obj)
+
+
+def _split_base_pieces(geo):
+    """Separate 'ground/display' pieces bundled with a model (a floor, plinth or cloth that is
+    wider than everything else and sits under it) from the model itself."""
+    if len(geo) < 2:
+        return list(geo), []
+    boxes = {o: _world_bbox(o) for o in geo}
+    bases, rest = [], list(geo)
+    for o in sorted(geo, key=lambda x: -((boxes[x][1] - boxes[x][0]).x *
+                                         (boxes[x][1] - boxes[x][0]).y))[:2]:
+        others = [x for x in rest if x is not o]
+        if not others:
+            break
+        lo = Vector((min(boxes[x][0].x for x in others), min(boxes[x][0].y for x in others),
+                     min(boxes[x][0].z for x in others)))
+        hi = Vector((max(boxes[x][1].x for x in others), max(boxes[x][1].y for x in others),
+                     max(boxes[x][1].z for x in others)))
+        ob = boxes[o][1] - boxes[o][0]
+        # wider than everything else AND entirely underneath it (a floor, plinth or cloth),
+        # not a body that merely starts lower than the windows sitting on it
+        if ob.x >= 1.15 * (hi.x - lo.x) and ob.y >= 1.15 * (hi.y - lo.y) and \
+                boxes[o][1].z <= lo.z + 0.25 * (hi.z - lo.z):
+            bases.append(o)
+            rest = others
+    return rest, bases
+
+
+def _group_box(objs):
+    boxes = [_world_bbox(o) for o in objs]
+    return (Vector((min(b[0].x for b in boxes), min(b[0].y for b in boxes),
+                    min(b[0].z for b in boxes))),
+            Vector((max(b[1].x for b in boxes), max(b[1].y for b in boxes),
+                    max(b[1].z for b in boxes))))
+
+
+def _add_credit(line):
+    txt = bpy.data.texts.get(CREDITS_NAME) or bpy.data.texts.new(CREDITS_NAME)
+    if line not in txt.as_string():
+        if not txt.as_string():
+            txt.write("Credits for library models used in this file (written by V12 "
+                      "Assistant). Keep these with any work that uses the models.\n\n")
+        txt.write(line + "\n")
+
+
+@tool("import_asset", "assets", "library",
+      "Find a free ready-made model in an online library (Poly Haven, Sketchfab) that matches "
+      "a description, then import it scaled to real size and standing on the ground. Its "
+      "author and license are recorded in the file.",
+      params={
+          "query": P_str("what to search for, in a few words (e.g. 'red sports car')"),
+          "name": P_str("name for the imported model in the scene"),
+          "size": P_num("real-world size of its LONGEST side in meters (0 = keep the file's "
+                        "size)", 0.0, 0.0, 1000.0),
+          "location": P_vec("where its bottom center goes [x, y, z] in meters", (0, 0, 0)),
+          "asset": P_internal("the library model chosen while planning"),
+      }, creates=True,
+      confirm="Downloads a model from the internet — check its license before you run it")
+def t_import_asset(a, st):
+    cfg = cfg_from_prefs()
+    try:
+        asset = json.loads(a["asset"])
+        asset["title"]
+    except (ValueError, KeyError, TypeError):
+        raise ToolError("No library model was chosen for this step; plan it again")
+    main = asset_ready(cfg, asset)
+    if not main:
+        raise ToolError(f"'{asset['title']}' isn't downloaded yet; press Run again")
+    ensure_object_mode()
+    before = set(bpy.data.objects)
+    try:
+        with _override():
+            bpy.ops.import_scene.gltf(filepath=main)
+    except RuntimeError as e:
+        raise ToolError(f"Blender couldn't import '{asset['title']}': {e}")
+    new = [o for o in bpy.data.objects if o not in before]
+    dropped = 0
+    if not cfg.get("keep_imported_cameras"):
+        for o in [o for o in new if o.type in ('CAMERA', 'LIGHT')]:
+            bpy.data.objects.remove(o, do_unlink=True)
+            dropped += 1
+        new = [o for o in new if _alive(o)]
+    geo = [o for o in new if o.type in _GEOMETRY_TYPES]
+    if not geo:
+        for o in new:
+            bpy.data.objects.remove(o, do_unlink=True)
+        raise ToolError(f"'{asset['title']}' contained no geometry")
+    name = a["name"].strip() or asset["title"]
+    coll = bpy.data.collections.new(name)
+    _collection().children.link(coll)
+    root = bpy.data.objects.new(name, None)
+    root.empty_display_type = 'PLAIN_AXES'
+    coll.objects.link(root)
+    _view_layer().update()
+    for o in new:
+        _move_to_collection(o, coll)
+        if o.parent is None or o.parent not in new:
+            mw = o.matrix_world.copy()
+            o.parent = root
+            o.matrix_world = mw
+    _view_layer().update()
+    for m in {sl.material for o in geo for sl in getattr(o, "material_slots", []) if sl.material}:
+        _show_textures_in_solid_view(m)
+    subject, bases = _split_base_pieces(geo)
+    for b in bases:
+        b["v12_base_piece"] = True  # left out of size, placement and framing measurements
+    lo, hi = _group_box(subject)
+    longest = max(hi - lo)
+    if a["size"] > 0 and longest > 1e-9:
+        f = a["size"] / longest
+        root.scale = (f, f, f)
+        _view_layer().update()
+        lo, hi = _group_box(subject)
+    target = Vector(a["location"])
+    root.location += target - Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
+    _view_layer().update()
+    lo, hi = _group_box(subject)
+    meta = {k: asset.get(k) for k in _ASSET_KEYS}
+    root["v12_asset"] = json.dumps(meta)
+    credit = (f"{name}: \"{asset['title']}\" by {asset['author']}, from "
+              f"{asset['source_label']} ({asset.get('page', '')}), license "
+              f"{asset.get('license_label', asset.get('license'))} "
+              f"{asset.get('license_url', '')}. Imported and resized with V12 Assistant.")
+    if asset["source"] == "sketchfab":
+        credit += " Model provided by Sketchfab."
+    _add_credit(credit)
+    if cfg.get("mark_as_asset", True):
+        try:
+            coll.asset_mark()
+            ad = coll.asset_data
+            ad.description = f"\"{asset['title']}\" by {asset['author']} ({asset['source_label']})"
+            ad.author = str(asset["author"])[:60]
+            ad.license = str(asset.get("license_label", ""))[:60]
+            ad.copyright = str(asset.get("page", ""))[:60]
+            for t in (asset.get("tags") or [])[:6]:
+                ad.tags.new(str(t)[:60], skip_if_exists=True)
+        except Exception:
+            traceback.print_exc()
+    faces = sum(len(o.data.polygons) for o in geo if o.type == 'MESH' and _alive(o))
+    size = hi - lo
+    notes = []
+    if dropped:
+        notes.append(f"left out {dropped} camera(s)/light(s) that came with it")
+    if bases:
+        notes.append("kept " + ", ".join(f"'{b.name}'" for b in bases) +
+                     ", which looks like a ground or display piece; delete it if unwanted")
+    msg = (f"Imported \"{asset['title']}\" by {asset['author']} ({asset['source_label']}, "
+           f"{asset.get('license_label', '')}) as '{root.name}': {size.x:.2f} x {size.y:.2f} x "
+           f"{size.z:.2f} m, {faces:,} faces")
+    if notes:
+        msg += "; " + "; ".join(notes)
+    return msg, root
+
+
+# --- vehicle rig ------------------------------------------------------------------------
+
+RIG_VERT_LIMIT = 1_500_000
+
+
+def _mesh_pieces(obj):
+    """Connected pieces of a mesh in world space: (vertex index array, lo, hi) per piece."""
+    import numpy as np
+    me = obj.data
+    n = len(me.vertices)
+    if n == 0:
+        return [], None
+    co = np.empty(n * 3)
+    me.vertices.foreach_get("co", co)
+    m = np.array(obj.matrix_world)
+    world = co.reshape(n, 3) @ m[:3, :3].T + m[:3, 3]
+    ed = np.empty(len(me.edges) * 2, dtype=np.int64)
+    me.edges.foreach_get("vertices", ed)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for a, b in ed.reshape(-1, 2).tolist():
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+    labels = np.fromiter((find(i) for i in range(n)), dtype=np.int64, count=n)
+    uniq, inv = np.unique(labels, return_inverse=True)
+    lo = np.full((len(uniq), 3), np.inf)
+    hi = np.full((len(uniq), 3), -np.inf)
+    np.minimum.at(lo, inv, world)
+    np.maximum.at(hi, inv, world)
+    order = np.argsort(inv, kind="stable")
+    splits = np.cumsum(np.bincount(inv))[:-1]
+    groups = np.split(order, splits)
+    return [(g, Vector(lo[i]), Vector(hi[i])) for i, g in enumerate(groups)], world
+
+
+@tool("rig_vehicle", "rigging", "vehicle",
+      "Rig a model that has wheels: finds the wheels (separate parts or inside one mesh), "
+      "adds an armature so each wheel spins on its axle, the front wheels steer and the body "
+      "moves as one, then tests that every wheel turns around its own center.",
+      params={
+          "object": P_obj("the vehicle (its top object or its main mesh)"),
+          "steering": P_bool("add steering bones for the front wheels", True),
+          "front": P_choice("which end of the vehicle is the front", {
+              "auto": "The usual convention: the front points to -Y (or -X if the vehicle is "
+                      "long along X), like Blender's Front view.",
+              "flip": "The front points the other way (+Y, or +X).",
+          }, "auto"),
+      })
+def t_rig_vehicle(a, st):
+    import numpy as np
+    obj = a["object"]
+    ensure_object_mode()
+    if any(c.type == 'ARMATURE' for c in [obj, *obj.children_recursive]) or \
+            (obj.parent is not None and obj.parent.type == 'ARMATURE'):
+        raise ToolError(f"'{obj.name}' is already rigged")
+    meshes = [o for o in [obj, *obj.children_recursive] if o.type == 'MESH' and _renders(o)]
+    if not meshes:
+        raise ToolError(f"'{obj.name}' has no visible mesh to rig")
+    if sum(len(o.data.vertices) for o in meshes) > RIG_VERT_LIMIT:
+        raise ToolError(f"'{obj.name}' has over {RIG_VERT_LIMIT:,} vertices; too heavy to "
+                        "analyse here")
+    _view_layer().update()
+    parts, bases = _split_base_pieces(meshes)
+    pieces = []  # (object, vertex indices, lo, hi)
+    worlds = {}
+    for o in parts:
+        found, world = _mesh_pieces(o)
+        worlds[o] = world
+        pieces += [(o, idx, lo, hi) for idx, lo, hi in found]
+    lo = Vector((min(p[2].x for p in pieces), min(p[2].y for p in pieces),
+                 min(p[2].z for p in pieces)))
+    hi = Vector((max(p[3].x for p in pieces), max(p[3].y for p in pieces),
+                 max(p[3].z for p in pieces)))
+    span, center = hi - lo, (lo + hi) / 2
+    L = 0 if span.x > span.y else 1  # long axis
+    W = 1 - L
+    # 1) round pieces (in side view) in the lower half -> grouped per wheel
+    cands = []
+    for o, idx, plo, phi in pieces:
+        sz = phi - plo
+        d = max(sz[L], sz.z)
+        if d >= 0.06 * span[L] and abs(sz[L] - sz.z) <= 0.15 * d and \
+                (plo.z + phi.z) / 2 <= lo.z + 0.5 * span.z and sz[W] <= 0.5 * span[W]:
+            cands.append(((plo + phi) / 2, d, plo, phi))
+    cands.sort(key=lambda c: -c[1])
+    wheels = []
+    for c, d, plo, phi in cands:
+        for w in wheels:
+            m = max(d, w["d"])
+            if abs(c[L] - w["c"][L]) <= 0.25 * m and abs(c.z - w["c"].z) <= 0.25 * m and \
+                    abs(c[W] - w["c"][W]) <= max(m, 0.15 * span[W]):
+                w["wlo"], w["whi"] = min(w["wlo"], plo[W]), max(w["whi"], phi[W])
+                w["n"] += 1
+                break
+        else:
+            wheels.append({"c": c, "d": d, "wlo": plo[W], "whi": phi[W], "n": 1})
+    if wheels:
+        biggest = max(w["d"] for w in wheels)
+        wheels = [w for w in wheels if w["d"] >= 0.6 * biggest]
+    if len(wheels) < 2:
+        raise ToolError(f"Couldn't find wheels on '{obj.name}' (looked for round pieces in the "
+                        "lower half of the model)")
+    for w in wheels:
+        w["r"] = w["d"] / 2
+        w["c"] = w["c"].copy()
+        w["c"][W] = (w["wlo"] + w["whi"]) / 2
+    # 2) every piece inside a wheel's cylinder belongs to that wheel; the rest is body
+    labels = []
+    for o, idx, plo, phi in pieces:
+        c, sz = (plo + phi) / 2, phi - plo
+        lab = "Body"
+        for i, w in enumerate(wheels):
+            if math.hypot(c[L] - w["c"][L], c.z - w["c"].z) <= w["r"] * 1.02 and \
+                    w["wlo"] - 0.1 * w["d"] <= c[W] <= w["whi"] + 0.1 * w["d"] and \
+                    max(sz[L], sz.z) <= 2.05 * w["r"]:
+                lab = i
+                break
+        labels.append(lab)
+    # 3) names: axles front to back, sides from the vehicle's own point of view
+    fwd = Vector((0, 0, 0))
+    fwd[L] = -1.0 if a["front"] == "auto" else 1.0
+    up = Vector((0, 0, 1))
+    right = fwd.cross(up)
+    order = sorted(range(len(wheels)), key=lambda i: -(wheels[i]["c"] - center).dot(fwd))
+    axles, last = [], None
+    for i in order:
+        along = (wheels[i]["c"] - center).dot(fwd)
+        if last is None or abs(along - last) > 0.5 * wheels[i]["d"]:
+            axles.append([])
+            last = along
+        axles[-1].append(i)
+    names = {}
+    for ai, axle in enumerate(axles):
+        tag = "F" if ai == 0 else "B" if ai == len(axles) - 1 else f"M{ai}"
+        for i in axle:
+            side = "R" if (wheels[i]["c"] - center).dot(right) > 0 else "L"
+            nm = f"Wheel.{tag}.{side}"
+            k = 2
+            while nm in names.values():
+                nm, k = f"Wheel.{tag}{k}.{side}", k + 1
+            names[i] = nm
+    # 4) armature in world space
+    arm_data = bpy.data.armatures.new(f"{obj.name} Rig")
+    arm = bpy.data.objects.new(f"{obj.name} Rig", arm_data)
+    (obj.users_collection[0] if obj.users_collection else _collection()).objects.link(arm)
+    arm.show_in_front = True
+    _select_only(arm)
+    with _override(active=arm, selected=[arm]):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            eb = arm_data.edit_bones
+            ground = Vector((center.x, center.y, lo.z))
+            root = eb.new("Root")
+            root.head, root.tail = ground, ground + fwd * 0.3 * span[L]
+            body = eb.new("Body")
+            body.head, body.tail = center, center + up * 0.3 * span.z
+            body.parent = root
+            for i, w in enumerate(wheels):
+                nm = names[i]
+                side = nm.rsplit(".", 1)[1]
+                axle_dir = right if side == "R" else -right
+                b = eb.new(nm)
+                b.head = w["c"]
+                b.tail = w["c"] + axle_dir * max(w["whi"] - w["wlo"], 0.5 * w["r"])
+                b.roll = 0.0
+                if a["steering"] and nm.startswith("Wheel.F."):
+                    sb = eb.new("Steer." + nm.split(".", 1)[1])
+                    sb.head, sb.tail = w["c"], w["c"] + up * w["r"]
+                    sb.parent = root
+                    b.parent = sb
+                else:
+                    b.parent = root
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+    _view_layer().update()
+    # 5) attach: whole objects follow one bone; mixed meshes get vertex groups + modifier
+    by_obj = {}
+    for (o, idx, plo, phi), lab in zip(pieces, labels):
+        by_obj.setdefault(o, []).append((idx, lab))
+    bone_of = lambda lab: "Body" if lab == "Body" else names[lab]
+    whole = mixed = 0
+    for o, items in by_obj.items():
+        labs = {lab for _, lab in items}
+        if len(labs) == 1:
+            mw = o.matrix_world.copy()
+            o.parent, o.parent_type, o.parent_bone = arm, 'BONE', bone_of(labs.pop())
+            o.matrix_world = mw
+            whole += 1
+            continue
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        groups = {}
+        for idx, lab in items:
+            groups.setdefault(bone_of(lab), []).append(idx)
+        for gname, idx_list in groups.items():
+            vg = o.vertex_groups.get(gname) or o.vertex_groups.new(name=gname)
+            vg.add(np.concatenate(idx_list).tolist(), 1.0, 'REPLACE')
+        mod = o.modifiers.new("V12 Rig", 'ARMATURE')
+        mod.object = arm
+        o.modifiers.move(len(o.modifiers) - 1, 0)
+        mixed += 1
+    top = obj
+    if _alive(top) and top.parent is None and top != arm and \
+            not (top.parent_type == 'BONE' and top.parent == arm):
+        mw = top.matrix_world.copy()
+        top.parent = arm
+        top.matrix_world = mw
+    _view_layer().update()
+    # 6) wobble test: spin each wheel's points 90° about its axle; a well-centered wheel keeps
+    #    its outline
+    warnings = []
+    for i, w in enumerate(wheels):
+        pts = [worlds[o][idx] for (o, idx, _, _), lab in zip(pieces, labels) if lab == i]
+        if not pts:
+            continue
+        pts = np.concatenate(pts)[:: max(1, sum(len(p) for p in pts) // 20000)]
+        rel = pts - np.array(w["c"])
+        a2, b2 = rel[:, L], rel[:, 2]
+        rot_l, rot_z = -b2, a2
+        before = np.array([a2.min(), a2.max(), b2.min(), b2.max()])
+        after = np.array([rot_l.min(), rot_l.max(), rot_z.min(), rot_z.max()])
+        wobble = float(np.abs(before - after).max()) / w["r"]
+        if wobble > 0.15:
+            warnings.append(f"{names[i]} may wobble ({wobble:.0%} of its radius)")
+    summary = {"vehicle": obj.name, "steering": bool(a["steering"]),
+               "front": "-Y" if L == 1 and a["front"] == "auto" else
+               "+Y" if L == 1 else "-X" if a["front"] == "auto" else "+X",
+               "wheels": [{"bone": names[i], "radius": round(w["r"], 4),
+                           "center": [round(x, 3) for x in w["c"]]} for i, w in enumerate(wheels)],
+               "bases_left_out": [b.name for b in bases]}
+    arm["v12_rig"] = json.dumps(summary)
+    msg = (f"Rigged '{obj.name}' as '{arm.name}': {len(wheels)} wheels "
+           f"({', '.join(names[i] for i in order)}), {len(arm_data.bones)} bones; rotate a "
+           "Wheel bone around its Y axis to spin it"
+           + ("; rotate a Steer bone to steer" if a["steering"] else "") +
+           f". Front taken as {summary['front']}.")
+    msg += " Wobble test: " + ("; ".join(warnings) if warnings else "every wheel turns true") + "."
+    if bases:
+        msg += " Left out of the rig: " + ", ".join(f"'{b.name}'" for b in bases) + "."
+    return msg, arm
+
+
+# =============================================================================
 # 11. Networking (background thread only — never touches bpy)
 # =============================================================================
 
@@ -1923,7 +2361,8 @@ def _ssl_context():
 def _http_json(method, url, body=None, headers=None, timeout=30):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json", **(headers or {})})
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": ASSET_UA, **(headers or {})})
     ctx = _ssl_context() if url.lower().startswith("https") else None
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
@@ -2191,6 +2630,504 @@ def _fmt_top(top):
 
 
 # =============================================================================
+# 11b. Model libraries — search, licenses, download (background thread, no bpy)
+# =============================================================================
+# Sources: Poly Haven (CC0, no account) and Sketchfab (free CC models; needs the user's own
+# API token, and Epic is winding Sketchfab down in favour of Fab, so it may stop working).
+# Only glTF is downloaded — never .blend files, which can carry scripts.
+
+ASSET_UA = "V12-Assistant/0.8 (Blender add-on)"
+POLYHAVEN_API = "https://api.polyhaven.com"
+SKETCHFAB_API = "https://api.sketchfab.com/v3"
+
+_LICENSES = {  # slug: (label, url)
+    "cc0": ("CC0 public domain (no credit needed)",
+            "https://creativecommons.org/publicdomain/zero/1.0/"),
+    "by": ("CC BY 4.0 (credit the author)", "https://creativecommons.org/licenses/by/4.0/"),
+    "by-sa": ("CC BY-SA 4.0 (credit; share changes under the same license)",
+              "https://creativecommons.org/licenses/by-sa/4.0/"),
+    "by-nc": ("CC BY-NC 4.0 (credit; non-commercial use only)",
+              "https://creativecommons.org/licenses/by-nc/4.0/"),
+    "by-nc-sa": ("CC BY-NC-SA 4.0 (credit; non-commercial; share alike)",
+                 "https://creativecommons.org/licenses/by-nc-sa/4.0/"),
+}
+
+
+def license_slug(text):
+    """Normalise a license name or slug from any source to cc0 / by / by-sa / by-nc / ..."""
+    t = " " + re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()) + " "
+    squashed = t.replace(" ", "")
+    if " cc0 " in t or "publicdomain" in squashed or " zero " in t:
+        return "cc0"
+    if " standard " in t or " editorial " in t or " st " in t or " ed " in t:
+        return "standard"
+    if " by " in t or "attribution" in squashed:
+        slug = "by"
+        if "noncommercial" in squashed or " nc " in t:
+            slug += "-nc"
+        if "noderiv" in squashed or " nd " in t:
+            slug += "-nd"
+        if "sharealike" in squashed or " sa " in t:
+            slug += "-sa"
+        return slug
+    return "unknown"
+
+
+def license_allowed(slug, cfg):
+    if slug in ("cc0", "by"):
+        return True, ""
+    if "nd" in slug.split("-"):
+        return False, "no-derivatives license (can't be modified or rigged)"
+    if slug in ("standard", "unknown"):
+        return False, "not a Creative Commons license"
+    if "nc" in slug.split("-") and not cfg.get("allow_nc"):
+        return False, "non-commercial license (allow it in the preferences)"
+    if "sa" in slug.split("-") and not cfg.get("allow_sa"):
+        return False, "share-alike license (allow it in the preferences)"
+    return True, ""
+
+
+_STOPWORDS = {"a", "an", "the", "of", "free", "model", "models", "3d", "with", "and", "for",
+              "find", "get", "some", "one", "that", "is", "in", "on"}
+
+
+def _tokens(text):
+    out = []
+    for w in re.findall(r"[a-z0-9]+", str(text).lower()):
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        if w not in _STOPWORDS:
+            out.append(w)
+    return out
+
+
+def _text_score(query, title, tags):
+    q = set(_tokens(query))
+    if not q:
+        return 0.0
+    tt, tg = set(_tokens(title)), set(_tokens(" ".join(tags)))
+    return sum(1.0 if w in tt else 0.6 if w in tg else 0.0 for w in q) / len(q)
+
+
+def _http_bytes(url, headers=None, timeout=60, max_bytes=None, progress=None):
+    req = urllib.request.Request(url, headers={"User-Agent": ASSET_UA, **(headers or {})})
+    ctx = _ssl_context() if url.lower().startswith("https") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            total = int(r.headers.get("Content-Length") or 0)
+            if max_bytes and total > max_bytes:
+                raise ServiceError(f"The download is {total / 1e6:.0f} MB, over your "
+                                   f"{max_bytes / 1e6:.0f} MB limit.")
+            buf, got = io.BytesIO(), 0
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if max_bytes and got > max_bytes:
+                    raise ServiceError(f"The download passed your {max_bytes / 1e6:.0f} MB "
+                                       "limit and was stopped.")
+                buf.write(chunk)
+                if progress:
+                    progress(got, total)
+            return buf.getvalue()
+    except urllib.error.HTTPError as e:
+        raise _HTTPFail(e.code, e.read().decode("utf-8", "replace")[:300])
+    except urllib.error.URLError as e:
+        raise _ConnFail(str(e.reason))
+    except (socket.timeout, TimeoutError):
+        raise _ConnFail("timed out")
+
+
+def _image_dims(data):
+    """(mime, width, height) for PNG/JPEG bytes, else None."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        import struct
+        w, h = struct.unpack(">II", data[16:24])
+        return "image/png", w, h
+    if data[:2] == b"\xff\xd8":
+        import struct
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                return "image/jpeg", w, h
+            seg = struct.unpack(">H", data[i + 2:i + 4])[0]
+            i += 2 + seg
+    return None
+
+
+def _fetch_thumb(url):
+    """A thumbnail Jev can take (PNG/JPEG, 280-1568 px per side), as (mime, base64)."""
+    if not url:
+        return None
+    try:
+        data = _http_bytes(url, timeout=20, max_bytes=4_000_000)
+    except (_HTTPFail, _ConnFail, ServiceError):
+        return None
+    info = _image_dims(data)
+    if not info or not (280 <= min(info[1:]) and max(info[1:]) <= 1568):
+        return None
+    return info[0], base64.b64encode(data).decode("ascii")
+
+
+_PH_CACHE = {}
+
+
+def _ph_thumb(url):
+    parts = urllib.parse.urlsplit(url)
+    q = dict(urllib.parse.parse_qsl(parts.query))
+    q.update(width="512", height="512", format="png")
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(q)))
+
+
+def search_polyhaven(cfg, query):
+    if "models" not in _PH_CACHE:
+        _PH_CACHE["models"] = _http_json("GET", POLYHAVEN_API + "/assets?type=models",
+                                         timeout=30)
+    out = []
+    for aid, a in (_PH_CACHE["models"] or {}).items():
+        if not isinstance(a, dict):
+            continue
+        tags = [str(x) for x in (a.get("tags") or [])] + \
+            [str(x) for x in (a.get("categories") or [])]
+        if isinstance(a.get("category"), str):
+            tags.append(a["category"])
+        title = a.get("name") or aid
+        score = _text_score(query, title, tags)
+        if score <= 0:
+            continue
+        authors = a.get("authors") or {}
+        out.append({
+            "source": "polyhaven", "source_label": "Poly Haven", "id": aid, "title": title,
+            "author": ", ".join(authors) if isinstance(authors, dict) and authors else
+            "Poly Haven", "license": "cc0", "page": f"https://polyhaven.com/a/{aid}",
+            "thumb": _ph_thumb(a.get("thumbnail_url") or
+                               f"https://cdn.polyhaven.com/asset_img/thumbs/{aid}.png"),
+            "faces": None, "size_mb": None, "tags": tags[:12], "score": score})
+    out.sort(key=lambda c: -c["score"])
+    return out[:12]
+
+
+def _sf_headers(cfg, scheme="Token"):
+    tok = cfg.get("sketchfab_token", "")
+    return {"Authorization": f"{scheme} {tok}"} if tok else {}
+
+
+def search_sketchfab(cfg, query):
+    params = urllib.parse.urlencode({"type": "models", "q": query, "downloadable": "true",
+                                     "count": 24})
+    r = _http_json("GET", f"{SKETCHFAB_API}/search?{params}", headers=_sf_headers(cfg),
+                   timeout=30)
+    out = []
+    for i, m in enumerate(r.get("results") or []):
+        if not isinstance(m, dict) or not m.get("uid"):
+            continue
+        lic = m.get("license")
+        if isinstance(lic, dict):
+            lic_text = lic.get("slug") or lic.get("label") or lic.get("fullName") or ""
+        else:
+            lic_text = lic or ""
+        tags = [t.get("name", "") if isinstance(t, dict) else str(t)
+                for t in (m.get("tags") or [])]
+        imgs = [x for x in ((m.get("thumbnails") or {}).get("images") or [])
+                if isinstance(x, dict) and x.get("url")]
+        ok = [x for x in imgs if 280 <= min(x.get("width", 0), x.get("height", 0)) and
+              max(x.get("width", 0), x.get("height", 0)) <= 1568]
+        thumb = min(ok, key=lambda x: x["width"] * x["height"])["url"] if ok else ""
+        user = m.get("user") or {}
+        gl = (m.get("archives") or {}).get("gltf") or {}
+        size = gl.get("size")
+        out.append({
+            "source": "sketchfab", "source_label": "Sketchfab", "id": m["uid"],
+            "title": m.get("name") or m["uid"],
+            "author": user.get("displayName") or user.get("username") or "unknown author",
+            "author_url": user.get("profileUrl", ""),
+            "license": license_slug(lic_text), "license_text": str(lic_text),
+            "page": m.get("viewerUrl") or f"https://sketchfab.com/3d-models/{m['uid']}",
+            "thumb": thumb, "faces": m.get("faceCount") or gl.get("faceCount"),
+            "size_mb": (size / 1e6) if size else None, "tags": tags[:12],
+            "score": _text_score(query, m.get("name", ""), tags) + max(0.0, 0.3 - 0.0125 * i)})
+    return out
+
+
+def search_assets(cfg, query, report):
+    """Candidates from every enabled source, filtered by license and size, best first."""
+    sources = []
+    if cfg.get("use_polyhaven", True):
+        sources.append(("Poly Haven", search_polyhaven))
+    if cfg.get("sketchfab_token"):
+        sources.append(("Sketchfab", search_sketchfab))
+    cands, skipped, errors = [], {}, []
+    for label, fn in sources:
+        report(f"Searching {label} for '{query}'…")
+        try:
+            found = fn(cfg, query)
+        except (_HTTPFail, _ConnFail, ServiceError) as e:
+            errors.append(f"{label}: {e}")
+            continue
+        for c in found:
+            ok, why = license_allowed(c["license"], cfg)
+            if not ok:
+                skipped[why] = skipped.get(why, 0) + 1
+            elif c.get("faces") and c["faces"] > cfg.get("max_faces", 300_000):
+                skipped["too many faces"] = skipped.get("too many faces", 0) + 1
+            elif c.get("size_mb") and c["size_mb"] > cfg.get("max_download_mb", 150):
+                skipped["download too large"] = skipped.get("download too large", 0) + 1
+            else:
+                label_, url = _LICENSES.get(c["license"], (c["license"], ""))
+                c.update(license_label=label_, license_url=url)
+                cands.append(c)
+    cands.sort(key=lambda c: -c["score"])
+    return cands[:8], skipped, errors, [x[0] for x in sources]
+
+
+def _describe_candidate(c):
+    bits = [f'"{c["title"]}" by {c["author"]}', c["source_label"], c["license_label"]]
+    if c.get("faces"):
+        bits.append(f"{c['faces']:,} faces")
+    if c.get("tags"):
+        bits.append("tags: " + ", ".join(c["tags"][:8]))
+    return "; ".join(bits)
+
+
+def pick_asset(cfg, request, step, query, cands, usage, report):
+    """Jev chooses among the candidates (with up to 4 thumbnails) or answers 'none'."""
+    keyed = {f"m{i + 1}": c for i, c in enumerate(cands)}
+    crit = {k: _describe_candidate(c) for k, c in keyed.items()}
+    crit["none"] = "None of these is what the user asked for."
+    report("Fetching thumbnails…")
+    thumbs = []
+    for k, c in list(keyed.items())[:4]:
+        t = _fetch_thumb(c.get("thumb"))
+        if t:
+            thumbs.append((k, t))
+    head = (f"User request: {request}\nThis step: {step}\nSearched for: {query}\n"
+            "Candidate models:\n" + "\n".join(f"{k}: {v}" for k, v in crit.items()
+                                             if k != "none"))
+    state = [head + ("\nThumbnails follow, each after its label." if thumbs else "")]
+    for k, (mime, b64) in thumbs:
+        state += [f"Thumbnail of {k}", {"type": "image_url",
+                                         "image_url": {"url": f"data:{mime};base64,{b64}"}}]
+    q = {"pick": {"type": "choice", "criteria": crit, "instructions":
+                  "Which candidate model best matches what the user asked for? Use the "
+                  "thumbnails to check color and shape. Choose none if nothing fits."}}
+    report("Jev: choosing a model…")
+    try:
+        ans = jev_ask(cfg, state if thumbs else state[0], q, usage)
+    except ServiceError as e:
+        if not thumbs or e.code not in (400, 413, 415, 422):
+            raise
+        thumbs = []
+        ans = jev_ask(cfg, state[0], q, usage)
+    choice, conf, top = _choice_result(ans.get("pick", {}))
+    return keyed.get(choice), conf, top, len(thumbs)
+
+
+_ASSET_KEYS = ("source", "source_label", "id", "title", "author", "author_url", "license",
+               "license_label", "license_url", "page", "faces", "size_mb", "tags")
+
+
+def prepare_import_asset(cfg, request, step, args, usage, report):
+    """Planning hook for import_asset: search, filter, let Jev pick, record the choice."""
+    query = args.get("query") or step
+    cands, skipped, errors, sources = search_assets(cfg, query, report)
+    if not cands:
+        why = []
+        if not sources:
+            why.append("no model library is enabled in the preferences")
+        why += errors
+        why += [f"{n} skipped: {k}" for k, n in skipped.items()]
+        if "Sketchfab" not in sources:
+            why.append("add a Sketchfab API token in the preferences to search far more models")
+        raise StepBlocked(f"No usable free model found for '{query}'" +
+                          (" (" + "; ".join(why) + ")" if why else "") + ".")
+    pick, conf, top, n_thumbs = pick_asset(cfg, request, step, query, cands, usage, report)
+    if pick is None or conf < cfg["reject"]:
+        raise StepBlocked(f"None of the {len(cands)} free models found for '{query}' fits well "
+                          f"enough (Jev: {_fmt_top(top)}). Try other words, or add a Sketchfab "
+                          "token for more choice.")
+    args["asset"] = json.dumps({k: pick.get(k) for k in _ASSET_KEYS})
+    size = f", about {pick['size_mb']:.0f} MB" if pick.get("size_mb") else ""
+    faces = f", {pick['faces']:,} faces" if pick.get("faces") else ""
+    notes = [f"Downloads '{pick['title']}' by {pick['author']} from {pick['source_label']}"
+             f" — {pick['license_label']}{faces}{size}",
+             f"Jev picked it from {len(cands)} candidates ({conf:.0%}, looked at {n_thumbs} "
+             "thumbnails)"]
+    if conf < cfg["auto"]:
+        notes.append(f"Jev unsure ({_fmt_top(top)})")
+    return args, notes
+
+
+def _safe_name(text, limit=80):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(text))[:limit] or "asset"
+
+
+def asset_dir(cfg, a):
+    return os.path.join(cfg["asset_cache"], _safe_name(a["source"]), _safe_name(a["id"]))
+
+
+def asset_ready(cfg, a):
+    """Path of the downloaded main file, or '' if it isn't downloaded yet."""
+    d = asset_dir(cfg, a)
+    try:
+        with open(os.path.join(d, "v12_ready.json"), encoding="utf-8") as f:
+            main = os.path.join(d, json.load(f)["main"])
+        return main if os.path.isfile(main) else ""
+    except (OSError, ValueError, KeyError):
+        return ""
+
+
+def _safe_join(base, rel):
+    """Join a path from a download onto base, refusing anything that escapes it."""
+    rel = str(rel).replace("\\", "/")
+    if rel.startswith("/") or re.match(r"^[A-Za-z]:", rel) or "\x00" in rel:
+        raise ServiceError(f"Refused an unsafe file path in the download: {rel}")
+    base = os.path.abspath(base)
+    full = os.path.abspath(os.path.join(base, rel))
+    if os.path.commonpath([base, full]) != base:
+        raise ServiceError(f"Refused an unsafe file path in the download: {rel}")
+    return full
+
+
+def _finish_download(cfg, a, tmp, main_rel):
+    with open(os.path.join(tmp, "v12_ready.json"), "w", encoding="utf-8") as f:
+        json.dump({"main": main_rel, "asset": a, "downloaded": time.strftime("%Y-%m-%d")}, f)
+    final = asset_dir(cfg, a)
+    shutil.rmtree(final, ignore_errors=True)
+    os.replace(tmp, final)
+    return os.path.join(final, main_rel)
+
+
+def _download_polyhaven(cfg, a, report):
+    files = _http_json("GET", f"{POLYHAVEN_API}/files/{urllib.parse.quote(a['id'])}",
+                       timeout=30)
+    gl = files.get("gltf") or {}
+    if not gl:
+        raise ServiceError(f"Poly Haven has no glTF version of '{a['title']}'.")
+    res = sorted(gl, key=lambda r: ({"1k": 0, "2k": 1, "4k": 2}.get(r, 3), r))[0]
+    entry = (gl[res] or {}).get("gltf") or {}
+    if not entry.get("url"):
+        raise ServiceError(f"Poly Haven returned no glTF file for '{a['title']}'.")
+    include = entry.get("include") or {}
+    limit = int(cfg.get("max_download_mb", 150) * 1e6)
+    total = int(entry.get("size") or 0) + sum(int(f.get("size") or 0) for f in include.values())
+    if total > limit:
+        raise ServiceError(f"'{a['title']}' is {total / 1e6:.0f} MB, over your "
+                           f"{limit / 1e6:.0f} MB limit.")
+    tmp = asset_dir(cfg, a) + ".part"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    main_rel = _safe_name(os.path.basename(urllib.parse.urlsplit(entry["url"]).path))
+    if not main_rel.lower().endswith(".gltf"):
+        main_rel += ".gltf"
+    jobs = [(entry, main_rel)] + [(f, rel) for rel, f in include.items()]
+    for i, (f, rel) in enumerate(jobs):
+        report(f"Downloading '{a['title']}' from Poly Haven: file {i + 1} of {len(jobs)}…")
+        data = _http_bytes(f["url"], timeout=120, max_bytes=limit)
+        if f.get("md5") and hashlib.md5(data).hexdigest() != f["md5"]:
+            raise ServiceError(f"A file of '{a['title']}' failed its checksum; try again.")
+        path = _safe_join(tmp, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as out:
+            out.write(data)
+    return _finish_download(cfg, a, tmp, main_rel)
+
+
+def _sketchfab_link(cfg, uid):
+    last = None
+    for scheme in ("Token", "Bearer"):  # personal API token, or an OAuth token
+        try:
+            return _http_json("GET", f"{SKETCHFAB_API}/models/{urllib.parse.quote(uid)}/download",
+                              headers=_sf_headers(cfg, scheme), timeout=30)
+        except _HTTPFail as e:
+            last = e
+            if e.code == 401 and scheme == "Token":
+                continue
+            break
+    if last.code == 401:
+        raise ServiceError("Sketchfab rejected your API token (check it in the preferences).", 401)
+    if last.code == 403:
+        raise ServiceError("Sketchfab won't let this model be downloaded (the author may have "
+                           "turned downloads off).", 403)
+    if last.code == 429:
+        raise ServiceError("Sketchfab download limit reached — try again later.", 429)
+    raise ServiceError(f"Sketchfab download error {last.code}: {last.detail[:200]}", last.code)
+
+
+def _download_sketchfab(cfg, a, report):
+    if not cfg.get("sketchfab_token"):
+        raise ServiceError("Downloading from Sketchfab needs your free API token (preferences).")
+    try:
+        link = _sketchfab_link(cfg, a["id"])
+    except _ConnFail as e:
+        raise ServiceError(f"Can't reach Sketchfab ({e}).")
+    gl = link.get("gltf") or {}
+    if not gl.get("url"):
+        raise ServiceError(f"Sketchfab offered no glTF download for '{a['title']}'.")
+    limit = int(cfg.get("max_download_mb", 150) * 1e6)
+    if gl.get("size") and gl["size"] > limit:
+        raise ServiceError(f"'{a['title']}' is {gl['size'] / 1e6:.0f} MB, over your "
+                           f"{limit / 1e6:.0f} MB limit.")
+
+    def progress(got, total):
+        if total:
+            report(f"Downloading '{a['title']}' from Sketchfab: {got * 100 // total}%…")
+    data = _http_bytes(gl["url"], timeout=300, max_bytes=limit, progress=progress)
+    tmp = asset_dir(cfg, a) + ".part"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise ServiceError("Sketchfab's download wasn't a valid zip archive.")
+    members = [m for m in zf.infolist() if not m.is_dir()]
+    if len(members) > 3000 or sum(m.file_size for m in members) > 4 * limit:
+        raise ServiceError("The archive is suspiciously large once unpacked; refused.")
+    for m in members:
+        path = _safe_join(tmp, m.filename)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with zf.open(m) as src, open(path, "wb") as out:
+            shutil.copyfileobj(src, out)
+    mains = sorted((os.path.relpath(os.path.join(r, f), tmp) for r, _, fs in os.walk(tmp)
+                    for f in fs if f.lower().endswith((".gltf", ".glb"))),
+                   key=lambda x: (x.count(os.sep), not x.lower().startswith("scene"), x))
+    if not mains:
+        raise ServiceError("The archive contained no glTF model.")
+    return _finish_download(cfg, a, tmp, mains[0])
+
+
+def download_assets(cfg, assets, report):
+    """Background: fetch every chosen model that isn't cached yet."""
+    done = []
+    for a in assets:
+        if asset_ready(cfg, a):
+            done.append((a["title"], "cached"))
+            continue
+        try:
+            if a["source"] == "polyhaven":
+                _download_polyhaven(cfg, a, report)
+            elif a["source"] == "sketchfab":
+                _download_sketchfab(cfg, a, report)
+            else:
+                raise ServiceError(f"Unknown model source '{a['source']}'.")
+        except (_HTTPFail, _ConnFail) as e:
+            shutil.rmtree(asset_dir(cfg, a) + ".part", ignore_errors=True)
+            raise ServiceError(f"Downloading '{a['title']}' failed: {e}")
+        except ServiceError:
+            shutil.rmtree(asset_dir(cfg, a) + ".part", ignore_errors=True)
+            raise
+        done.append((a["title"], "downloaded"))
+    return {"done": done}
+
+
+TOOLS["import_asset"]["prepare"] = prepare_import_asset
+
+# =============================================================================
 # 12. Planner (background thread)
 # =============================================================================
 
@@ -2211,6 +3148,10 @@ Rules:
 "Add a cube named Crate" and "Give Crate a glossy metal material" are two steps.
 - To make a whole object (car, table, chair, house, robot...), use ONE step: "Build a red car \
 from parts on top of Crate". Do not split it into separate shapes.
+- To use a READY-MADE model (the user says "find", "download", "get a free model", or wants a \
+realistic object), use ONE step: "Find a free model of a red sports car named Red Car, about \
+4.5 m long". Building from parts is for simple stylised objects.
+- To rig something with wheels, use ONE step: "Rig Red Car as a vehicle".
 - To position or aim several existing cameras around something, use ONE step: "Arrange all \
 cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
 lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
@@ -2311,7 +3252,7 @@ def coerce_args(tool_def, raw):
                     v = [min(1.0, max(0.0, x)) for x in v]
             elif k == "boolean":
                 v = v if isinstance(v, bool) else str(v).lower() in ("true", "1", "yes")
-            elif k in ("string", "object"):
+            elif k in ("string", "object", "internal"):
                 v = "" if v is None else str(v).strip()
                 if k == "object" and v.lower() in ("none", "null"):
                     v = ""
@@ -2484,7 +3425,8 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
             notes = []
 
             # Numeric / name arguments: local model, constrained by a JSON schema
-            llm_params = {k: s for k, s in tdef["params"].items() if s["kind"] != "choice"}
+            llm_params = {k: s for k, s in tdef["params"].items()
+                          if s["kind"] not in ("choice", "internal")}
             raw = {}
             if llm_params:
                 report(f"Planner: arguments for step {i + 1}…")
@@ -2519,6 +3461,9 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
                         notes.append(f"Jev couldn't decide {k}; using '{s['default']}'")
 
             args, cnotes = coerce_args(tdef, raw)
+            if tdef.get("prepare"):  # e.g. search the model libraries; Jev picks the model
+                args, pnotes = tdef["prepare"](cfg, prompt, instr, args, usage, report)
+                cnotes += pnotes
             notes += cnotes
             step["args"] = args
 
@@ -2598,7 +3543,37 @@ def test_connections(cfg, report):
     return _check_jev(cfg, report, lines)
 
 
+def _check_libraries(cfg, report, lines):
+    if cfg.get("use_polyhaven", True):
+        report("Checking Poly Haven…")
+        try:
+            _http_json("GET", POLYHAVEN_API + "/types", timeout=10)
+            lines.append(("OK", "Poly Haven reachable: free CC0 models (mostly props, "
+                                "furniture, plants)"))
+        except (_HTTPFail, _ConnFail) as e:
+            lines.append(("ERROR", f"Can't reach Poly Haven ({e})"))
+    if cfg.get("sketchfab_token"):
+        report("Checking Sketchfab…")
+        me, err = None, None
+        for scheme in ("Token", "Bearer"):
+            try:
+                me = _http_json("GET", SKETCHFAB_API + "/me", headers=_sf_headers(cfg, scheme),
+                                timeout=10)
+                break
+            except (_HTTPFail, _ConnFail) as e:
+                err = e
+        if me is not None:
+            lines.append(("OK", f"Sketchfab: signed in as {me.get('username', '?')} "
+                                "(models provided by Sketchfab)"))
+        else:
+            lines.append(("ERROR", f"Sketchfab token not accepted ({err})"))
+    else:
+        lines.append(("INFO", "No Sketchfab token: only Poly Haven is searched (add one in the "
+                              "preferences for far more models)"))
+
+
 def _check_jev(cfg, report, lines):
+    _check_libraries(cfg, report, lines)
     report("Checking Jev…")
     try:
         usage = {"jev_calls": 0, "jev_tokens": 0}
@@ -2678,6 +3653,74 @@ def _color_name(rgb_linear):
             return name
 
 
+_IMG_AVG = {}
+
+
+def _image_average(img):
+    """Average color of an image texture (linear RGB), or None if it's too big to read."""
+    key = (img.name, tuple(img.size))
+    if key in _IMG_AVG:
+        return _IMG_AVG[key]
+    w, h = img.size
+    avg = None
+    if 0 < w * h <= 2048 * 2048:
+        try:
+            import numpy as np
+            px = np.empty(w * h * img.channels, dtype=np.float32)
+            img.pixels.foreach_get(px)
+            rgb = px.reshape(-1, img.channels)[:, :3].mean(axis=0)
+            if not img.is_float and img.colorspace_settings.name.lower().startswith("srgb"):
+                rgb = rgb ** 2.2  # stored as sRGB; _color_name expects linear
+            avg = [float(x) for x in rgb]
+        except Exception:
+            avg = None
+    _IMG_AVG[key] = avg
+    return avg
+
+
+def _linked_image(socket):
+    """First image texture feeding a socket (looks a few nodes upstream)."""
+    stack, seen = [l.from_node for l in socket.links], 0
+    while stack and seen < 8:
+        n = stack.pop()
+        seen += 1
+        if n.type == 'TEX_IMAGE' and n.image is not None:
+            return n.image
+        for inp in n.inputs:
+            stack += [l.from_node for l in inp.links]
+    return None
+
+
+def _base_color_node(mat):
+    """The image-texture node that drives a material's base color, if any."""
+    try:
+        bsdf = next(n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    except (StopIteration, AttributeError):
+        return None
+    stack, seen = [l.from_node for l in bsdf.inputs["Base Color"].links], 0
+    while stack and seen < 8:
+        n = stack.pop()
+        seen += 1
+        if n.type == 'TEX_IMAGE' and n.image is not None:
+            return n
+        for inp in n.inputs:
+            stack += [l.from_node for l in inp.links]
+    return None
+
+
+def _show_textures_in_solid_view(mat):
+    """Workbench/Solid view shows the ACTIVE image node and the viewport color; importers
+    often leave an emission or normal map active and the viewport color grey."""
+    node = _base_color_node(mat)
+    if node is None:
+        return False
+    mat.node_tree.nodes.active = node
+    avg = _image_average(node.image)
+    if avg is not None:
+        mat.diffuse_color = (*avg, mat.diffuse_color[3])
+    return True
+
+
 def _material_desc(obj):
     """e.g. 'glossy metallic light grey (metallic 1.00, roughness 0.08)'."""
     mats = [sl.material for sl in getattr(obj, "material_slots", []) if sl.material]
@@ -2692,6 +3735,11 @@ def _material_desc(obj):
         patterned = base.is_linked
         if not patterned:
             rgb = list(base.default_value[:3])
+        else:
+            img = _linked_image(base)
+            avg = _image_average(img) if img is not None else None
+            if avg is not None:
+                rgb, patterned = avg, "textured"
         metal = bsdf.inputs["Metallic"].default_value
         rough = bsdf.inputs["Roughness"].default_value
         for n in ("Transmission Weight", "Transmission"):
@@ -2699,13 +3747,22 @@ def _material_desc(obj):
                 transm = bsdf.inputs[n].default_value
                 break
         if "Emission Strength" in bsdf.inputs:
-            emit = bsdf.inputs["Emission Strength"].default_value
+            col = bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")
+            lit = False
+            if col is not None and col.is_linked:
+                img = _linked_image(col)  # an emission map that is (almost) black doesn't glow
+                avg = _image_average(img) if img is not None else None
+                lit = avg is None or max(avg) > 0.02
+            elif col is not None:
+                lit = max(col.default_value[:3]) > 0.02
+            emit = bsdf.inputs["Emission Strength"].default_value if lit else 0.0
     except Exception:
         pass
     finish = "glossy" if rough < 0.25 else "satin" if rough < 0.6 else "matte"
     words = [finish] + (["see-through"] if transm > 0.5 else []) + \
         (["glowing"] if emit > 0.5 else []) + (["metallic"] if metal > 0.5 else []) + \
-        (["patterned"] if patterned else []) + [_color_name(rgb)]
+        ([patterned if isinstance(patterned, str) else "patterned"] if patterned else []) + \
+        [_color_name(rgb)]
     values = f"metallic {metal:.2f}, roughness {rough:.2f}"
     if transm > 0.01:
         values += f", transmission {transm:.2f}"
@@ -2779,7 +3836,23 @@ def scene_facts(focus=()):
         lo, hi = boxes[o]
         size, c = hi - lo, (lo + hi) / 2
         parts = [x for x in o.children_recursive if x.type in _GEOMETRY_TYPES and _renders(x)]
-        kind = f"group of {len(parts)} parts" if o.type == 'EMPTY' else _material_desc(o)
+        kind = f"group of {len(parts)} parts" if o.type == 'EMPTY' else \
+            f"rig carrying {len(parts)} parts" if o.type == 'ARMATURE' else _material_desc(o)
+        if o.type in ('EMPTY', 'ARMATURE'):
+            body = [x for x in parts if x.type == 'MESH' and not x.get("v12_base_piece")]
+            if body:  # the look of a group is the look of its biggest part
+                def _volume(x):
+                    d = _world_bbox(x)[1] - _world_bbox(x)[0]
+                    return max(d.x, 1e-4) * max(d.y, 1e-4) * max(d.z, 1e-4)
+                main = max(body, key=_volume)
+                kind += f", mostly {_material_desc(main).split(' (')[0]}"
+        holder = next((x for x in [o, *o.children_recursive] if x.get("v12_asset")), None)
+        if holder is not None:
+            try:
+                am = json.loads(holder["v12_asset"])
+                kind += f", library model \"{am['title']}\" by {am['author']}"
+            except (ValueError, KeyError):
+                pass
         tag = ", just changed" if o in focus_roots else ""
         others = [(x, boxes[x]) for x in roots if x is not o]
         rel = [_support_text(o, boxes[o], others)]
@@ -2791,6 +3864,11 @@ def scene_facts(focus=()):
         lines.append(f"- {o.name} ({kind}{tag}): size {size.x:.2f} x {size.y:.2f} x "
                      f"{size.z:.2f}, center ({c.x:.2f}, {c.y:.2f}, {c.z:.2f}), bottom z "
                      f"{lo.z:.2f}, top z {hi.z:.2f}; {'; '.join(rel[:3])}.")
+        based = [x for x in parts if x.get("v12_base_piece")]
+        parts = [x for x in parts if not x.get("v12_base_piece")]
+        for x in based:
+            lines.append(f"  - {x.name}: a ground/display piece that came with the model (not "
+                         "counted in its size).")
         if o in focus_roots and len(parts) > 1:
             pboxes = {x: _world_bbox(x) for x in parts[:16]}
             for x, b in pboxes.items():
@@ -2844,6 +3922,18 @@ def scene_facts(focus=()):
                 "some are the SAME"
             lines.append("Focal lengths: " + ", ".join(f"{x:g} mm" for x in lenses) +
                          f" ({diff}).")
+    rigs = [o for o in sc.objects if o.type == 'ARMATURE' and o.get("v12_rig")]
+    if rigs:
+        lines.append("Rigs:")
+        for r in rigs[:6]:
+            try:
+                info = json.loads(r["v12_rig"])
+            except ValueError:
+                continue
+            wl = "; ".join(f"{w['bone']} (radius {w['radius']:.2f} m)" for w in info["wheels"])
+            lines.append(f"- {r.name} rigs {info['vehicle']}: {len(r.data.bones)} bones; wheels "
+                         f"{wl}; steering {'yes' if info['steering'] else 'no'}; front "
+                         f"{info['front']}.")
     lights = [o for o in sc.objects if o.type == 'LIGHT']
     if lights:
         lines.append("Lights:")
@@ -2943,7 +4033,7 @@ def capture_views(focus, cfg):
         pass
     aspect = (saved["ry"] * sc.render.pixel_aspect_y) / max(1, saved["rx"] *
                                                              sc.render.pixel_aspect_x)
-    folder, out, temp_cam = _views_dir(), [], None
+    folder, out, temp_cam, saved_active = _views_dir(), [], None, []
     try:
         if lights_touched:  # Workbench ignores scene lights, so lighting needs EEVEE
             for eng in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
@@ -2959,9 +4049,14 @@ def capture_views(focus, cfg):
         else:
             sc.render.engine = 'BLENDER_WORKBENCH'
             shading.light = 'STUDIO'
-            shading.color_type = 'MATERIAL'
+            shading.color_type = 'TEXTURE'  # textures where they exist, material color elsewhere
             shading.show_object_outline = True
             shading.show_cavity = True
+            for m in bpy.data.materials:
+                node = _base_color_node(m) if m.use_nodes or m.node_tree else None
+                if node is not None and m.node_tree.nodes.active != node:
+                    saved_active.append((m, m.node_tree.nodes.active))
+                    m.node_tree.nodes.active = node
         sc.render.resolution_percentage = 100
         sc.render.film_transparent = False
         sc.render.image_settings.file_format = 'PNG'
@@ -3018,6 +4113,11 @@ def capture_views(focus, cfg):
             else None
         for k, v in saved["shading"].items():
             setattr(shading, k, v)
+        for m, node in saved_active:
+            try:
+                m.node_tree.nodes.active = node
+            except Exception:
+                pass
         if "eevee_samples" in saved:
             try:
                 sc.eevee.taa_render_samples = saved["eevee_samples"]
@@ -3403,6 +4503,36 @@ class V12Preferences(bpy.types.AddonPreferences):
         name="Planner sees the views too", default=True,
         description="Also send the views to the planner when it plans fixes (needs a vision "
                     "model; it falls back to text automatically)")
+    use_polyhaven: bpy.props.BoolProperty(
+        name="Search Poly Haven", default=True,
+        description="Free CC0 models, no account needed (mostly props, furniture, plants)")
+    sketchfab_token: bpy.props.StringProperty(
+        name="Sketchfab API token", subtype='PASSWORD', default="",
+        description="Free: sketchfab.com > Settings > Password & API. Enables searching and "
+                    "downloading Sketchfab's free models. Sketchfab is being wound down by Epic "
+                    "in favour of Fab, so this source may stop working")
+    allow_sa: bpy.props.BoolProperty(
+        name="Allow share-alike (CC BY-SA)", default=True,
+        description="Changes you make must be shared under the same license")
+    allow_nc: bpy.props.BoolProperty(
+        name="Allow non-commercial (CC BY-NC)", default=False,
+        description="Only for non-commercial work, e.g. coursework. 'No derivatives' licenses "
+                    "are always excluded, because rigging or editing a model changes it")
+    max_download_mb: bpy.props.IntProperty(name="Max download (MB)", default=150, min=5,
+                                           max=2000)
+    max_faces: bpy.props.IntProperty(
+        name="Max faces", default=300_000, min=1000, max=5_000_000,
+        description="Skip heavier models; very dense models can make Blender slow")
+    asset_cache_dir: bpy.props.StringProperty(
+        name="Download folder", subtype='DIR_PATH', default="",
+        description="Where downloaded models are kept and reused. Empty = Blender's user "
+                    "data folder")
+    keep_imported_cameras: bpy.props.BoolProperty(
+        name="Keep cameras/lights that come with models", default=False)
+    mark_as_asset: bpy.props.BoolProperty(
+        name="Show imports in the Asset Browser", default=True,
+        description="Mark each imported model's collection as an asset, with author and "
+                    "license filled in")
     auto_threshold: bpy.props.FloatProperty(
         name="Auto-run above", default=0.90, min=0.5, max=1.0, subtype='FACTOR',
         description="Steps routed with at least this confidence run without asking")
@@ -3444,6 +4574,20 @@ class V12Preferences(bpy.types.AddonPreferences):
         row.prop(self, "view_res")
         row.prop(self, "vision_planner")
         box = col.box()
+        box.label(text="Model libraries — free models, license-checked", icon='ASSET_MANAGER')
+        row = box.row()
+        row.prop(self, "use_polyhaven")
+        row.prop(self, "keep_imported_cameras")
+        box.prop(self, "sketchfab_token")
+        row = box.row()
+        row.prop(self, "allow_sa")
+        row.prop(self, "allow_nc")
+        row = box.row()
+        row.prop(self, "max_download_mb")
+        row.prop(self, "max_faces")
+        box.prop(self, "asset_cache_dir")
+        box.prop(self, "mark_as_asset")
+        box = col.box()
         box.label(text="Gating", icon='LOCKED')
         row = box.row()
         row.prop(self, "auto_threshold")
@@ -3471,6 +4615,15 @@ class _Defaults:
     view_res = 768
     max_views = 4
     vision_planner = True
+    use_polyhaven = True
+    sketchfab_token = ""
+    allow_sa = True
+    allow_nc = False
+    max_download_mb = 150
+    max_faces = 300_000
+    asset_cache_dir = ""
+    keep_imported_cameras = False
+    mark_as_asset = True
     auto_threshold = 0.90
     reject_threshold = 0.50
     autorun = True
@@ -3503,6 +4656,17 @@ def resolve_jev(provider, key, model_override="", url_override=""):
     return name, (url_override.strip() or url), (model_override.strip() or model)
 
 
+def _asset_cache_dir(p):
+    d = bpy.path.abspath(p.asset_cache_dir.strip()) if p.asset_cache_dir.strip() else ""
+    if not d:
+        try:
+            d = bpy.utils.user_resource('DATAFILES', path="v12_asset_cache", create=True)
+        except Exception:
+            d = os.path.join(tempfile.gettempdir(), "v12_asset_cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def cfg_from_prefs():
     p = get_prefs()
     key = p.jev_api_key.strip()
@@ -3522,6 +4686,11 @@ def cfg_from_prefs():
         "jev_key": key, "jev_provider_name": prov, "jev_url": jurl, "jev_model": jmodel,
         "jev_url_overridden": overridden,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
+        "use_polyhaven": p.use_polyhaven, "sketchfab_token": p.sketchfab_token.strip(),
+        "allow_sa": p.allow_sa, "allow_nc": p.allow_nc,
+        "max_download_mb": p.max_download_mb, "max_faces": p.max_faces,
+        "asset_cache": _asset_cache_dir(p), "keep_imported_cameras": p.keep_imported_cameras,
+        "mark_as_asset": p.mark_as_asset,
         "verify": p.verify_after_run, "auto_fix": p.auto_fix,
         "max_fix_rounds": p.max_fix_rounds,
         "view_res": p.view_res, "max_views": p.max_views, "vision_planner": p.vision_planner,
@@ -3708,6 +4877,22 @@ def _do_run(st):
             st.status = f"Step {i + 1} needs your approval — tick its checkbox, then Run."
             return False
     todo = [s for s in st.steps if s.status not in ("done",)]
+    cfg_dl = cfg_from_prefs()
+    pending = []
+    for s in todo:
+        if s.tool == "import_asset":
+            try:
+                a = json.loads(json.loads(s.args_json).get("asset") or "{}")
+            except ValueError:
+                a = {}
+            if a and not asset_ready(cfg_dl, a):
+                pending.append(a)
+    if pending:  # fetch first (background), then run the whole plan
+        st.status = f"Downloading {len(pending)} model(s)…"
+        log("DOWNLOAD " + "; ".join(f"{a['title']} ({a['source_label']})" for a in pending))
+        _start_job(download_assets, (cfg_dl, pending), _after_download,
+                   on_error=lambda m: f"{m} Nothing in the scene was changed.")
+        return True
     touched = []
     results = execute_plan([{"tool": s.tool, "args": json.loads(s.args_json)} for s in todo],
                            touched)
@@ -3729,6 +4914,14 @@ def _do_run(st):
                      "applied (Ctrl+Z to undo them).")
     _redraw()
     return True
+
+
+def _after_download(result):
+    st = bpy.context.window_manager.v12
+    for title, how in result["done"]:
+        log(f"DOWNLOADED {title} ({how})")
+    st.status = "Download finished — running the plan…"
+    _run_from_timer()
 
 
 def _skip_check_reason(tools):
@@ -3984,7 +5177,7 @@ class V12_OT_test(bpy.types.Operator):
         def done(result):
             st2 = bpy.context.window_manager.v12
             st2.test_result = json.dumps(result["lines"])
-            ok = all(k == "OK" for k, _ in result["lines"])
+            ok = all(k in ("OK", "INFO") for k, _ in result["lines"])
             st2.status = "Connections OK" if ok else "Connection problem — see below"
 
         _start_job(test_connections, (cfg_from_prefs(),), done)
@@ -4077,7 +5270,8 @@ class V12_PT_panel(bpy.types.Panel):
         tb.operator("v12.test", icon='LINKED')
         if st.test_result:
             for kind, msg in json.loads(st.test_result):
-                _wrap(tb, msg, width - 20, icon='CHECKMARK' if kind == "OK" else 'ERROR')
+                _wrap(tb, msg, width - 20, icon={"OK": 'CHECKMARK', "INFO": 'INFO'}.get(
+                    kind, 'ERROR'))
 
 
 # =============================================================================
