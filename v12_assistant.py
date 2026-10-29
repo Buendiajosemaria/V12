@@ -21,19 +21,22 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 5, 0),
+    "version": (0, 6, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
     "category": "3D View",
 }
 
+import base64
+import colorsys
 import json
 import math
 import os
 import queue
 import socket
 import ssl
+import tempfile
 import textwrap
 import threading
 import time
@@ -785,6 +788,31 @@ def t_join(a, st):
     return f"Joined '{name}' into '{dst.name}'", dst
 
 
+BOOLEAN_FACE_LIMIT = 150_000   # combined evaluated faces; above this a live cut can freeze
+EXACT_FACE_LIMIT = 20_000      # the precise solver is only used on small open meshes
+_HEAVY_MODIFIERS = {'SUBSURF', 'MULTIRES', 'BEVEL'}
+
+
+def _evaluated_mesh_info(obj):
+    """(face count, is closed/manifold) of the object as it currently displays."""
+    ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    me = ev.to_mesh()
+    try:
+        faces = len(me.polygons)
+        closed = True
+        if faces and faces <= BOOLEAN_FACE_LIMIT:
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(me)
+                closed = all(e.is_manifold for e in bm.edges) and \
+                    not any(e.is_boundary for e in bm.edges)
+            finally:
+                bm.free()
+        return faces, closed
+    finally:
+        ev.to_mesh_clear()
+
+
 @tool("boolean_cut", "modeling", "modifiers",
       "Cut the shape of one object out of another (Boolean difference): holes, windows, "
       "wheel arches. The cutter stays editable.",
@@ -800,13 +828,47 @@ def t_boolean(a, st):
         raise ToolError("An object can't cut itself")
     _require_mesh(obj)
     _require_mesh(cutter)
+    # The cut is recalculated live on every change, so size it before adding it. Measure the
+    # object WITHOUT its smoothing modifiers, because the cut is inserted before them.
+    heavy = [m for m in obj.modifiers if m.type in _HEAVY_MODIFIERS and m.show_viewport]
+    for m in heavy:
+        m.show_viewport = False
+    try:
+        obj_faces, obj_closed = _evaluated_mesh_info(obj)
+    finally:
+        for m in heavy:
+            m.show_viewport = True
+    cut_faces, cut_closed = _evaluated_mesh_info(cutter)
+    total = obj_faces + cut_faces
+    if total > BOOLEAN_FACE_LIMIT:
+        raise ToolError(f"Refused: the cut would work on {total:,} faces (limit "
+                        f"{BOOLEAN_FACE_LIMIT:,}) and could freeze Blender. Lower the "
+                        f"subdivision of '{obj.name}' or '{cutter.name}' first")
+    if obj_closed and cut_closed:
+        solver, why = 'MANIFOLD', "fast solver, both meshes are closed"
+    elif total <= EXACT_FACE_LIMIT:
+        solver, why = 'EXACT', "precise solver, small open mesh"
+    else:
+        solver, why = 'FLOAT', "fast solver; the mesh is open, so check the result"
     m = obj.modifiers.new("Cut", 'BOOLEAN')
     m.operation = 'DIFFERENCE'
     m.object = cutter
+    try:
+        m.solver = solver
+    except TypeError:
+        solver, why = m.solver, "default solver"
+    m.show_in_editmode = False
+    # Cut first, smooth after: cheaper, and the smoothing then rounds the cut's edges.
+    first_heavy = next((i for i, x in enumerate(obj.modifiers)
+                        if x.type in _HEAVY_MODIFIERS and x != m), None)
+    if first_heavy is not None:
+        obj.modifiers.move(len(obj.modifiers) - 1, first_heavy)
     if a["hide_cutter"]:
         cutter.display_type = 'WIRE'
         cutter.hide_render = True
-    return f"'{cutter.name}' cuts into '{obj.name}'", obj
+    order = " (placed before smoothing)" if first_heavy is not None else ""
+    return (f"'{cutter.name}' cuts into '{obj.name}' — {solver.lower()} solver ({why}), "
+            f"{total:,} faces{order}"), obj
 
 
 
@@ -856,6 +918,14 @@ def _new_material(name):
     return mat, bsdf
 
 
+def _set_viewport_color(mat, rgb, finish="matte"):
+    """Solid-view and Workbench colors come from these, not from the shader nodes."""
+    v = _FINISH_VALUES.get(finish, _FINISH_VALUES["matte"])
+    mat.diffuse_color = (*rgb, 0.35 if finish == "glass" else 1.0)
+    mat.metallic = v["metallic"]
+    mat.roughness = v["roughness"]
+
+
 def _apply_finish(bsdf, finish, rgb):
     v = _FINISH_VALUES[finish]
     _set_input(bsdf, ["Base Color"], (*rgb, 1.0))
@@ -890,6 +960,7 @@ def t_set_material(a, st):
     obj = a["object"]
     mat, bsdf = _new_material(f"{obj.name}_{a['finish']}")
     _apply_finish(bsdf, a["finish"], a["color"])
+    _set_viewport_color(mat, a["color"], a["finish"])
     _assign_material(obj, mat)
     return f"Material '{mat.name}' on '{obj.name}'", obj
 
@@ -936,6 +1007,8 @@ def t_procedural(a, st):
     ramp.color_ramp.elements[1].color = (*a["color_b"], 1.0)
     nt.links.new(tex.outputs[out_name], ramp.inputs["Fac"])
     nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    _set_viewport_color(mat, [(x + y) / 2 for x, y in zip(a["color_a"], a["color_b"])],
+                        a["finish"])
     _assign_material(obj, mat)
     return f"Procedural {a['pattern']} material '{mat.name}' on '{obj.name}'", obj
 
@@ -1823,6 +1896,10 @@ def t_build_assembly(a, st):
 class ServiceError(Exception):
     """A user-readable problem talking to Ollama or Jev; aborts the whole plan."""
 
+    def __init__(self, msg="", code=None):
+        super().__init__(msg)
+        self.code = code
+
 
 class _HTTPFail(Exception):
     def __init__(self, code, detail):
@@ -1858,12 +1935,16 @@ def _http_json(method, url, body=None, headers=None, timeout=30):
         raise _ConnFail("timed out")
 
 
-def ollama_json(cfg, system, user, schema):
-    """One structured-output call to the local model. Returns parsed JSON."""
+def ollama_json(cfg, system, user, schema, images=None):
+    """One structured-output call to the local model. Returns parsed JSON.
+    images: list of base64 PNG strings (no data: prefix), for vision models."""
     url = cfg["ollama_url"] + "/api/chat"
+    msg = {"role": "user", "content": user}
+    if images:
+        msg["images"] = list(images)
     body = {
         "model": cfg["ollama_model"],
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "messages": [{"role": "system", "content": system}, msg],
         "stream": False,
         "format": schema,
         "options": {"temperature": 0},
@@ -1877,6 +1958,9 @@ def ollama_json(cfg, system, user, schema):
         except _HTTPFail as e:
             if e.code == 400 and "think" in e.detail.lower() and "think" in body:
                 body.pop("think")  # model doesn't support the think switch
+                r = _http_json("POST", url, body, timeout=cfg["llm_timeout"])
+            elif images and e.code in (400, 500) and e.code != 404:
+                msg.pop("images", None)  # model can't take images: continue text-only
                 r = _http_json("POST", url, body, timeout=cfg["llm_timeout"])
             else:
                 raise
@@ -1912,15 +1996,22 @@ def _strict_schema(schema):
     return schema
 
 
-def openrouter_json(cfg, system, user, schema, usage=None):
+def openrouter_json(cfg, system, user, schema, usage=None, images=None):
     """One structured-output call to a cloud planner model on OpenRouter."""
     if not cfg["planner_key"]:
         raise ServiceError("The planner is set to OpenRouter but there's no OpenRouter key. "
                            "Paste one in the add-on preferences (an sk-or- key used for Jev "
                            "works too).")
+    def user_content(with_images):
+        if not with_images:
+            return user
+        return [{"type": "text", "text": user}] + [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b}}
+            for b in images]
     body = {
         "model": cfg["planner_model"],
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user_content(bool(images))}],
         "temperature": 0,
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "v12_plan", "strict": True, "schema": _strict_schema(schema)}},
@@ -1934,16 +2025,28 @@ def openrouter_json(cfg, system, user, schema, usage=None):
     def post():
         return _http_json("POST", OPENROUTER_CHAT_URL, body, headers=headers,
                           timeout=cfg["llm_timeout"])
+    def drop_images():
+        body["messages"][1]["content"] = user_content(False)
     try:
         try:
             r = post()
         except _HTTPFail as e:
-            if e.code != 400:
+            if images and e.code == 404:
+                drop_images()  # no provider takes images for this model: continue text-only
+                r = post()
+            elif e.code != 400:
                 raise
-            # Some providers reject strict schemas or the reasoning switch: relax and retry once.
-            body["response_format"]["json_schema"]["strict"] = False
-            body.pop("reasoning", None)
-            r = post()
+            else:
+                # Some providers reject strict schemas or the reasoning switch: relax, retry.
+                body["response_format"]["json_schema"]["strict"] = False
+                body.pop("reasoning", None)
+                try:
+                    r = post()
+                except _HTTPFail as e2:
+                    if not images or e2.code not in (400, 404):
+                        raise
+                    drop_images()
+                    r = post()
     except _HTTPFail as e:
         if e.code in (401, 403):
             raise ServiceError(f"OpenRouter rejected the planner key (HTTP {e.code}).")
@@ -1973,13 +2076,17 @@ def openrouter_json(cfg, system, user, schema, usage=None):
                            f"{content[:200]}")
 
 
-def llm_json(cfg, system, user, schema, usage=None):
-    """The planner ("System Two"): local Ollama model or a cloud model on OpenRouter."""
+def llm_json(cfg, system, user, schema, usage=None, images=None):
+    """The planner ("System Two"): local Ollama model or a cloud model on OpenRouter.
+    images: optional base64 PNGs, sent only if the 'planner sees the views' option is on."""
     if usage is not None:
         usage["llm_calls"] = usage.get("llm_calls", 0) + 1
+    if images and not cfg.get("vision_planner", True):
+        images = None
+    extra = {"images": images} if images else {}
     if cfg.get("planner") == "OPENROUTER":
-        return openrouter_json(cfg, system, user, schema, usage)
-    return ollama_json(cfg, system, user, schema)
+        return openrouter_json(cfg, system, user, schema, usage, **extra)
+    return ollama_json(cfg, system, user, schema, **extra)
 
 
 def jev_ask(cfg, state, questions, usage):
@@ -2002,7 +2109,8 @@ def jev_ask(cfg, state, questions, usage):
     r, errors = None, []
     for url in urls:
         try:
-            r = _http_json("POST", url, body, headers=headers, timeout=30)
+            r = _http_json("POST", url, body, headers=headers,
+                           timeout=90 if _has_images(state) else 30)
             if prov == "OpenRouter":
                 _JEV_ROUTE_CACHE["OpenRouter"] = url
             break
@@ -2026,6 +2134,11 @@ def jev_ask(cfg, state, questions, usage):
     return _jev_finish(r, usage)
 
 
+def _has_images(state):
+    return isinstance(state, list) and any(isinstance(x, dict) and x.get("type") == "image_url"
+                                           for x in state)
+
+
 OPENROUTER_JEV_ROUTES = ["https://openrouter.ai/api/alpha/decisions",
                          "https://openrouter.ai/api/v1/systemone"]
 _JEV_ROUTE_CACHE = {}
@@ -2038,15 +2151,15 @@ def _jev_http_error(prov, cfg, e, url):
             hint = " This looks like an OpenRouter key — set Jev provider to OpenRouter or Auto."
         elif prov == "OpenRouter" and not cfg["jev_key"].startswith("sk-or-"):
             hint = " OpenRouter keys start with 'sk-or-' — is this a TypeSafe key?"
-        raise ServiceError(f"{prov} rejected the API key (HTTP {e.code}).{hint}")
+        raise ServiceError(f"{prov} rejected the API key (HTTP {e.code}).{hint}", e.code)
     if e.code == 402:
-        raise ServiceError(f"{prov} says the account is out of credit (HTTP 402).")
+        raise ServiceError(f"{prov} says the account is out of credit (HTTP 402).", 402)
     if e.code == 404:
         raise ServiceError(f"{prov} doesn't know the model '{cfg['jev_model']}' or the "
-                           f"endpoint {url} (HTTP 404): {e.detail[:200]}")
+                           f"endpoint {url} (HTTP 404): {e.detail[:200]}", 404)
     if e.code == 429:
-        raise ServiceError(f"{prov} rate limit reached — wait a moment and try again.")
-    raise ServiceError(f"Jev error {e.code}: {e.detail}")
+        raise ServiceError(f"{prov} rate limit reached — wait a moment and try again.", 429)
+    raise ServiceError(f"Jev error {e.code}: {e.detail}", e.code)
 
 
 def _jev_finish(r, usage):
@@ -2348,6 +2461,14 @@ def build_plan(cfg, prompt, scene, report):
             steps = fixed
             usage["checks"] += " -> replanned"
 
+    plan = route_steps(cfg, prompt, steps, scene, report, usage)
+    usage["seconds"] = round(time.time() - t0, 1)
+    return {"plan": plan, "usage": usage}
+
+
+def route_steps(cfg, prompt, steps, scene, report, usage):
+    """Route each step to a tool, fill its arguments, and gate it. `prompt` is always the
+    user's own request, so safety checks (e.g. 'did they ask to delete?') use their words."""
     known = {o["name"].lower() for o in scene["objects"]}
     plan = []
     for i, instr in enumerate(steps):
@@ -2432,9 +2553,7 @@ def build_plan(cfg, prompt, scene, report):
             step["reason"] = "; ".join(notes)
         except StepBlocked as e:
             step["status"], step["reason"] = "blocked", str(e)
-
-    usage["seconds"] = round(time.time() - t0, 1)
-    return {"plan": plan, "usage": usage}
+    return plan
 
 
 def test_connections(cfg, report):
@@ -2458,7 +2577,16 @@ def test_connections(cfg, report):
         names = [m.get("name", "") for m in tags.get("models", [])]
         want = cfg["ollama_model"]
         if want in names or f"{want}:latest" in names:
-            lines.append(("OK", f"Ollama {ver}: model '{want}' is installed"))
+            sight = ""
+            try:
+                caps = _http_json("POST", cfg["ollama_url"] + "/api/show", {"model": want},
+                                  timeout=5).get("capabilities") or []
+                if caps:
+                    sight = " and can see images" if "vision" in caps else \
+                        " (text only: it won't see the views; Jev still will)"
+            except (_ConnFail, _HTTPFail):
+                pass
+            lines.append(("OK", f"Ollama {ver}: model '{want}' is installed{sight}"))
         else:
             have = ", ".join(names) or "none"
             lines.append(("ERROR", f"Ollama {ver} is running, but '{want}' isn't downloaded "
@@ -2483,6 +2611,508 @@ def _check_jev(cfg, report, lines):
     except ServiceError as e:
         lines.append(("ERROR", str(e)))
     return {"lines": lines}
+
+
+# =============================================================================
+# 12b. Visual check — capture + measure (main thread), judge + fix (background)
+# =============================================================================
+# After a plan runs: Blender renders a few labelled views; the scene is measured exactly
+# (what rests on what, what floats, which parts are detached, what each camera sees). The
+# planner writes yes/no acceptance checks once per request; Jev answers them from the images
+# AND the measurements (Jev's image input is experimental, so the exact numbers carry the
+# precise spatial questions). Failed checks become fix steps that go through the normal
+# routing and safety gates. Rounds are capped and stop when a fix changes nothing.
+
+def _alive(obj):
+    try:
+        obj.name
+        return True
+    except (ReferenceError, AttributeError):
+        return False
+
+
+def _top_level(obj):
+    while obj.parent is not None:
+        obj = obj.parent
+    return obj
+
+
+def _has_geometry(obj):
+    return obj.type in _GEOMETRY_TYPES or any(c.type in _GEOMETRY_TYPES
+                                              for c in obj.children_recursive)
+
+
+def _renders(obj):
+    try:
+        return obj.visible_get() and not obj.hide_render
+    except Exception:
+        return not obj.hide_render
+
+
+def _box_overlap(a, b):
+    """Overlap depth per axis; negative means separated by that much."""
+    (alo, ahi), (blo, bhi) = a, b
+    return [min(ahi[i], bhi[i]) - max(alo[i], blo[i]) for i in range(3)]
+
+
+def _box_gap(a, b):
+    return math.sqrt(sum(max(0.0, -d) ** 2 for d in _box_overlap(a, b)))
+
+
+def _color_name(rgb_linear):
+    srgb = [max(0.0, min(1.0, c)) ** (1 / 2.2) for c in rgb_linear[:3]]
+    h, sat, v = colorsys.rgb_to_hsv(*srgb)
+    if v < 0.25:
+        return "black"
+    if sat < 0.2:
+        return "white" if v > 0.85 else "light grey" if v > 0.6 else "grey" if v > 0.35 \
+            else "dark grey"
+    hue = h * 360
+    for limit, name in ((15, "red"), (40, "orange"), (70, "yellow"), (165, "green"),
+                        (200, "cyan"), (255, "blue"), (290, "purple"), (345, "pink"),
+                        (361, "red")):
+        if hue < limit:
+            if name == "orange" and (v < 0.6 or sat < 0.5):
+                return "brown"
+            return name
+
+
+def _material_desc(obj):
+    mats = [sl.material for sl in getattr(obj, "material_slots", []) if sl.material]
+    if not mats:
+        return "no material"
+    m = mats[0]
+    rgb, metal, patterned, clear = list(m.diffuse_color[:3]), m.metallic, False, False
+    try:
+        bsdf = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+        base = bsdf.inputs["Base Color"]
+        patterned = base.is_linked
+        if not patterned:
+            rgb = list(base.default_value[:3])
+        metal = bsdf.inputs["Metallic"].default_value
+        for n in ("Transmission Weight", "Transmission"):
+            if n in bsdf.inputs and bsdf.inputs[n].default_value > 0.5:
+                clear = True
+    except Exception:
+        pass
+    words = (["see-through"] if clear else []) + (["metallic"] if metal > 0.5 else []) + \
+        (["patterned"] if patterned else []) + [_color_name(rgb)]
+    return " ".join(words)
+
+
+def _camera_view_of(cam, box):
+    """How a camera sees a world box: (status, fraction of the frame it spans)."""
+    from bpy_extras.object_utils import world_to_camera_view
+    lo, hi = box
+    pts = [world_to_camera_view(_scene(), cam, Vector((x, y, z)))
+           for x in (lo.x, hi.x) for y in (lo.y, hi.y) for z in (lo.z, hi.z)]
+    front = [p for p in pts if p.z > 0]
+    if not front:
+        return "behind the camera", 0.0
+    xs, ys = [p.x for p in front], [p.y for p in front]
+    span = max(max(xs) - min(xs), max(ys) - min(ys))
+    if len(front) == 8 and all(0 <= p.x <= 1 and 0 <= p.y <= 1 for p in pts):
+        return "fully in frame", span
+    if max(xs) < 0 or min(xs) > 1 or max(ys) < 0 or min(ys) > 1:
+        return "not in frame", span
+    return "partly in frame (cut off at the edge)", span
+
+
+def _is_ground_like(box):
+    size = box[1] - box[0]
+    return size.z < 0.02 * max(size.x, size.y, 1e-6) and max(size.x, size.y) > 4.0
+
+
+def _support_text(obj, box, others):
+    lo, hi = box
+    tol = max(0.01, 0.02 * max(hi.z - lo.z, 0.1))
+    below = None
+    for other, (blo, bhi) in others:
+        ov = _box_overlap(box, (blo, bhi))
+        if ov[0] <= 0 or ov[1] <= 0:
+            continue  # not above/below each other
+        if abs(bhi.z - lo.z) <= tol:
+            return f"rests on {other.name}"
+        if bhi.z < lo.z and (below is None or bhi.z > below[1]):
+            below = (other, bhi.z)
+    if below is not None:
+        return f"FLOATS {lo.z - below[1]:.2f} m above {below[0].name}"
+    if abs(lo.z) <= tol:
+        return "rests on the ground (z = 0)"
+    if lo.z < 0:
+        return f"extends {-lo.z:.2f} m below the ground"
+    return f"FLOATS {lo.z:.2f} m above the ground"
+
+
+def scene_facts(focus=()):
+    """Exact, plain-text measurements of the scene for the checks. Main thread only."""
+    _view_layer().update()
+    sc = _scene()
+    focus = [o for o in focus if o is not None and _alive(o)]
+    focus_roots = {_top_level(o) for o in focus}
+    roots = [o for o in sc.objects if o.parent is None and _has_geometry(o) and _renders(o)]
+    roots.sort(key=lambda o: (o not in focus_roots, o.name))
+    boxes = {o: _hierarchy_bbox(o) for o in roots}
+    lines = ["Units: meters. Z is up; the ground is z = 0. Front = -Y, back = +Y, "
+             "left = -X, right = +X. Size = width (X) x length (Y) x height (Z)."]
+    lines.append("Objects:" if roots else "Objects: none that render.")
+    for o in roots[:25]:
+        lo, hi = boxes[o]
+        size, c = hi - lo, (lo + hi) / 2
+        parts = [x for x in o.children_recursive if x.type in _GEOMETRY_TYPES and _renders(x)]
+        kind = f"group of {len(parts)} parts" if o.type == 'EMPTY' else _material_desc(o)
+        tag = ", just changed" if o in focus_roots else ""
+        others = [(x, boxes[x]) for x in roots if x is not o]
+        rel = [_support_text(o, boxes[o], others)]
+        for x, b in others:
+            ov = _box_overlap(boxes[o], b)
+            if min(ov) > 0.05 * max(min(size), 0.1) and not _is_ground_like(b) and \
+                    not _is_ground_like(boxes[o]):
+                rel.append(f"intersects {x.name}")
+        lines.append(f"- {o.name} ({kind}{tag}): size {size.x:.2f} x {size.y:.2f} x "
+                     f"{size.z:.2f}, center ({c.x:.2f}, {c.y:.2f}, {c.z:.2f}), bottom z "
+                     f"{lo.z:.2f}, top z {hi.z:.2f}; {'; '.join(rel[:3])}.")
+        if o in focus_roots and len(parts) > 1:
+            pboxes = {x: _world_bbox(x) for x in parts[:16]}
+            for x, b in pboxes.items():
+                near = min(((y, _box_gap(b, bb)) for y, bb in pboxes.items() if y is not x),
+                           key=lambda t: t[1])
+                ps = b[1] - b[0]
+                tol = max(0.005, 0.02 * max(ps))
+                link = f"touches {near[0].name}" if near[1] <= tol else \
+                    f"DETACHED: {near[1]:.2f} m from the nearest part ({near[0].name})"
+                lines.append(f"  - part {x.name} ({_material_desc(x)}): size {ps.x:.2f} x "
+                             f"{ps.y:.2f} x {ps.z:.2f}, bottom z {b[0].z:.2f}; {link}.")
+    cams = [o for o in sc.objects if o.type == 'CAMERA']
+    if cams:
+        lines.append("Cameras (what each one sees):")
+        targets = [o for o in roots if not _is_ground_like(boxes[o])][:5]
+        for cam in cams[:6]:
+            p = cam.matrix_world.translation
+            seen = []
+            for t in targets:
+                status, span = _camera_view_of(cam, boxes[t])
+                extra = f", spans {min(span, 9.99):.0%} of the frame" if "in frame" in status \
+                    and "not" not in status else ""
+                seen.append(f"{t.name} {status}{extra}")
+            active = ", active" if sc.camera == cam else ""
+            lens = f"{cam.data.lens:g} mm" if cam.data.type == 'PERSP' else cam.data.type.lower()
+            lines.append(f"- {cam.name} ({lens}{active}) at ({p.x:.1f}, {p.y:.1f}, {p.z:.1f}): "
+                         + ("; ".join(seen) or "nothing to see") + ".")
+    lights = [o for o in sc.objects if o.type == 'LIGHT']
+    if lights:
+        lines.append("Lights:")
+        ref = next((o for o in roots if not _is_ground_like(boxes[o])), None)
+        for li in lights[:8]:
+            p = li.matrix_world.translation
+            dist = ""
+            if ref is not None:
+                cc = (boxes[ref][0] + boxes[ref][1]) / 2
+                dist = f", {(p - cc).length:.1f} m from {ref.name}"
+            lines.append(f"- {li.name} ({li.data.type.lower()}, {li.data.energy:g} W) at "
+                         f"({p.x:.1f}, {p.y:.1f}, {p.z:.1f}){dist}.")
+    return "\n".join(lines)
+
+
+_VIEW_FOLDER = "v12_views"
+
+
+def _views_dir():
+    d = os.path.join(bpy.app.tempdir or tempfile.gettempdir(), _VIEW_FOLDER)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _jev_size(w, h):
+    """Jev needs every side 280-1568 px; scale up or down keeping the aspect ratio."""
+    f = 1.0
+    if min(w, h) < 300:
+        f = 300 / min(w, h)
+    if max(w, h) * f > 1568:
+        f = 1568 / max(w, h)
+    return max(280, int(round(w * f))), max(280, int(round(h * f)))
+
+
+def capture_views(focus, cfg):
+    """Render up to 4 labelled views. Returns [{label, path, b64, size}]. Main thread only.
+    All render settings are restored afterwards; the temporary camera is removed."""
+    sc = _scene()
+    _view_layer().update()
+    res = int(min(1568, max(320, cfg.get("view_res", 768))))
+    max_views = int(min(4, max(1, cfg.get("max_views", 4))))
+    focus = [o for o in focus if o is not None and _alive(o)]
+    cams_touched = [o for o in focus if o.type == 'CAMERA']
+    lights_touched = any(o.type == 'LIGHT' for o in focus)
+    roots = sorted({_top_level(o) for o in focus if _has_geometry(_top_level(o))},
+                   key=lambda o: o.name)
+    if not roots:
+        roots = [o for o in sc.objects if o.parent is None and _has_geometry(o) and _renders(o)]
+    boxes = [_hierarchy_bbox(o) for o in roots]
+    if len(boxes) > 1 and any(not _is_ground_like(b) for b in boxes):
+        boxes = [b for b in boxes if not _is_ground_like(b)]
+    if not boxes:
+        raise ToolError("there is nothing in the scene to look at")
+    lo = Vector((min(b[0].x for b in boxes), min(b[0].y for b in boxes), min(b[0].z for b in boxes)))
+    hi = Vector((max(b[1].x for b in boxes), max(b[1].y for b in boxes), max(b[1].z for b in boxes)))
+    center, radius = (lo + hi) / 2, max((hi - lo).length / 2, 0.1)
+
+    views = []
+    if cams_touched:
+        for cam in cams_touched[:max_views]:
+            views.append(("camera", cam, f"View through camera '{cam.name}' "
+                          f"({cam.data.lens:g} mm), exactly as it will render"))
+    else:
+        cam = sc.camera
+        if cam is not None and _alive(cam) and any(
+                "in frame" in _camera_view_of(cam, b)[0] and
+                "not" not in _camera_view_of(cam, b)[0] for b in boxes):
+            views.append(("camera", cam, f"View through the active camera '{cam.name}' "
+                          f"({cam.data.lens:g} mm), exactly as it will render"))
+        orbit = [("persp", -45, 25, "3/4 view from the front-left, slightly above"),
+                 ("ortho", 0, 0, "Front view, orthographic: the scene's right side is on the "
+                                 "right of the image"),
+                 ("ortho", 90, 0, "Side view from the right, orthographic: the scene's front "
+                                  "is on the LEFT of the image"),
+                 ("ortho", 0, 90, "Top view, orthographic: the scene's front is at the bottom "
+                                  "of the image")]
+        if views:  # with a camera view, skip the front view
+            orbit = [orbit[0], orbit[2], orbit[3]]
+        for v in orbit:
+            if len(views) >= max_views:
+                break
+            views.append(("orbit", v, v[3]))
+
+    shading = sc.display.shading
+    saved = {
+        "engine": sc.render.engine, "rx": sc.render.resolution_x,
+        "ry": sc.render.resolution_y, "pct": sc.render.resolution_percentage,
+        "path": sc.render.filepath, "fmt": sc.render.image_settings.file_format,
+        "mode": sc.render.image_settings.color_mode, "camera": sc.camera,
+        "transparent": sc.render.film_transparent,
+        "shading": {k: getattr(shading, k) for k in ("light", "color_type",
+                                                     "show_object_outline", "show_cavity")},
+    }
+    try:
+        saved["eevee_samples"] = sc.eevee.taa_render_samples
+    except Exception:
+        pass
+    aspect = (saved["ry"] * sc.render.pixel_aspect_y) / max(1, saved["rx"] *
+                                                             sc.render.pixel_aspect_x)
+    folder, out, temp_cam = _views_dir(), [], None
+    try:
+        if lights_touched:  # Workbench ignores scene lights, so lighting needs EEVEE
+            for eng in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+                try:
+                    sc.render.engine = eng
+                    break
+                except TypeError:
+                    continue
+            try:
+                sc.eevee.taa_render_samples = 16
+            except Exception:
+                pass
+        else:
+            sc.render.engine = 'BLENDER_WORKBENCH'
+            shading.light = 'STUDIO'
+            shading.color_type = 'MATERIAL'
+            shading.show_object_outline = True
+            shading.show_cavity = True
+        sc.render.resolution_percentage = 100
+        sc.render.film_transparent = False
+        sc.render.image_settings.file_format = 'PNG'
+        sc.render.image_settings.color_mode = 'RGB'
+        for i, (kind, what, label) in enumerate(views):
+            if kind == "camera":
+                sc.camera = what
+                w, h = _jev_size(res, res * aspect)
+            else:
+                if temp_cam is None:
+                    data = bpy.data.cameras.new("V12 Check Camera")
+                    temp_cam = bpy.data.objects.new("V12 Check Camera", data)
+                    sc.collection.objects.link(temp_cam)
+                proj, az, el, _ = what
+                d = temp_cam.data
+                if proj == "ortho":
+                    d.type, d.ortho_scale = 'ORTHO', radius * 2.3
+                    dist = radius * 4 + 1
+                else:
+                    d.type, d.lens, d.sensor_fit = 'PERSP', 50, 'AUTO'
+                    dist = radius / math.sin(0.85 * math.atan(d.sensor_width / (2 * d.lens)))
+                d.clip_start = max(0.01, (dist - radius * 1.5) * 0.5)
+                d.clip_end = dist + radius * 4
+                if el >= 89:  # straight down, image up = +Y (back of the scene)
+                    temp_cam.matrix_world = Matrix.Translation(center + Vector((0, 0, dist)))
+                else:
+                    _place_and_aim(temp_cam, center + _dir_vector(az, el) * dist, center)
+                sc.camera = temp_cam
+                w = h = res
+            sc.render.resolution_x, sc.render.resolution_y = w, h
+            path = os.path.join(folder, f"view_{i + 1}.png")
+            sc.render.filepath = path
+            with _override():
+                bpy.ops.render.render(write_still=True)
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+            name = f"V12 View {i + 1}"
+            img = bpy.data.images.get(name)
+            if img is not None and bpy.path.abspath(img.filepath) == path:
+                img.reload()
+            else:
+                img = bpy.data.images.load(path)
+                img.name = name
+            out.append({"label": label, "path": path, "b64": b64, "size": [w, h]})
+    finally:
+        sc.render.engine = saved["engine"]
+        sc.render.resolution_x, sc.render.resolution_y = saved["rx"], saved["ry"]
+        sc.render.resolution_percentage = saved["pct"]
+        sc.render.filepath = saved["path"]
+        sc.render.image_settings.file_format = saved["fmt"]
+        sc.render.image_settings.color_mode = saved["mode"]
+        sc.render.film_transparent = saved["transparent"]
+        sc.camera = saved["camera"] if saved["camera"] is None or _alive(saved["camera"]) \
+            else None
+        for k, v in saved["shading"].items():
+            setattr(shading, k, v)
+        if "eevee_samples" in saved:
+            try:
+                sc.eevee.taa_render_samples = saved["eevee_samples"]
+            except Exception:
+                pass
+        if temp_cam is not None:
+            data = temp_cam.data
+            bpy.data.objects.remove(temp_cam, do_unlink=True)
+            bpy.data.cameras.remove(data)
+    return out
+
+
+CHECKS_SYSTEM = """You write acceptance checks for a Blender scene that an assistant just \
+changed. Return 2 to 6 yes/no questions whose answer is YES when the user's request was \
+carried out well.
+Rules:
+- One fact per question, answerable from rendered views of the scene and the exact \
+measurements provided.
+- Check what the request asked for. Add physical sanity checks only for the objects involved: \
+things rest on what they should (nothing floats or sinks into something unless asked), the \
+parts of one object touch each other, and subjects are fully in frame for cameras that were \
+asked to show them.
+- Phrase every question so that YES means good.
+- Name objects and describe them, e.g. "Does the red car (Red Car) rest on top of the Crate?"
+- Never ask about what can't be seen or measured (weight, sound, intent) or about anything the \
+request didn't involve."""
+
+FIX_SYSTEM = """You are the planning layer of a Blender assistant. It carried out the user's \
+request, but some checks of the result FAILED. Write the steps that fix the failed checks.
+Rules:
+- Fix only what failed. Don't redo or undo what already works.
+- Change existing objects instead of creating new ones; use their exact names.
+- One action per step, each matching one action from the list at the end. Position things \
+relative to other objects ("Place Red Car on top of Crate"), never with coordinates.
+- Never delete or merge objects unless the user's request asked for it.
+- The measurements are exact; the images show what the result looks like.
+- If no available action can fix a failure, leave it out. Return an empty list if nothing can \
+be fixed.
+- Directions: front = -Y, back = +Y, left = -X, right = +X, up = +Z.
+Available actions (each step must match one):
+"""
+
+PASS_THRESHOLD = 0.5
+
+
+def write_checks(cfg, request, facts, usage):
+    out = llm_json(cfg, CHECKS_SYSTEM,
+                   f"User request: {request}\n\nThe scene after the change (exact):\n{facts}",
+                   {"type": "object", "properties": {"checks": {
+                       "type": "array", "items": {"type": "string"},
+                       "minItems": 1, "maxItems": 6}}, "required": ["checks"]}, usage)
+    checks, seen = [], set()
+    for q in out.get("checks") or []:
+        q = " ".join(str(q).split())
+        if q and q.lower() not in seen:
+            seen.add(q.lower())
+            checks.append(q if q.endswith("?") else q + "?")
+    if not checks:
+        raise ServiceError("The planner didn't write any checks for this request.")
+    return checks[:6]
+
+
+def _check_state(request, facts, views, text_only):
+    head = f"User request: {request}\n\nMeasured from the scene (exact):\n{facts}"
+    if text_only or not views:
+        return head + "\n\n(No images are attached; judge from the measurements.)"
+    state = [head + f"\n\n{len(views)} rendered view(s) of the scene follow, each after its "
+                    "label. Objects are shown in their material colors with dark outlines."]
+    for i, v in enumerate(views):
+        state.append(f"Image {i + 1}: {v['label']}")
+        state.append({"type": "image_url",
+                      "image_url": {"url": "data:image/png;base64," + v["b64"]}})
+    return state
+
+
+def judge_checks(cfg, request, facts, views, checks, usage):
+    """Jev answers every check as a yes/no probability. Returns ([(question, p)], text_only)."""
+    text_only = not views
+    qs = {f"c{i}": {"type": "noul", "instructions": q + " Judge from the images and the "
+                    "measurements; the measurements are exact."} for i, q in enumerate(checks)}
+
+    def ask(state):
+        answers, items = {}, list(qs.items())
+        for k in range(0, len(items), 6):
+            answers.update(jev_ask(cfg, state, dict(items[k:k + 6]), usage))
+        return answers
+    try:
+        answers = ask(_check_state(request, facts, views, text_only))
+    except ServiceError as e:
+        if text_only or e.code not in (400, 413, 415, 422):
+            raise
+        text_only = True  # images rejected (format, size or model): judge from numbers only
+        answers = ask(_check_state(request, facts, views, True))
+    return [(q, float(answers.get(f"c{i}", {}).get("noul", 0.0)))
+            for i, q in enumerate(checks)], text_only
+
+
+def plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report, usage):
+    user = (f"User request: {request}\n\nSteps already carried out:\n" +
+            ("\n".join(f"- {x}" for x in prev_steps) or "(none)") +
+            "\n\nChecks that FAILED (Jev's probability that the answer is yes):\n" +
+            "\n".join(f"- {q} ({p:.0%})" for q, p in failed) +
+            f"\n\nThe scene now (exact measurements):\n{facts}")
+    if views and cfg.get("vision_planner", True):
+        user += "\n\nAttached images, in order: " + "; ".join(
+            f"{i + 1}) {v['label']}" for i, v in enumerate(views))
+    dec = llm_json(cfg, FIX_SYSTEM + _capabilities_text(), user,
+                   {"type": "object", "properties": {"steps": {
+                       "type": "array", "items": {"type": "string"},
+                       "minItems": 0, "maxItems": 8}}, "required": ["steps"]}, usage,
+                   images=[v["b64"] for v in views] if views else None)
+    steps = [str(x).strip() for x in (dec.get("steps") or []) if str(x).strip()][:8]
+    if not steps:
+        return []
+    return route_steps(cfg, request, steps, scene, report, usage)
+
+
+def verify_job(cfg, request, checks, facts, views, prev_steps, scene, round_no, report):
+    """Background: (write checks) -> Jev judges -> (planner fixes). No bpy access."""
+    usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0, "llm_cost": 0.0}
+    t0 = time.time()
+    if not checks:
+        report("Planner: writing checks for the result…")
+        checks = write_checks(cfg, request, facts, usage)
+    report(f"Jev: looking at {len(views)} view(s)…" if views else "Jev: checking the result…")
+    results, text_only = judge_checks(cfg, request, facts, views, checks, usage)
+    failed = [(q, p) for q, p in results if p < PASS_THRESHOLD]
+    plan, stop = None, ""
+    if failed:
+        if round_no >= cfg.get("max_fix_rounds", 2):
+            stop = "no fix rounds left"
+        else:
+            report("Planner: working out fixes…")
+            plan = plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report,
+                            usage)
+            if not plan:
+                stop = "the planner found no fix with the available tools"
+    usage["seconds"] = round(time.time() - t0, 1)
+    return {"checks": results, "plan": plan, "usage": usage, "text_only": text_only,
+            "round": round_no, "stop": stop}
 
 
 # =============================================================================
@@ -2526,6 +3156,10 @@ def run_step(tool_name, args, st):
         else:
             resolved[k] = v
     msg, obj = tdef["fn"](resolved, st)
+    touched = st.setdefault("touched", [])
+    for v in [obj, *(x for x in resolved.values() if isinstance(x, bpy.types.Object))]:
+        if v is not None and v not in touched:
+            touched.append(v)
     if obj is not None:
         st["last"] = obj
         if tdef["creates"] and args.get("name"):
@@ -2533,10 +3167,11 @@ def run_step(tool_name, args, st):
     return msg
 
 
-def execute_plan(steps):
-    """steps: list of dicts with tool/args/status/approved. Returns list of (status, message)."""
+def execute_plan(steps, touched=None):
+    """steps: list of dicts with tool/args/status/approved. Returns list of (status, message).
+    touched: optional list that receives every object the steps created or changed."""
     ensure_object_mode()
-    st = {"last": None, "created": {}}
+    st = {"last": None, "created": {}, "touched": touched if touched is not None else []}
     results, stopped = [], False
     for s in steps:
         if stopped:
@@ -2619,6 +3254,23 @@ class V12Preferences(bpy.types.AddonPreferences):
     jev_url_override: bpy.props.StringProperty(
         name="Endpoint (optional)", default="",
         description="Leave empty for the provider default")
+    verify_after_run: bpy.props.BoolProperty(
+        name="Check the result after each run", default=True,
+        description="Render a few views, let Jev answer yes/no checks about them, and plan "
+                    "fixes for what fails")
+    max_fix_rounds: bpy.props.IntProperty(
+        name="Fix rounds", default=2, min=0, max=3,
+        description="How many times failed checks may trigger an automatic fix plan")
+    view_res: bpy.props.IntProperty(
+        name="View size (px)", default=768, min=320, max=1568,
+        description="Size of each checked view. Jev accepts 280-1568 px per side")
+    max_views: bpy.props.IntProperty(
+        name="Views", default=4, min=1, max=4,
+        description="How many views are rendered and sent per check")
+    vision_planner: bpy.props.BoolProperty(
+        name="Planner sees the views too", default=True,
+        description="Also send the views to the planner when it plans fixes (needs a vision "
+                    "model; it falls back to text automatically)")
     auto_threshold: bpy.props.FloatProperty(
         name="Auto-run above", default=0.90, min=0.5, max=1.0, subtype='FACTOR',
         description="Steps routed with at least this confidence run without asking")
@@ -2647,6 +3299,16 @@ class V12Preferences(bpy.types.AddonPreferences):
                                        self.jev_model_override, self.jev_url_override)
         box.label(text=f"Using {prov}: {model}", icon='INFO')
         box = col.box()
+        box.label(text="Visual check — renders views, Jev judges, planner fixes",
+                  icon='HIDE_OFF')
+        box.prop(self, "verify_after_run")
+        row = box.row()
+        row.prop(self, "max_fix_rounds")
+        row.prop(self, "max_views")
+        row = box.row()
+        row.prop(self, "view_res")
+        row.prop(self, "vision_planner")
+        box = col.box()
         box.label(text="Gating", icon='LOCKED')
         row = box.row()
         row.prop(self, "auto_threshold")
@@ -2668,6 +3330,11 @@ class _Defaults:
     jev_api_key = ""
     jev_model_override = ""
     jev_url_override = ""
+    verify_after_run = True
+    max_fix_rounds = 2
+    view_res = 768
+    max_views = 4
+    vision_planner = True
     auto_threshold = 0.90
     reject_threshold = 0.50
     autorun = True
@@ -2719,6 +3386,8 @@ def cfg_from_prefs():
         "jev_key": key, "jev_provider_name": prov, "jev_url": jurl, "jev_model": jmodel,
         "jev_url_overridden": overridden,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
+        "verify": p.verify_after_run, "max_fix_rounds": p.max_fix_rounds,
+        "view_res": p.view_res, "max_views": p.max_views, "vision_planner": p.vision_planner,
     }
 
 
@@ -2738,6 +3407,12 @@ class V12Step(bpy.types.PropertyGroup):
     result: bpy.props.StringProperty()
 
 
+class V12Check(bpy.types.PropertyGroup):
+    question: bpy.props.StringProperty()
+    prob: bpy.props.FloatProperty()
+    passed: bpy.props.BoolProperty()
+
+
 class V12State(bpy.types.PropertyGroup):
     prompt: bpy.props.StringProperty(
         name="Request", default="",
@@ -2748,9 +3423,15 @@ class V12State(bpy.types.PropertyGroup):
     steps: bpy.props.CollectionProperty(type=V12Step)
     show_details: bpy.props.BoolProperty(name="Show routing details", default=False)
     test_result: bpy.props.StringProperty(default="")
+    last_request: bpy.props.StringProperty(default="")
+    checks: bpy.props.CollectionProperty(type=V12Check)
+    verify_round: bpy.props.IntProperty(default=0)
+    failed_json: bpy.props.StringProperty(default="[]")
+    views_dir: bpy.props.StringProperty(default="")
+    plan_label: bpy.props.StringProperty(default="Plan")
 
 
-_JOB = {"q": None, "on_done": None}
+_JOBS = {}  # id -> poll function; each background job polls its own queue
 
 
 def _redraw():
@@ -2761,7 +3442,9 @@ def _redraw():
                 area.tag_redraw()
 
 
-def _start_job(target, args, on_done):
+def _start_job(target, args, on_done, on_error=None):
+    """Run target(*args, report=...) on a thread; on_done(result) runs on the main thread and
+    may start another job (the visual check chains plan -> run -> check -> fix)."""
     q = queue.Queue()
 
     def run():
@@ -2773,17 +3456,19 @@ def _start_job(target, args, on_done):
             traceback.print_exc()
             q.put(("error", f"Unexpected error: {e}"))
 
-    _JOB.update(q=q, on_done=on_done)
+    key = id(q)
+
+    def poll():
+        return _poll_queue(key, q, on_done, on_error)
+
+    _JOBS[key] = poll
     bpy.context.window_manager.v12.busy = True
     threading.Thread(target=run, daemon=True).start()
-    bpy.app.timers.register(_poll_job, first_interval=0.1)
+    bpy.app.timers.register(poll, first_interval=0.1)
 
 
-def _poll_job():
+def _poll_queue(key, q, on_done, on_error=None):
     st = bpy.context.window_manager.v12
-    q = _JOB["q"]
-    if q is None:
-        return None
     finished = False
     while True:
         try:
@@ -2793,31 +3478,52 @@ def _poll_job():
         if kind == "status":
             st.status = payload
         elif kind == "error":
-            st.status = payload
+            st.status = on_error(payload) if on_error else payload
             log(f"ERROR {payload}")
             finished = True
         elif kind == "done":
             finished = True
-            st.busy = False  # must be clear before on_done, which may start the Run operator
+            _JOBS.pop(key, None)
+            st.busy = bool(_JOBS)  # clear before on_done, which may run or start a job
             try:
-                _JOB["on_done"](payload)
+                on_done(payload)
             except Exception as e:
                 traceback.print_exc()
                 st.status = f"Unexpected error: {e}"
-    _redraw()
     if finished:
-        st.busy = False
-        _JOB["q"] = None
+        _JOBS.pop(key, None)
+        st.busy = bool(_JOBS)
         _redraw()
         return None
+    _redraw()
     return 0.1
 
 
+def _poll_job():
+    """Pump every running job once (used by tests; Blender's timers do this normally)."""
+    for poll in list(_JOBS.values()):
+        poll()
+    return 0.1 if _JOBS else None
+
+
 def _on_plan_done(result):
+    _load_plan(result["plan"], result["usage"], "Plan")
+
+
+def _usage_summary(u):
+    cost = u.get("jev_cost", 0.0)
+    return (f"{u['jev_calls']} Jev calls, {u['jev_tokens']:,} tokens (≈${cost:.5f}), "
+            f"{u['llm_calls']} planner calls"
+            f"{' (≈$%.4f)' % u['llm_cost'] if u.get('llm_cost') else ' (local)'}, "
+            f"{u.get('seconds', 0)} s")
+
+
+def _load_plan(plan, usage, label):
     st = bpy.context.window_manager.v12
     cfg = cfg_from_prefs()
+    st.plan_label = label
     st.steps.clear()
-    for p in result["plan"]:
+    for p in plan:
         item = st.steps.add()
         item.instruction = p["instruction"]
         item.tool = p["tool"]
@@ -2828,21 +3534,16 @@ def _on_plan_done(result):
         item.confidence = p["confidence"]
         log(f"STEP {item.instruction!r} -> {item.tool or '-'} [{item.status}] "
             f"{item.args_json} :: {item.route} :: {item.reason}")
-    u = result["usage"]
-    cost = u.get("jev_cost", 0.0)
-    if u.get("checks"):
-        log(f"CHECKS {u['checks']}")
-    summary = (f"{u['jev_calls']} Jev calls, {u['jev_tokens']:,} tokens (≈${cost:.5f}), "
-               f"{u['llm_calls']} planner calls"
-               f"{' (≈$%.4f)' % u['llm_cost'] if u.get('llm_cost') else ' (local)'}, "
-               f"{u['seconds']} s")
-    log(f"PLAN {summary}")
+    if usage.get("checks"):
+        log(f"CHECKS {usage['checks']}")
+    summary = _usage_summary(usage)
+    log(f"{label.upper()} {summary}")
     all_ready = len(st.steps) > 0 and all(s.status == "ready" for s in st.steps)
     if all_ready and cfg["autorun"]:
-        st.status = f"Plan ready ({summary}) — running…"
+        st.status = f"{label} ready ({summary}) — running…"
         _run_from_timer()
     else:
-        st.status = f"Review the plan, then press Run. ({summary})"
+        st.status = f"{label}: review it, then press Run. ({summary})"
 
 
 def _run_from_timer():
@@ -2863,18 +3564,104 @@ def _do_run(st):
             st.status = f"Step {i + 1} needs your approval — tick its checkbox, then Run."
             return False
     todo = [s for s in st.steps if s.status not in ("done",)]
-    results = execute_plan([{"tool": s.tool, "args": json.loads(s.args_json)} for s in todo])
+    touched = []
+    results = execute_plan([{"tool": s.tool, "args": json.loads(s.args_json)} for s in todo],
+                           touched)
     for s, (status, msg) in zip(todo, results):
         s.status, s.result = status, msg
         log(f"RUN {s.tool}: {status} — {msg}")
     failed = next((i for i, s in enumerate(st.steps) if s.status == "failed"), None)
     if failed is None:
         st.status = f"Done — {len(todo)} step(s) applied. Ctrl+Z undoes the whole plan."
+        cfg = cfg_from_prefs()
+        if cfg["verify"] and todo:
+            skip = _skip_check_reason([s.tool for s in todo])
+            if skip:
+                st.status += f" (Visual check skipped: {skip}.)"
+            else:
+                begin_visual_check(st, touched, st.verify_round, cfg)
     else:
         st.status = (f"Step {failed + 1} failed: {st.steps[failed].result}. Earlier steps were "
                      "applied (Ctrl+Z to undo them).")
     _redraw()
     return True
+
+
+def _skip_check_reason(tools):
+    if any(t in ("render", "export_gltf") for t in tools):
+        return "the plan rendered or exported"
+    try:
+        if bpy.app.is_job_running('RENDER'):
+            return "a render is running"
+    except Exception:
+        pass
+    return ""
+
+
+def begin_visual_check(st, focus, round_no, cfg=None, keep_checks=None):
+    """Main thread: capture views + measurements, then judge/fix on a background job."""
+    cfg = cfg or cfg_from_prefs()
+    request = st.last_request or st.prompt.strip()
+    if not request:
+        st.status = "Type the request to check against first."
+        return False
+    if keep_checks is None:
+        keep_checks = round_no > 0
+    st.status = "Capturing views…"
+    try:
+        facts = scene_facts(focus)
+        views = capture_views(focus, cfg) if cfg.get("max_views", 4) > 0 else []
+    except ToolError as e:
+        st.status = f"Visual check skipped: {e}."
+        return False
+    except Exception as e:
+        traceback.print_exc()
+        st.status = f"Couldn't capture views: {e}"
+        return False
+    st.views_dir = os.path.dirname(views[0]["path"]) if views else ""
+    log(f"VIEWS {len(views)}: " + "; ".join(f"{v['label']} {v['size'][0]}x{v['size'][1]}"
+                                            for v in views))
+    log("FACTS\n" + facts)
+    checks = [c.question for c in st.checks] if keep_checks else []
+    prev = [f"{s.instruction} -> {s.tool or 'no tool'} ({s.status})" for s in st.steps]
+    _start_job(verify_job, (cfg, request, checks, facts,
+                            [{"label": v["label"], "b64": v["b64"]} for v in views], prev,
+                            scene_snapshot(), round_no), _on_verify_done,
+               on_error=lambda msg: f"Plan applied, but the visual check couldn't run: {msg}")
+    return True
+
+
+def _on_verify_done(result):
+    st = bpy.context.window_manager.v12
+    try:
+        prev_failed = set(json.loads(st.failed_json or "[]"))
+    except ValueError:
+        prev_failed = set()
+    st.checks.clear()
+    for q, p in result["checks"]:
+        c = st.checks.add()
+        c.question, c.prob, c.passed = q, p, p >= PASS_THRESHOLD
+        log(f"CHECK {'PASS' if c.passed else 'FAIL'} {p:.0%} {q}")
+    failed = [q for q, p in result["checks"] if p < PASS_THRESHOLD]
+    st.failed_json = json.dumps(failed)
+    n, k = len(result["checks"]), len(failed)
+    u = result["usage"]
+    cost = u.get("jev_cost", 0.0) + u.get("llm_cost", 0.0)
+    mode = " (judged from measurements only: Jev didn't accept the images)" \
+        if result["text_only"] else ""
+    log(f"VERIFY round {result['round']}: {n - k}/{n} passed{mode} :: {_usage_summary(u)}")
+    if not failed:
+        st.status = f"Visual check passed: {n} of {n}{mode}. (≈${cost:.5f})"
+        return
+    if result["round"] > 0 and set(failed) == prev_failed:
+        st.status = (f"{k} of {n} checks still fail after the fix — over to you. See the checks "
+                     "below; Ctrl+Z undoes the fix.")
+        return
+    if not result["plan"]:
+        st.status = f"{k} of {n} checks failed — {result['stop']}. See the checks below."
+        return
+    st.verify_round = result["round"] + 1
+    _load_plan(result["plan"], u, f"Fix round {st.verify_round}")
 
 
 class V12_OT_plan(bpy.types.Operator):
@@ -2896,6 +3683,8 @@ class V12_OT_plan(bpy.types.Operator):
         planner = cfg["planner_model"] if cfg["planner"] == "OPENROUTER" else cfg["ollama_model"]
         log(f"REQUEST {prompt!r} (planner {planner}, Jev {cfg['jev_model']})")
         st.steps.clear()
+        st.checks.clear()
+        st.last_request, st.verify_round, st.failed_json = prompt, 0, "[]"
         st.status = "Starting…"
         _start_job(build_plan, (cfg, prompt, scene_snapshot()), _on_plan_done)
         return {'FINISHED'}
@@ -2935,7 +3724,48 @@ class V12_OT_clear(bpy.types.Operator):
     def execute(self, context):
         st = context.window_manager.v12
         st.steps.clear()
+        st.checks.clear()
+        st.verify_round, st.failed_json, st.plan_label = 0, "[]", "Plan"
         st.status = "Ready"
+        return {'FINISHED'}
+
+
+class V12_OT_check(bpy.types.Operator):
+    bl_idname = "v12.check"
+    bl_label = "Check result"
+    bl_description = ("Render views of the scene and let Jev check them against the request "
+                      "(selected objects are the focus; fixes are planned for what fails)")
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        if st.busy:
+            return {'CANCELLED'}
+        request = st.prompt.strip() or st.last_request
+        if not request:
+            self.report({'WARNING'}, "Type the request to check against first")
+            return {'CANCELLED'}
+        same = request == st.last_request and len(st.checks) > 0
+        if not same:
+            st.checks.clear()
+            st.failed_json = "[]"
+        st.last_request, st.verify_round = request, 0
+        focus = [o for o in context.view_layer.objects if o.select_get()]
+        ok = begin_visual_check(st, focus, 0, keep_checks=same)
+        return {'FINISHED'} if ok else {'CANCELLED'}
+
+
+class V12_OT_open_views(bpy.types.Operator):
+    bl_idname = "v12.open_views"
+    bl_label = "Open views"
+    bl_description = ("Open the folder with the images the checks were judged on. They are "
+                      "also in the Image Editor as 'V12 View 1-4'")
+
+    def execute(self, context):
+        folder = context.window_manager.v12.views_dir
+        if not folder or not os.path.isdir(folder):
+            self.report({'WARNING'}, "No views captured yet")
+            return {'CANCELLED'}
+        bpy.ops.wm.path_open(filepath=folder)
         return {'FINISHED'}
 
 
@@ -2995,7 +3825,7 @@ class V12_PT_panel(bpy.types.Panel):
         if len(st.steps):
             plan = layout.box()
             head = plan.row()
-            head.label(text="Plan", icon='SEQUENCE')
+            head.label(text=st.plan_label or "Plan", icon='SEQUENCE')
             head.prop(st, "show_details", text="", icon='ZOOM_IN')
             for i, s in enumerate(st.steps):
                 sb = plan.box()
@@ -3021,6 +3851,20 @@ class V12_PT_panel(bpy.types.Panel):
             row.operator("v12.run", icon='PLAY')
             row.operator("v12.clear", icon='TRASH')
 
+        vb = layout.box()
+        head = vb.row()
+        rnd = f" · fix round {st.verify_round}" if st.verify_round else ""
+        head.label(text=f"Visual check{rnd}", icon='HIDE_OFF')
+        for c in st.checks:
+            _wrap(vb, f"{c.prob:.0%}  {c.question}", width - 20,
+                  icon='CHECKMARK' if c.passed else 'X')
+        row = vb.row(align=True)
+        row.enabled = not st.busy
+        row.operator("v12.check", icon='VIEWZOOM')
+        sub = row.row(align=True)
+        sub.enabled = bool(st.views_dir)
+        sub.operator("v12.open_views", icon='FILE_FOLDER')
+
         tb = layout.box()
         tb.operator("v12.test", icon='LINKED')
         if st.test_result:
@@ -3032,8 +3876,9 @@ class V12_PT_panel(bpy.types.Panel):
 # 17. Registration
 # =============================================================================
 
-classes = (V12Preferences, V12Step, V12State, V12_OT_plan, V12_OT_run, V12_OT_remove_step,
-           V12_OT_clear, V12_OT_test, V12_PT_panel)
+classes = (V12Preferences, V12Step, V12Check, V12State, V12_OT_plan, V12_OT_run,
+           V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_open_views, V12_OT_test,
+           V12_PT_panel)
 
 
 def register():
@@ -3043,8 +3888,10 @@ def register():
 
 
 def unregister():
-    if bpy.app.timers.is_registered(_poll_job):
-        bpy.app.timers.unregister(_poll_job)
+    for poll in list(_JOBS.values()):
+        if bpy.app.timers.is_registered(poll):
+            bpy.app.timers.unregister(poll)
+    _JOBS.clear()
     del bpy.types.WindowManager.v12
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
