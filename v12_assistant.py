@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 9, 1),
+    "version": (0, 9, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -2773,50 +2773,87 @@ def _http_json(method, url, body=None, headers=None, timeout=30):
         raise _ConnFail("timed out")
 
 
-def ollama_json(cfg, system, user, schema, images=None):
+OLLAMA_CTX_MAX = 65536
+
+
+def ollama_json(cfg, system, user, schema, images=None, usage=None):
     """One structured-output call to the local model. Returns parsed JSON.
-    images: list of base64 PNG strings (no data: prefix), for vision models."""
+    images: list of base64 PNG strings (no data: prefix), for vision models.
+
+    The context window is set explicitly: Ollama's default is small (often 4096 tokens), and
+    when a prompt doesn't fit it silently cuts off the START of the prompt (the instructions)
+    or stops the answer midway. Both are detected from Ollama's own counts and retried once
+    with a bigger window."""
     url = cfg["ollama_url"] + "/api/chat"
     msg = {"role": "user", "content": user}
     if images:
         msg["images"] = list(images)
+    ctx = int(cfg.get("ollama_ctx") or 16384)
     body = {
         "model": cfg["ollama_model"],
         "messages": [{"role": "system", "content": system}, msg],
         "stream": False,
         "format": schema,
-        "options": {"temperature": 0},
+        "options": {"temperature": 0, "num_ctx": ctx},
         "keep_alive": cfg["keep_alive"],
     }
     if cfg["no_think"]:
         body["think"] = False
-    try:
+
+    def call():
         try:
-            r = _http_json("POST", url, body, timeout=cfg["llm_timeout"])
-        except _HTTPFail as e:
-            if e.code == 400 and "think" in e.detail.lower() and "think" in body:
-                body.pop("think")  # model doesn't support the think switch
-                r = _http_json("POST", url, body, timeout=cfg["llm_timeout"])
-            elif images and e.code in (400, 500) and e.code != 404:
-                msg.pop("images", None)  # model can't take images: continue text-only
-                r = _http_json("POST", url, body, timeout=cfg["llm_timeout"])
-            else:
+            try:
+                return _http_json("POST", url, body, timeout=cfg["llm_timeout"])
+            except _HTTPFail as e:
+                if e.code == 400 and "think" in e.detail.lower() and "think" in body:
+                    body.pop("think")  # model doesn't support the think switch
+                    return _http_json("POST", url, body, timeout=cfg["llm_timeout"])
+                if images and e.code in (400, 500) and e.code != 404 and "images" in msg:
+                    msg.pop("images", None)  # model can't take images: continue text-only
+                    return _http_json("POST", url, body, timeout=cfg["llm_timeout"])
                 raise
-    except _HTTPFail as e:
-        if e.code == 404:
-            raise ServiceError(f"Ollama doesn't have the model '{cfg['ollama_model']}'. "
-                               f"In PowerShell run:  ollama pull {cfg['ollama_model']}")
-        raise ServiceError(f"Ollama error {e.code}: {e.detail}")
-    except _ConnFail as e:
-        raise ServiceError(f"Can't reach Ollama at {cfg['ollama_url']} ({e}). "
-                           "Is Ollama running? Start it from the Start menu.")
-    content = (r.get("message") or {}).get("content", "").strip()
-    if content.startswith("```"):
-        content = content.strip("`").split("\n", 1)[-1]
-    try:
-        return json.loads(content)
-    except ValueError:
-        raise ServiceError(f"The local model returned something that isn't JSON: {content[:200]}")
+        except _HTTPFail as e:
+            if e.code == 404:
+                raise ServiceError(f"Ollama doesn't have the model '{cfg['ollama_model']}'. "
+                                   f"In PowerShell run:  ollama pull {cfg['ollama_model']}")
+            raise ServiceError(f"Ollama error {e.code}: {e.detail}")
+        except _ConnFail as e:
+            raise ServiceError(f"Can't reach Ollama at {cfg['ollama_url']} ({e}). "
+                               "Is Ollama running? Start it from the Start menu.")
+
+    for attempt in range(2):
+        r = call()
+        n_in, n_out = int(r.get("prompt_eval_count") or 0), int(r.get("eval_count") or 0)
+        stopped = r.get("done_reason") or ""
+        content = (r.get("message") or {}).get("content", "").strip()
+        if content.startswith("```"):
+            content = content.strip("`").split("\n", 1)[-1]
+        if usage is not None:
+            usage["llm_prompt_max"] = max(usage.get("llm_prompt_max", 0), n_in)
+            usage["llm_ctx"] = body["options"]["num_ctx"]
+        cut_input = n_in >= body["options"]["num_ctx"] - 8
+        cut_output = stopped == "length"
+        try:
+            data = json.loads(content)
+        except ValueError:
+            data = None
+        if data is not None and not cut_input:
+            return data
+        if (cut_input or cut_output) and attempt == 0 and \
+                body["options"]["num_ctx"] < OLLAMA_CTX_MAX:
+            body["options"]["num_ctx"] = min(OLLAMA_CTX_MAX, body["options"]["num_ctx"] * 2)
+            continue  # one retry with twice the room (Ollama reloads the model for this)
+        if cut_input or cut_output:
+            raise ServiceError(
+                f"The local model ran out of room: its context window "
+                f"({body['options']['num_ctx']:,} tokens) filled up with a {n_in:,}-token prompt "
+                f"and {n_out:,} tokens of answer, so "
+                + ("the start of V12's instructions was cut off" if cut_input else
+                   "its answer was cut off midway") +
+                ". Raise 'Context window' in the add-on preferences (if your GPU has room), "
+                "or switch the planner to OpenRouter.")
+        raise ServiceError(f"The local model returned something that isn't JSON "
+                           f"({n_out} tokens, stopped: {stopped or 'unknown'}): {content[:200]}")
 
 
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -2924,7 +2961,7 @@ def llm_json(cfg, system, user, schema, usage=None, images=None):
     extra = {"images": images} if images else {}
     if cfg.get("planner") == "OPENROUTER":
         return openrouter_json(cfg, system, user, schema, usage, **extra)
-    return ollama_json(cfg, system, user, schema, **extra)
+    return ollama_json(cfg, system, user, schema, usage=usage, **extra)
 
 
 def jev_ask(cfg, state, questions, usage):
@@ -4065,9 +4102,24 @@ def scene_snapshot():
     return out
 
 
-def _llm_scene(scene):
-    """The snapshot as models see it (code-only keys removed)."""
-    return {k: v for k, v in scene.items() if not k.startswith("_")}
+def _llm_scene(scene, limit=40):
+    """The snapshot as models see it: code-only keys removed and one short line per object
+    (JSON with coordinate arrays costs the local model ~3x the tokens)."""
+    out = {k: v for k, v in scene.items() if not k.startswith("_") and k not in
+           ("objects", "note")}
+    lines = []
+    for o in scene["objects"][:limit]:
+        line = f"{o['name']} ({o['type']}"
+        if o.get("parts"):
+            line += f", {o['parts']} parts, e.g. " + ", ".join(o.get("part_examples", [])[:3])
+        loc = ", ".join(f"{x:g}" for x in o["location"])
+        lines.append(line + f") at ({loc})")
+    out["objects"] = lines
+    hidden = scene.get("object_count", len(scene["objects"])) - len(lines)
+    if hidden > 0:
+        out["note"] = (f"{hidden} more objects aren't listed (mostly parts of the listed "
+                       "ones); any object name the user gives still exists")
+    return out
 
 
 def _tools_in(subsystem, category=None):
@@ -4416,16 +4468,27 @@ def test_connections(cfg, report):
         names = [m.get("name", "") for m in tags.get("models", [])]
         want = cfg["ollama_model"]
         if want in names or f"{want}:latest" in names:
-            sight = ""
+            sight, room = "", ""
             try:
-                caps = _http_json("POST", cfg["ollama_url"] + "/api/show", {"model": want},
-                                  timeout=5).get("capabilities") or []
+                show = _http_json("POST", cfg["ollama_url"] + "/api/show", {"model": want},
+                                  timeout=5)
+                caps = show.get("capabilities") or []
                 if caps:
                     sight = " and can see images" if "vision" in caps else \
                         " (text only: it won't see the views; Jev still will)"
-            except (_ConnFail, _HTTPFail):
+                most = max([int(v) for k, v in (show.get("model_info") or {}).items()
+                            if k.endswith(".context_length") and str(v).isdigit()] or [0])
+                ctx = int(cfg.get("ollama_ctx") or 16384)
+                if most and ctx > most:
+                    lines.append(("ERROR", f"Context window is set to {ctx:,} tokens, but "
+                                           f"'{want}' only supports {most:,}; lower it in the "
+                                           "preferences"))
+                else:
+                    room = f"; context window {ctx:,} tokens" + \
+                        (f" (model supports up to {most:,})" if most else "")
+            except (_ConnFail, _HTTPFail, ValueError, TypeError):
                 pass
-            lines.append(("OK", f"Ollama {ver}: model '{want}' is installed{sight}"))
+            lines.append(("OK", f"Ollama {ver}: model '{want}' is installed{sight}{room}"))
         else:
             have = ", ".join(names) or "none"
             lines.append(("ERROR", f"Ollama {ver} is running, but '{want}' isn't downloaded "
@@ -5384,6 +5447,12 @@ class V12Preferences(bpy.types.AddonPreferences):
     no_think: bpy.props.BoolProperty(
         name="Skip model 'thinking' (faster)", default=True,
         description="Ask thinking models to answer directly. The model's job here is small")
+    ollama_ctx: bpy.props.IntProperty(
+        name="Context window (tokens)", default=16384, min=4096, max=OLLAMA_CTX_MAX,
+        description="How much text the local model reads at once. Ollama's default (often "
+                    "4096) is too small for V12's prompts: Ollama then silently cuts off the "
+                    "instructions. 16384 suits most 8-12 GB GPUs; lower it if the model gets "
+                    "slow or runs out of memory, raise it for very large scenes")
     llm_timeout: bpy.props.IntProperty(
         name="Local model timeout (s)", default=180, min=10, max=1800,
         description="First request also loads the model into VRAM, which can take a while")
@@ -5488,7 +5557,8 @@ class V12Preferences(bpy.types.AddonPreferences):
             for p in ("planner_or_model", "planner_or_key", "no_think", "llm_timeout"):
                 box.prop(self, p)
         else:
-            for p in ("ollama_url", "ollama_model", "keep_alive", "no_think", "llm_timeout"):
+            for p in ("ollama_url", "ollama_model", "ollama_ctx", "keep_alive", "no_think",
+                      "llm_timeout"):
                 box.prop(self, p)
         box = col.box()
         box.label(text="Jev — routes, picks options, gates", icon='CHECKMARK')
@@ -5545,6 +5615,7 @@ class _Defaults:
     keep_alive = "5m"
     no_think = True
     llm_timeout = 180
+    ollama_ctx = 16384
     planner = "OLLAMA"
     planner_or_model = "qwen/qwen3.8-27b"
     planner_or_key = ""
@@ -5628,7 +5699,7 @@ def cfg_from_prefs():
         "planner_key": planner_key,
         "ollama_url": p.ollama_url.rstrip("/"), "ollama_model": p.ollama_model.strip(),
         "keep_alive": p.keep_alive.strip() or "5m", "no_think": p.no_think,
-        "llm_timeout": p.llm_timeout,
+        "llm_timeout": p.llm_timeout, "ollama_ctx": p.ollama_ctx,
         "jev_key": key, "jev_provider_name": prov, "jev_url": jurl, "jev_model": jmodel,
         "jev_url_overridden": overridden,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
@@ -5772,8 +5843,10 @@ def _usage_summary(u):
     cost = u.get("jev_cost", 0.0)
     return (f"{u['jev_calls']} Jev calls, {u['jev_tokens']:,} tokens (≈${cost:.5f}), "
             f"{u['llm_calls']} planner calls"
-            f"{' (≈$%.4f)' % u['llm_cost'] if u.get('llm_cost') else ' (local)'}, "
-            f"{u.get('seconds', 0)} s")
+            f"{' (≈$%.4f)' % u['llm_cost'] if u.get('llm_cost') else ' (local)'}"
+            + (f", largest prompt {u['llm_prompt_max']:,} of {u['llm_ctx']:,} tokens"
+               if u.get("llm_prompt_max") and u.get("llm_ctx") else "")
+            + f", {u.get('seconds', 0)} s")
 
 
 def _load_plan(plan, usage, label, autorun=None):
