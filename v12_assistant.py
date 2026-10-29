@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 3, 0),
+    "version": (0, 5, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -80,6 +80,11 @@ def P_bool(desc, default):
     return {"kind": "boolean", "desc": desc, "default": default}
 
 
+def P_parts(desc):
+    """A structured parts list for build_assembly (filled by the local model, then validated)."""
+    return {"kind": "parts", "desc": desc, "default": []}
+
+
 def P_choice(desc, options, default):
     """options: {label: description}. Decided by a Jev Choice question."""
     return {"kind": "choice", "desc": desc, "options": options, "default": default}
@@ -101,7 +106,8 @@ SUBSYSTEMS = {
                 "moving/rotating/resizing objects, placing objects relative to each other, "
                 "duplicating or mirroring parts, parenting or joining parts, modifiers (bevel, "
                 "subdivision, mirror, array, thickness, boolean cuts) and smooth or flat "
-                "shading. Not colors or materials.",
+                "shading. Not colors or materials, and never cameras or lights — even moving "
+                "or arranging cameras and lights belongs to rendering.",
     "texturing": "Surface appearance: materials, colors, metal/glass/plastic finishes, procedural "
                  "patterns (wood, stone, bricks, checker) and UV unwrapping. Not lights.",
     "rigging": "Skeletons: creating armatures/bones and binding a mesh to bones with automatic "
@@ -110,8 +116,9 @@ SUBSYSTEMS = {
                  "scene's start/end frame and frame rate. Not physics simulations.",
     "simulation": "Physics: objects that fall and collide (rigid body), cloth, collision objects, "
                   "and fluid (liquid or smoke) domains, sources and obstacles.",
-    "rendering": "Lights, cameras, render engine and quality settings, resolution, and rendering "
-                 "an image or animation to disk.",
+    "rendering": "Everything about cameras and lights — adding, moving, aiming, framing, "
+                 "spreading or arranging them around objects — plus render engine, quality, "
+                 "resolution, and rendering an image or animation to disk.",
     "scene": "Managing the scene as a whole: deleting objects and exporting to a file.",
 }
 
@@ -127,8 +134,9 @@ CATEGORIES = {
                      "or resting on the ground.",
         "duplicate": "Making a separate copy of an object, including a mirrored copy on the "
                      "opposite side (the other wheel, the other headlight, the other leg).",
-        "assembly": "Combining parts: parenting one object to another so they move together, "
-                    "or merging two objects into a single mesh.",
+        "assembly": "Building a whole object (vehicle, furniture, building, robot...) from "
+                    "simple parts in one go, parenting one object to another so they move "
+                    "together, or merging two objects into a single mesh.",
         "modifiers": "Non-destructive geometry modifiers on one object: rounded/bevelled edges, "
                      "smoothing subdivision, making the mesh itself symmetric, repeating copies "
                      "in a row, adding thickness, cutting a hole with another object (boolean).",
@@ -160,8 +168,11 @@ CATEGORIES = {
                  "source that emits fluid, and obstacles inside the fluid.",
     },
     "rendering": {
-        "lighting": "Adding a light: sun, point bulb, area softbox or spotlight.",
-        "camera": "Adding or aiming a camera.",
+        "lighting": "Adding a new light, or arranging lights around an object (key, fill and "
+                    "rim lighting) so it is lit well.",
+        "camera": "Adding a new camera, framing an existing camera on an object from a "
+                  "direction, or spreading all cameras around an object at distances that "
+                  "suit their lenses.",
         "settings": "Render engine, quality/samples and output resolution.",
         "output": "Actually rendering: the current frame or the whole animation to image files.",
     },
@@ -279,6 +290,25 @@ def _world_bbox(obj):
     pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
     lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
     hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    return lo, hi
+
+
+_GEOMETRY_TYPES = {'MESH', 'CURVE', 'CURVES', 'SURFACE', 'META', 'FONT', 'POINTCLOUD', 'VOLUME',
+                   'GREASEPENCIL', 'GPENCIL'}
+
+
+def _hierarchy_bbox(obj):
+    """World bbox of an object plus everything parented under it (an empty that groups parts
+    measures as the whole group)."""
+    _view_layer().update()
+    geo = [o for o in [obj, *obj.children_recursive] if o.type in _GEOMETRY_TYPES]
+    if not geo or (len(geo) == 1 and geo[0] == obj):
+        return _world_bbox(obj)
+    boxes = [_world_bbox(o) for o in geo]
+    lo = Vector((min(b[0].x for b in boxes), min(b[0].y for b in boxes),
+                 min(b[0].z for b in boxes)))
+    hi = Vector((max(b[1].x for b in boxes), max(b[1].y for b in boxes),
+                 max(b[1].z for b in boxes)))
     return lo, hi
 
 
@@ -578,6 +608,44 @@ ANCHORS = {
 _SIDE_ANCHORS = {"in_front_of", "behind", "left_of", "right_of"}
 
 
+def _place_delta(lo, hi, anchor, ref_box, vertical="same_floor", gap=0.0, inset_fb=0.0,
+                 inset_lr=0.0, offset=(0, 0, 0)):
+    """How far to move something with world bbox (lo, hi) so it sits at `anchor` of ref_box."""
+    size, c_o = hi - lo, (lo + hi) / 2
+    t = Vector(c_o)
+    if ref_box is not None:
+        rlo, rhi = ref_box
+        c_r = (rlo + rhi) / 2
+    if anchor == "on_ground":
+        t.z = size.z / 2
+    elif anchor == "on_top_of":
+        t = Vector((c_r.x, c_r.y, rhi.z + gap + size.z / 2))
+    elif anchor == "under":
+        t = Vector((c_r.x, c_r.y, rlo.z - gap - size.z / 2))
+    elif anchor == "centered_on":
+        t = Vector(c_r)
+    elif anchor in _SIDE_ANCHORS:
+        t = Vector(c_r)
+        if anchor == "in_front_of":
+            t.y = rlo.y - gap - size.y / 2
+        elif anchor == "behind":
+            t.y = rhi.y + gap + size.y / 2
+        elif anchor == "left_of":
+            t.x = rlo.x - gap - size.x / 2
+        else:
+            t.x = rhi.x + gap + size.x / 2
+        t.z = rlo.z + size.z / 2 if vertical == "same_floor" else c_r.z
+    else:  # corners
+        front, left = anchor.startswith("front"), "_left_" in anchor
+        x = rlo.x if left else rhi.x
+        y = rlo.y if front else rhi.y
+        x += inset_lr if left else -inset_lr
+        y += inset_fb if front else -inset_fb
+        t = Vector((x, y, rlo.z))
+    t += Vector(offset)
+    return t - c_o
+
+
 @tool("place_relative", "modeling", "placement",
       "Place an object relative to another object (on top, under, beside, in front, behind, "
       "at a corner, centered) or on the ground. Positions come from the real sizes of both "
@@ -604,45 +672,16 @@ _SIDE_ANCHORS = {"in_front_of", "behind", "left_of", "right_of"}
                           (0, 0, 0)),
       })
 def t_place_relative(a, st):
-    obj, ref, anchor, gap = a["object"], a["reference"], a["anchor"], a["gap"]
+    obj, ref, anchor = a["object"], a["reference"], a["anchor"]
     if ref is None and anchor != "on_ground":
         raise ToolError(f"'{anchor.replace('_', ' ')}' needs a reference object")
     if ref is not None and ref == obj:
         raise ToolError("An object can't be placed relative to itself")
-    lo, hi = _world_bbox(obj)
-    size, c_o = hi - lo, (lo + hi) / 2
-    t = Vector(c_o)
-    if ref is not None:
-        rlo, rhi = _world_bbox(ref)
-        c_r = (rlo + rhi) / 2
-    if anchor == "on_ground":
-        t.z = size.z / 2
-    elif anchor == "on_top_of":
-        t = Vector((c_r.x, c_r.y, rhi.z + gap + size.z / 2))
-    elif anchor == "under":
-        t = Vector((c_r.x, c_r.y, rlo.z - gap - size.z / 2))
-    elif anchor == "centered_on":
-        t = Vector(c_r)
-    elif anchor in _SIDE_ANCHORS:
-        t = Vector(c_r)
-        if anchor == "in_front_of":
-            t.y = rlo.y - gap - size.y / 2
-        elif anchor == "behind":
-            t.y = rhi.y + gap + size.y / 2
-        elif anchor == "left_of":
-            t.x = rlo.x - gap - size.x / 2
-        else:
-            t.x = rhi.x + gap + size.x / 2
-        t.z = rlo.z + size.z / 2 if a["vertical"] == "same_floor" else c_r.z
-    else:  # corners
-        front, left = anchor.startswith("front"), "_left_" in anchor
-        x = rlo.x if left else rhi.x
-        y = rlo.y if front else rhi.y
-        x += a["inset_left_right"] if left else -a["inset_left_right"]
-        y += a["inset_front_back"] if front else -a["inset_front_back"]
-        t = Vector((x, y, rlo.z))
-    t += Vector(a["offset"])
-    obj.matrix_world.translation += (t - c_o)
+    lo, hi = _hierarchy_bbox(obj)
+    delta = _place_delta(lo, hi, anchor, _hierarchy_bbox(ref) if ref is not None else None,
+                         a["vertical"], a["gap"], a["inset_front_back"],
+                         a["inset_left_right"], a["offset"])
+    obj.matrix_world.translation += delta
     _view_layer().update()
     where = anchor.replace("_", " ") + (f" '{ref.name}'" if ref is not None else "")
     return f"Placed '{obj.name}' {where}", obj
@@ -685,7 +724,7 @@ def t_duplicate(a, st):
     if a["mirror"] != "none":
         axis = {"left_right": 0, "front_back": 1, "up_down": 2}[a["mirror"]]
         if a["reference"] is not None:
-            rlo, rhi = _world_bbox(a["reference"])
+            rlo, rhi = _hierarchy_bbox(a["reference"])
             c = (rlo + rhi) / 2
         else:
             c = Vector((0, 0, 0))
@@ -1230,8 +1269,8 @@ _LIGHTS = {"sun": ('SUN', 3.0), "point": ('POINT', 1000.0),
 
 
 @tool("add_light", "rendering", "lighting",
-      "Add a light (sun, point bulb, area softbox or spotlight), aimed at an object or the "
-      "scene center.",
+      "Add ONE NEW light (sun, point bulb, area softbox or spotlight). Not arranging or "
+      "moving existing lights.",
       params={
           "light_type": P_choice("which kind of light", {
               "sun": "Daylight: distant parallel light, direction matters, position doesn't.",
@@ -1265,8 +1304,8 @@ def t_light(a, st):
 
 
 @tool("add_camera", "rendering", "camera",
-      "Add a camera aimed at an object (or the scene center) and optionally make it the "
-      "active render camera.",
+      "Add ONE NEW camera with a lens (focal length). Not moving, aiming or framing an "
+      "existing camera.",
       params={
           "name": P_str("name for the camera", "Camera"),
           "location": P_vec("position [x, y, z] in meters", (7, -7, 5)),
@@ -1301,6 +1340,193 @@ def _set_engine(sc, kind):
         except TypeError:
             continue
     raise ToolError(f"Render engine {kind} not available")
+
+
+# --- RENDERING: framing and lighting around an object --------------------------------
+
+DIRECTIONS = {
+    "front": "From the front (the -Y side, like Blender's Front view).",
+    "front_left": "From the front-left, a classic three-quarter view.",
+    "left": "From the left side (-X).",
+    "back_left": "From behind, on the left.",
+    "back": "From behind (+Y).",
+    "back_right": "From behind, on the right.",
+    "right": "From the right side (+X).",
+    "front_right": "From the front-right, a classic three-quarter view.",
+    "above": "From directly above, looking down.",
+}
+_AZIMUTH = {"front": 0, "front_right": 45, "right": 90, "back_right": 135, "back": 180,
+            "back_left": -135, "left": -90, "front_left": -45, "above": 0}
+
+
+def _dir_vector(azimuth_deg, elevation_deg):
+    az, el = math.radians(azimuth_deg), math.radians(elevation_deg)
+    return Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
+
+
+def _side_name(azimuth_deg):
+    a = (azimuth_deg + 180) % 360 - 180
+    return min(_AZIMUTH, key=lambda k: 999 if k == "above" else
+               abs((_AZIMUTH[k] - a + 180) % 360 - 180)).replace("_", "-")
+
+
+def _bounding_sphere(obj):
+    lo, hi = _hierarchy_bbox(obj)
+    return (lo + hi) / 2, max((hi - lo).length / 2, 0.05)
+
+
+def _place_and_aim(obj, position, look_at):
+    """Put obj at position looking at look_at (exact, no constraint)."""
+    for con in [c for c in obj.constraints if c.type in ('TRACK_TO', 'DAMPED_TRACK',
+                                                          'LOCKED_TRACK')]:
+        obj.constraints.remove(con)
+    direction = Vector(look_at) - Vector(position)
+    if direction.length < 1e-6:
+        direction = Vector((0, 1, 0))
+    rot = direction.to_track_quat('-Z', 'Y').to_matrix().to_4x4()
+    scale = Matrix.Diagonal(Vector(obj.matrix_world.to_scale()).to_4d())
+    obj.matrix_world = Matrix.Translation(position) @ rot @ scale
+
+
+def _camera_half_fov(cam):
+    """Half of the narrower field of view of a perspective camera, in radians."""
+    d = cam.data
+    if d.type != 'PERSP':
+        raise ToolError(f"'{cam.name}' isn't a perspective camera")
+    sc = _scene()
+    rx = sc.render.resolution_x * sc.render.pixel_aspect_x
+    ry = sc.render.resolution_y * sc.render.pixel_aspect_y
+    sensor = d.sensor_height if d.sensor_fit == 'VERTICAL' else d.sensor_width
+    base = 2 * math.atan(sensor / (2 * d.lens))
+    fit = d.sensor_fit if d.sensor_fit != 'AUTO' else ('HORIZONTAL' if rx >= ry else 'VERTICAL')
+    if fit == 'HORIZONTAL':
+        h, v = base, 2 * math.atan(math.tan(base / 2) * ry / rx)
+    else:
+        v, h = base, 2 * math.atan(math.tan(base / 2) * rx / ry)
+    return min(h, v) / 2
+
+
+def _frame(cam, target, azimuth_deg, elevation_deg, fill):
+    """Place cam so target's bounding sphere fills `fill` of the narrower view."""
+    if cam.type != 'CAMERA':
+        raise ToolError(f"'{cam.name}' is not a camera")
+    center, radius = _bounding_sphere(target)
+    angle = min(max(fill, 0.05) * _camera_half_fov(cam), 1.45)
+    dist = max(radius / math.sin(angle), radius * 1.1)
+    pos = center + _dir_vector(azimuth_deg, elevation_deg) * dist
+    _place_and_aim(cam, pos, center)
+    cam.data.clip_end = max(cam.data.clip_end, (dist + radius) * 1.5)
+    cam.data.clip_start = min(cam.data.clip_start, max(dist - radius, 0.01) * 0.5)
+    _view_layer().update()
+    return dist
+
+
+@tool("frame_camera", "rendering", "camera",
+      "Move and aim an EXISTING camera so an object fills its view from a chosen direction. "
+      "The distance is computed from the camera's lens: telephoto ends up far, wide angle "
+      "close.",
+      params={
+          "camera": P_obj("existing camera to move"),
+          "target": P_obj("object to frame"),
+          "direction": P_choice("side the camera looks from", DIRECTIONS, "front_left"),
+          "elevation_degrees": P_num("height angle above the target (0 = eye level, 30 = "
+                                     "looking down a bit)", 20.0, -30.0, 89.0),
+          "fill": P_num("how much of the frame the target fills: 0.3 = lots of space, 0.6 = "
+                        "comfortable, 1.0 = edge to edge, 1.5+ = close-up on a detail",
+                        0.6, 0.05, 3.0),
+      })
+def t_frame_camera(a, st):
+    cam, target = a["camera"], a["target"]
+    el = 89.0 if a["direction"] == "above" else a["elevation_degrees"]
+    d = _frame(cam, target, _AZIMUTH[a["direction"]], el, a["fill"])
+    return (f"'{cam.name}' ({cam.data.lens:g} mm) frames '{target.name}' from the "
+            f"{a['direction'].replace('_', '-')}, {d:.1f} m away"), cam
+
+
+_CLOSEUP_WORDS = ("close", "detail", "macro")
+
+
+@tool("arrange_cameras", "rendering", "camera",
+      "Spread ALL cameras in the scene evenly around an object, each at the distance that "
+      "suits its lens, all aimed at it. Cameras named close-up/detail/macro go in tighter.",
+      params={
+          "target": P_obj("object the cameras surround"),
+          "elevation_degrees": P_num("height angle above the target", 20.0, -30.0, 80.0),
+          "fill": P_num("how much of each frame the target fills (0.6 = comfortable)",
+                        0.6, 0.05, 3.0),
+      })
+def t_arrange_cameras(a, st):
+    target = a["target"]
+    cams = sorted((o for o in _scene().objects if o.type == 'CAMERA'),
+                  key=lambda o: (o.data.lens, o.name))
+    if not cams:
+        raise ToolError("There are no cameras in the scene to arrange")
+    report = []
+    for i, cam in enumerate(cams):
+        az = -45.0 + i * 360.0 / len(cams)
+        fill, el = a["fill"], a["elevation_degrees"]
+        if any(w in cam.name.lower() for w in _CLOSEUP_WORDS):
+            fill, el = max(fill * 2.2, 1.3), el * 0.5
+        d = _frame(cam, target, az, el, fill)
+        report.append(f"{cam.name} {cam.data.lens:g}mm {_side_name(az)} {d:.1f}m")
+    return f"Arranged {len(cams)} cameras around '{target.name}': " + "; ".join(report), target
+
+
+_MOODS = {"soft": (0.6, 0.6), "neutral": (0.35, 0.8), "dramatic": (0.12, 1.2)}
+
+
+@tool("light_around", "rendering", "lighting",
+      "Arrange key, fill and rim lights around an object relative to the camera, aimed at "
+      "it. Reuses lights already in the scene and adds area lights if fewer than three.",
+      params={
+          "target": P_obj("object to light"),
+          "camera": P_obj("camera to light for (empty = the active camera)", optional=True),
+          "mood": P_choice("lighting style", {
+              "soft": "Even, gentle light with soft shadows: products, friendly scenes.",
+              "neutral": "Balanced studio look: clear shape, moderate shadows.",
+              "dramatic": "High contrast, deep shadows, strong rim: moody, cinematic.",
+          }, "neutral"),
+          "reuse_existing": P_bool("move lights already in the scene instead of adding new "
+                                   "ones", True),
+      })
+def t_light_around(a, st):
+    target = a["target"]
+    center, radius = _bounding_sphere(target)
+    cam = a["camera"] or _scene().camera
+    if cam is not None:
+        v = cam.matrix_world.translation - center
+        az_cam = math.degrees(math.atan2(v.x, -v.y))
+    else:
+        az_cam = 0.0
+    fill_ratio, rim_ratio = _MOODS[a["mood"]]
+    dist = max(radius * 3.5, 1.5)
+    roles = [("Key", az_cam - 45, 40, 1.0), ("Fill", az_cam + 60, 15, fill_ratio),
+             ("Rim", az_cam + 180, 50, rim_ratio)]
+    lights = sorted((o for o in _scene().objects if o.type == 'LIGHT'), key=lambda o: o.name) \
+        if a["reuse_existing"] else []
+    used, made = [], 0
+    for idx, (role, az, el, mult) in enumerate(roles):
+        if idx < len(lights):
+            light = lights[idx]
+        else:
+            data = bpy.data.lights.new(f"{target.name} {role} Light", 'AREA')
+            light = bpy.data.objects.new(f"{target.name} {role} Light", data)
+            _link(light)
+            made += 1
+        _place_and_aim(light, center + _dir_vector(az, el) * dist, center)
+        if light.data.type == 'SUN':
+            light.data.energy = 4.0 * mult
+        else:
+            light.data.energy = 35.0 * dist * dist * mult
+        if light.data.type == 'AREA':
+            light.data.size = max(radius, 0.5)
+        used.append(f"{light.name} = {role.lower()}")
+    _view_layer().update()
+    extra = len(lights) - 3
+    note = f"; {extra} other light(s) left as they were" if extra > 0 else ""
+    added = f", added {made}" if made else ""
+    return (f"{a['mood'].title()} lighting on '{target.name}' ({', '.join(used)}{added}"
+            f"{note})"), target
 
 
 @tool("render_settings", "rendering", "settings",
@@ -1411,6 +1637,186 @@ def t_export(a, st):
 
 
 # =============================================================================
+# 10b. Tools — WHOLE OBJECTS FROM PARTS
+# =============================================================================
+
+PART_MIRRORS = {"none": "Only this part.",
+                "left_right": "This part plus a mirrored copy on the other left/right side.",
+                "front_back": "This part plus a mirrored copy on the other front/back side.",
+                "four_corners": "Four copies, one per corner (describe the front-left one)."}
+
+PARTS_GUIDE = """Rules for the parts list:
+- 3 to 20 simple parts, main/biggest part FIRST. Use real-world sizes in meters.
+- dimensions = [width left-right (X), length front-back (Y), height (Z)] AFTER rotation.
+- Cylinders and cones stand upright. rotation_degrees [0, 90, 0] lays one along X (wheels, \\
+axles); [90, 0, 0] lays it along Y.
+- attach_to = the name of an EARLIER part ("" only for the first part). anchor = where it sits \\
+on that part: on_top_of, under, in_front_of, behind, left_of, right_of, centered_on or a corner.
+- Corner parts (wheels, legs): inset_front_back / inset_left_right move them inward in meters.
+- offset = small final nudge [x, y, z]; negative values push parts into each other so they \\
+overlap instead of touching only at an edge.
+- For symmetric parts describe ONE and set mirror: four_corners for 4 wheels or legs (describe \\
+the front-left one), left_right for pairs (describe the left one).
+- color = [r, g, b] 0-1 and a finish for every part."""
+
+
+def _coerce_parts(raw, notes):
+    if not isinstance(raw, list) or not raw:
+        raise ValueError
+    out, seen = [], set()
+    nums = lambda v, d: [float(x) for x in v][:3] if isinstance(v, list) and len(v) >= 3 else d
+    for i, item in enumerate(raw[:30]):
+        if not isinstance(item, dict):
+            notes.append(f"part {i + 1} ignored (not an object)")
+            continue
+        name = str(item.get("name") or f"Part {i + 1}").strip() or f"Part {i + 1}"
+        base, n = name, 2
+        while name.lower() in seen:
+            name, n = f"{base} {n}", n + 1
+        seen.add(name.lower())
+        dims = [min(1000.0, max(0.0, x)) for x in nums(item.get("dimensions"), [1, 1, 1])]
+        color = nums(item.get("color"), [0.8, 0.8, 0.8])
+        if max(color) > 1.0:
+            color = [x / 255.0 for x in color]
+        part = {
+            "name": name,
+            "shape": item.get("shape") if item.get("shape") in SHAPES else "cube",
+            "dimensions": dims,
+            "rotation_degrees": nums(item.get("rotation_degrees"), [0, 0, 0]),
+            "attach_to": str(item.get("attach_to") or "").strip(),
+            "anchor": item.get("anchor") if item.get("anchor") in ANCHORS else "on_top_of",
+            "inset_front_back": float(item.get("inset_front_back") or 0.0),
+            "inset_left_right": float(item.get("inset_left_right") or 0.0),
+            "offset": nums(item.get("offset"), [0, 0, 0]),
+            "mirror": item.get("mirror") if item.get("mirror") in PART_MIRRORS else "none",
+            "color": [min(1.0, max(0.0, x)) for x in color],
+            "finish": item.get("finish") if item.get("finish") in FINISHES else "matte",
+        }
+        if max(part["dimensions"]) <= 0:
+            notes.append(f"part '{name}' had no size; using 1 m")
+            part["dimensions"] = [1.0, 1.0, 1.0]
+        out.append(part)
+    if not out:
+        raise ValueError
+    return out
+
+
+_SWAPS = {0: (("left", "right"), ("right", "left")),
+          1: (("front", "rear"), ("rear", "front"), ("back", "front"))}
+
+
+def _mirrored_name(name, axis):
+    words = name.split(" ")
+    for i, w in enumerate(words):
+        for a_, b_ in _SWAPS[axis]:
+            if w.lower() == a_:
+                words[i] = b_.title() if w[:1].isupper() else b_
+                return " ".join(words)
+    return name + (".R" if axis == 0 else ".B")
+
+
+def _group_bbox(objs):
+    boxes = [_world_bbox(o) for o in objs]
+    lo = Vector((min(b[0].x for b in boxes), min(b[0].y for b in boxes), min(b[0].z for b in boxes)))
+    hi = Vector((max(b[1].x for b in boxes), max(b[1].y for b in boxes), max(b[1].z for b in boxes)))
+    return lo, hi
+
+
+@tool("build_assembly", "modeling", "assembly",
+      "Build a whole object (car, table, chair, house, robot...) from a list of simple parts in "
+      "one step: real sizes, parts attached to each other, symmetric parts mirrored, all "
+      "grouped under one parent and placed on the ground or relative to another object.",
+      params={
+          "name": P_str("name for the whole object", "Assembly"),
+          "parts": P_parts("the object's parts"),
+          "anchor": P_choice("where the finished object goes", ANCHORS, "on_ground"),
+          "reference": P_obj("existing object to place it relative to (empty = on the ground)",
+                             optional=True),
+          "gap": P_num("space between the object and the reference in meters", 0.0,
+                       -100.0, 100.0),
+      }, creates=True)
+def t_build_assembly(a, st):
+    parts = a["parts"]
+    if not parts:
+        raise ToolError("The parts list is empty")
+    name = a["name"].strip() or "Assembly"
+    sub = {"last": None, "created": {}}
+    by_name, built, notes = {}, [], []
+    for i, p in enumerate(parts):
+        try:
+            _, obj = t_add_primitive({"shape": p["shape"], "name": p["name"], "size": 1.0,
+                                      "location": [0, 0, 0]}, sub)
+            if any(p["rotation_degrees"]):
+                t_rotate({"object": obj, "rotation_degrees": p["rotation_degrees"],
+                          "relative": False}, sub)
+            lo, hi = _world_bbox(obj)
+            dims = [0.0 if (hi - lo)[j] < 1e-6 else p["dimensions"][j] for j in range(3)]
+            if any(dims):
+                t_set_dimensions({"object": obj, "dimensions": dims,
+                                  "keep_proportions": False}, sub)
+            ref, anchor = None, p["anchor"]
+            if p["attach_to"]:
+                ref = by_name.get(p["attach_to"].lower())
+                if ref is None:
+                    ref = bpy.data.objects.get(p["attach_to"])
+                if ref is None:
+                    notes.append(f"{p['name']}: '{p['attach_to']}' unknown, attached to "
+                                 f"{built[0].name if built else 'the ground'}")
+            if ref is None and built and anchor != "on_ground":
+                ref = built[0]
+            if ref is None:
+                anchor = "on_ground"
+            t_place_relative({"object": obj, "reference": ref, "anchor": anchor,
+                              "vertical": "centered", "gap": 0.0,
+                              "inset_front_back": p["inset_front_back"],
+                              "inset_left_right": p["inset_left_right"],
+                              "offset": p["offset"]}, sub)
+            t_set_material({"object": obj, "color": p["color"], "finish": p["finish"]}, sub)
+            group = [obj]
+            mref = ref if ref is not None else (built[0] if built else None)
+            axes = {"left_right": ["left_right"], "front_back": ["front_back"],
+                    "four_corners": ["left_right", "front_back"]}.get(p["mirror"], [])
+            for axis in axes:
+                ax = 0 if axis == "left_right" else 1
+                for src in list(group):
+                    _, cp = t_duplicate({"object": src, "name": _mirrored_name(src.name, ax),
+                                         "mirror": axis, "reference": mref, "linked": False,
+                                         "offset": [0, 0, 0]}, sub)
+                    group.append(cp)
+            for o in group:
+                by_name[o.name.lower()] = o
+            by_name.setdefault(p["name"].lower(), obj)
+            built.extend(group)
+        except ToolError as e:
+            raise ToolError(f"Part '{p['name']}': {e}")
+
+    root = bpy.data.objects.new(name, None)
+    root.empty_display_type = 'PLAIN_AXES'
+    _link(root)
+    _view_layer().update()
+    for o in built:
+        mw = o.matrix_world.copy()
+        o.parent = root
+        o.matrix_world = mw
+    ref = a["reference"]
+    anchor = a["anchor"] if ref is not None else "on_ground"
+    lo, hi = _group_bbox(built)
+    root.location += _place_delta(lo, hi, anchor,
+                                  _hierarchy_bbox(ref) if ref is not None else None,
+                                  "same_floor", a["gap"])
+    _view_layer().update()
+    _select_only(root)
+    lo, hi = _group_bbox(built)
+    size = tuple(round(x, 2) for x in (hi - lo))
+    where = "on the ground" if ref is None else f"{anchor.replace('_', ' ')} '{ref.name}'"
+    msg = (f"Built '{root.name}' from {len(built)} parts ({size[0]} x {size[1]} x {size[2]} m), "
+           f"{where}")
+    if notes:
+        msg += " — " + "; ".join(notes)
+    return msg, root
+
+
+# =============================================================================
 # 11. Networking (background thread only — never touches bpy)
 # =============================================================================
 
@@ -1489,6 +1895,91 @@ def ollama_json(cfg, system, user, schema):
         return json.loads(content)
     except ValueError:
         raise ServiceError(f"The local model returned something that isn't JSON: {content[:200]}")
+
+
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+def _strict_schema(schema):
+    """Strict JSON-schema mode wants every object closed (additionalProperties: false)."""
+    if isinstance(schema, dict):
+        out = {k: _strict_schema(v) for k, v in schema.items()}
+        if out.get("type") == "object":
+            out["additionalProperties"] = False
+        return out
+    if isinstance(schema, list):
+        return [_strict_schema(v) for v in schema]
+    return schema
+
+
+def openrouter_json(cfg, system, user, schema, usage=None):
+    """One structured-output call to a cloud planner model on OpenRouter."""
+    if not cfg["planner_key"]:
+        raise ServiceError("The planner is set to OpenRouter but there's no OpenRouter key. "
+                           "Paste one in the add-on preferences (an sk-or- key used for Jev "
+                           "works too).")
+    body = {
+        "model": cfg["planner_model"],
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": 0,
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "v12_plan", "strict": True, "schema": _strict_schema(schema)}},
+        "provider": {"require_parameters": True},
+        "usage": {"include": True},
+    }
+    if cfg["no_think"]:
+        body["reasoning"] = {"enabled": False}
+    headers = {"Authorization": f"Bearer {cfg['planner_key']}", "X-Title": "V12 Assistant"}
+
+    def post():
+        return _http_json("POST", OPENROUTER_CHAT_URL, body, headers=headers,
+                          timeout=cfg["llm_timeout"])
+    try:
+        try:
+            r = post()
+        except _HTTPFail as e:
+            if e.code != 400:
+                raise
+            # Some providers reject strict schemas or the reasoning switch: relax and retry once.
+            body["response_format"]["json_schema"]["strict"] = False
+            body.pop("reasoning", None)
+            r = post()
+    except _HTTPFail as e:
+        if e.code in (401, 403):
+            raise ServiceError(f"OpenRouter rejected the planner key (HTTP {e.code}).")
+        if e.code == 402:
+            raise ServiceError("OpenRouter says the account is out of credit (HTTP 402).")
+        if e.code == 404:
+            raise ServiceError(f"OpenRouter has no provider for '{cfg['planner_model']}' that "
+                               f"supports structured output (HTTP 404): {e.detail[:200]}")
+        if e.code == 429:
+            raise ServiceError("OpenRouter rate limit reached — wait a moment and try again.")
+        raise ServiceError(f"OpenRouter planner error {e.code}: {e.detail[:300]}")
+    except _ConnFail as e:
+        raise ServiceError(f"Can't reach OpenRouter ({e}).")
+    if usage is not None:
+        u = r.get("usage") or {}
+        usage["llm_cost"] = usage.get("llm_cost", 0.0) + float(u.get("cost") or 0.0)
+    try:
+        content = (r["choices"][0]["message"].get("content") or "").strip()
+    except (KeyError, IndexError, TypeError):
+        raise ServiceError(f"Unexpected OpenRouter response: {str(r)[:200]}")
+    if content.startswith("```"):
+        content = content.strip("`").split("\n", 1)[-1]
+    try:
+        return json.loads(content)
+    except ValueError:
+        raise ServiceError(f"The planner model returned something that isn't JSON: "
+                           f"{content[:200]}")
+
+
+def llm_json(cfg, system, user, schema, usage=None):
+    """The planner ("System Two"): local Ollama model or a cloud model on OpenRouter."""
+    if usage is not None:
+        usage["llm_calls"] = usage.get("llm_calls", 0) + 1
+    if cfg.get("planner") == "OPENROUTER":
+        return openrouter_json(cfg, system, user, schema, usage)
+    return ollama_json(cfg, system, user, schema)
 
 
 def jev_ask(cfg, state, questions, usage):
@@ -1594,28 +2085,31 @@ class StepBlocked(Exception):
 
 
 def _capabilities_text():
-    return "\n".join(f"- {k}: {v}" for k, v in SUBSYSTEMS.items())
+    """Plain-language list of every action, so steps are split along real tool boundaries.
+    Only descriptions are shown; Jev still does all routing."""
+    return "\n".join(f"- {t['description']}" for t in TOOLS.values())
 
 
 DECOMPOSE_SYSTEM = """You are the planning layer of a Blender assistant. Split the user's request \
-into an ordered list of small, concrete steps.
+into an ordered list of steps. Each step must be exactly ONE of the actions listed at the end.
 Rules:
-- One action per step, on one object (e.g. "Add a cube named Crate", "Bevel the edges of Crate", \
-"Give Crate a brushed metal material").
-- Keep the user's values (sizes, colors, frame numbers) in the step text.
-- Give new objects a name in the step that creates them, and use that name in later steps.
-- Do not write code. Do not name tools or Blender operators.
+- One action per step. Never combine creating, resizing, positioning or coloring in one step: \
+"Add a cube named Crate" and "Give Crate a glossy metal material" are two steps.
+- To make a whole object (car, table, chair, house, robot...), use ONE step: "Build a red car \
+from parts on top of Crate". Do not split it into separate shapes.
+- To position or aim several existing cameras around something, use ONE step: "Arrange all \
+cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
+lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
+the <side>".
+- Name each new object in the step that creates it ("Add a camera named Wide Camera with a 24 \
+mm lens") and use that exact name later.
+- Keep the user's values (sizes, colors, lens lengths, frame numbers) in the step text.
+- Position things relative to other objects ("Place Lamp on top of Desk"), never with \
+coordinates.
+- Do not write code. Do not name tools.
 - Never add steps the user did not ask for (no extra lights, cameras, renders or deletions).
-- If the request is a single action, return exactly one step.
-- Give sizes as real-world dimensions in meters ("Set Car Body to 1.8 x 4.7 x 1.4 m: width, \
-length, height").
-- Position parts relative to each other, not with coordinates ("Place Front Left Wheel at the \
-front-left corner of Car Body", "Place Lamp on top of Desk").
-- For symmetric parts, make one, then mirrored copies ("Make a mirrored copy of Front Left \
-Wheel on the right side of Car Body, named Front Right Wheel").
-- Directions: front = -Y, back = +Y, left = -X, right = +X, up = +Z. Long objects such as \
-vehicles run front-to-back along Y.
-The assistant can work in these areas:
+- Directions: front = -Y, back = +Y, left = -X, right = +X, up = +Z.
+Available actions (each step must match one):
 """
 
 FILL_SYSTEM = """You fill in the arguments for ONE Blender tool call. Reply only with JSON that \
@@ -1645,6 +2139,25 @@ def _schema_for(spec):
     if k in ("vector", "color"):
         return {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
                 "description": d}
+    if k == "parts":
+        vec = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+        return {"type": "array", "minItems": 1, "maxItems": 30, "description": d, "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "shape": {"type": "string", "enum": list(SHAPES)},
+                "dimensions": vec, "rotation_degrees": vec,
+                "attach_to": {"type": "string"},
+                "anchor": {"type": "string", "enum": list(ANCHORS)},
+                "inset_front_back": {"type": "number"}, "inset_left_right": {"type": "number"},
+                "offset": vec,
+                "mirror": {"type": "string", "enum": list(PART_MIRRORS)},
+                "color": vec,
+                "finish": {"type": "string", "enum": list(FINISHES)},
+            },
+            "required": ["name", "shape", "dimensions", "rotation_degrees", "attach_to",
+                         "anchor", "inset_front_back", "inset_left_right", "offset", "mirror",
+                         "color", "finish"]}}
     raise ValueError(k)
 
 
@@ -1655,6 +2168,8 @@ def _param_doc(name, spec):
         extra = f", range {spec['min']:g}..{spec['max']:g}"
     if k == "object":
         extra = ", optional" if spec["optional"] else ", required"
+    if k == "parts":
+        return f"- {name} (list of parts): {spec['desc']}\n{PARTS_GUIDE}"
     return f"- {name} ({k}{extra}, default {json.dumps(spec['default'])}): {spec['desc']}"
 
 
@@ -1689,6 +2204,8 @@ def coerce_args(tool_def, raw):
             elif k == "choice":
                 if v not in spec["options"]:
                     raise ValueError
+            elif k == "parts":
+                v = _coerce_parts(v, notes)
         except (TypeError, ValueError):
             notes.append(f"{name}: invalid value, using default")
             v = d
@@ -1708,17 +2225,25 @@ def scene_snapshot():
             "render_engine": sc.render.engine}
 
 
+def _tools_in(subsystem, category=None):
+    return {n: t["description"] for n, t in TOOLS.items()
+            if t["subsystem"] == subsystem and (category is None or t["category"] == category)}
+
+
 def jev_route(cfg, prompt, instr, scene, usage):
-    """Three-tier routing. Returns (tool_name, min_confidence, route_lines)."""
+    """Three-tier routing. Returns (tool_name, min_confidence, route_lines).
+
+    If Jev is torn between two areas or categories (both plausible, together likely), it
+    chooses directly among the concrete tools of both instead of blocking the step.
+    """
     state = {"user_request": prompt, "this_step": instr,
              "scene_objects": [f"{o['name']} ({o['type']})" for o in scene["objects"]][:40]}
     route, confs = [], []
 
     def ask(label, instructions, options):
-        if len(options) == 1:
-            only = next(iter(options))
-            route.append(f"{label}: {only} (only option)")
-            return only
+        """Returns (choice, None) when confident, or (None, top-two options) when split."""
+        # Always ask, even with a single option: "unsupported" must stay on the table, or a
+        # step like "move the camera" gets forced onto the only camera tool ("add camera").
         crit = dict(options)
         crit["unsupported"] = UNSUPPORTED
         ans = jev_ask(cfg, state, {"q": {"type": "choice", "instructions": instructions,
@@ -1727,35 +2252,101 @@ def jev_route(cfg, prompt, instr, scene, usage):
         route.append(f"{label}: {choice} {conf:.0%}  [{_fmt_top(top)}]")
         if choice == "unsupported" or choice not in options:
             raise StepBlocked(f"No tool covers this step yet ({label}: {_fmt_top(top)})")
-        if conf < cfg["reject"]:
-            raise StepBlocked(f"Too unclear to route ({label}: {_fmt_top(top)}). "
-                              "Rephrase this step more specifically.")
-        confs.append(conf)
-        return choice
+        if conf >= cfg["reject"]:
+            confs.append(conf)
+            return choice, None
+        pair = [k for k, _ in top[:2] if k in options]
+        if len(pair) == 2 and sum(pv for _, pv in top[:2]) >= 0.85:
+            return None, pair
+        raise StepBlocked(f"Too unclear to route ({label}: {_fmt_top(top)}). "
+                          "Rephrase this step more specifically.")
 
-    sub = ask("subsystem", "Which area of Blender handles this step of the request?", SUBSYSTEMS)
-    cat = ask("category", f"Within {sub}, which kind of operation is this step?",
-              CATEGORIES[sub])
-    tools = {n: t["description"] for n, t in TOOLS.items()
-             if t["subsystem"] == sub and t["category"] == cat}
-    tname = ask("tool", "Which tool performs exactly this step?", tools)
-    return tname, (min(confs) if confs else 1.0), route
+    def flat(pair_label, tools):
+        tname, _ = ask(f"tool across {pair_label}", "Which tool performs exactly this step?",
+                       tools)
+        if tname is None:
+            raise StepBlocked(f"Too unclear to route even among the tools of {pair_label}. "
+                              "Rephrase this step more specifically.")
+        return tname
+
+    sub, pair = ask("subsystem", "Which area of Blender handles this step of the request?",
+                    SUBSYSTEMS)
+    if pair:
+        tools = {**_tools_in(pair[0]), **_tools_in(pair[1])}
+        return flat(" + ".join(pair), tools), min(confs) if confs else 1.0, route
+    cat, pair = ask("category", f"Within {sub}, which kind of operation is this step?",
+                    CATEGORIES[sub])
+    if pair:
+        tools = {**_tools_in(sub, pair[0]), **_tools_in(sub, pair[1])}
+        return flat(" + ".join(pair), tools), min(confs), route
+    tname, pair = ask("tool", "Which tool performs exactly this step?", _tools_in(sub, cat))
+    if pair:
+        raise StepBlocked(f"Unsure between {pair[0]} and {pair[1]} for this step. "
+                          "Rephrase it more specifically.")
+    return tname, min(confs), route
+
+
+def check_steps(cfg, prompt, steps, usage):
+    """Returns (indexes of steps that combine actions, P(steps cover the whole request))."""
+    qs = {f"multi_{i}": {"type": "noul", "instructions":
+                         f"Does step {i + 1} ('{st}') ask for more than one separate action, "
+                         "such as creating something AND also resizing, moving, coloring or "
+                         "aiming it? Building a whole object from parts, or arranging a group "
+                         "of cameras or lights, counts as ONE action."}
+          for i, st in enumerate(steps)}
+    qs["coverage"] = {"type": "noul", "instructions":
+                      "Do these steps together do everything the request asks for, without "
+                      "leaving any part of it out?"}
+    state = {"request": prompt, "steps": [f"{i + 1}. {x}" for i, x in enumerate(steps)]}
+    answers, items = {}, list(qs.items())
+    for k in range(0, len(items), 8):  # keep each request small
+        answers.update(jev_ask(cfg, state, dict(items[k:k + 8]), usage))
+    multi = [i for i in range(len(steps))
+             if float(answers.get(f"multi_{i}", {}).get("noul", 0.0)) >= 0.6]
+    covered = float(answers.get("coverage", {}).get("noul", 1.0))
+    return multi, covered
 
 
 def build_plan(cfg, prompt, scene, report):
-    usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0}
+    usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0, "llm_cost": 0.0}
     t0 = time.time()
 
-    report("Local model: splitting request into steps…")
-    usage["llm_calls"] += 1
-    dec = ollama_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
+    report("Planner: splitting request into steps…")
+    dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
                       f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}",
                       {"type": "object", "properties": {"steps": {
                           "type": "array", "items": {"type": "string"},
-                          "minItems": 1, "maxItems": 12}}, "required": ["steps"]})
+                          "minItems": 1, "maxItems": 12}}, "required": ["steps"]}, usage)
     steps = [str(s).strip() for s in (dec.get("steps") or []) if str(s).strip()][:12]
     if not steps:
         raise ServiceError("The local model returned no steps — try rephrasing.")
+
+    # Jev checks the split: combined actions, and anything from the request left out.
+    report("Jev: checking the steps…")
+    multi, covered = check_steps(cfg, prompt, steps, usage)
+    usage["checks"] = f"combined: {[i + 1 for i in multi] or 'none'}, coverage {covered:.0%}"
+    if multi or covered < 0.5:
+        problems = []
+        if multi:
+            problems.append("These steps combine several actions and must each be split into "
+                            "one action per step: " + "; ".join(f"step {i + 1} ('{steps[i]}')"
+                                                                for i in multi))
+        if covered < 0.5:
+            problems.append("The steps leave out part of the request. Add steps for everything "
+                            "the request asks for.")
+        report("Planner: fixing the steps…")
+        dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
+                          f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}\n\n"
+                          "Your previous steps:\n" +
+                          "\n".join(f"{i + 1}. {x}" for i, x in enumerate(steps)) +
+                          "\n\nProblems to fix:\n- " + "\n- ".join(problems),
+                          {"type": "object", "properties": {"steps": {
+                              "type": "array", "items": {"type": "string"},
+                              "minItems": 1, "maxItems": 12}}, "required": ["steps"]}, usage)
+        fixed = [str(x).strip() for x in (dec.get("steps") or []) if str(x).strip()][:12]
+        if fixed:
+            steps = fixed
+            usage["checks"] += " -> replanned"
 
     known = {o["name"].lower() for o in scene["objects"]}
     plan = []
@@ -1774,8 +2365,7 @@ def build_plan(cfg, prompt, scene, report):
             llm_params = {k: s for k, s in tdef["params"].items() if s["kind"] != "choice"}
             raw = {}
             if llm_params:
-                report(f"Local model: arguments for step {i + 1}…")
-                usage["llm_calls"] += 1
+                report(f"Planner: arguments for step {i + 1}…")
                 earlier = [f"{j + 1}. {p['instruction']} -> {p['tool'] or 'blocked'} "
                            f"{json.dumps(p['args'])}" for j, p in enumerate(plan[:-1])]
                 user = (f"Tool: {tname} — {tdef['description']}\nArguments:\n" +
@@ -1786,7 +2376,7 @@ def build_plan(cfg, prompt, scene, report):
                 schema = {"type": "object",
                           "properties": {k: _schema_for(s) for k, s in llm_params.items()},
                           "required": list(llm_params)}
-                raw = ollama_json(cfg, FILL_SYSTEM, user, schema)
+                raw = llm_json(cfg, FILL_SYSTEM, user, schema, usage)
 
             # Discrete options: Jev, all in one batched request
             choice_params = {k: s for k, s in tdef["params"].items() if s["kind"] == "choice"}
@@ -1849,6 +2439,18 @@ def build_plan(cfg, prompt, scene, report):
 
 def test_connections(cfg, report):
     lines = []
+    if cfg.get("planner") == "OPENROUTER":
+        report("Checking the OpenRouter planner…")
+        try:
+            u = {"llm_calls": 0}
+            r = openrouter_json(cfg, "Reply with JSON.", "Is a cube a 3D shape?",
+                                {"type": "object", "properties": {"answer": {"type": "boolean"}},
+                                 "required": ["answer"]}, u)
+            lines.append(("OK", f"Planner: OpenRouter {cfg['planner_model']} answered "
+                                f"{r.get('answer')} (≈${u.get('llm_cost', 0):.5f})"))
+        except ServiceError as e:
+            lines.append(("ERROR", str(e)))
+        return _check_jev(cfg, report, lines)
     report("Checking Ollama…")
     try:
         ver = _http_json("GET", cfg["ollama_url"] + "/api/version", timeout=5).get("version", "?")
@@ -1864,6 +2466,10 @@ def test_connections(cfg, report):
     except (_ConnFail, _HTTPFail) as e:
         lines.append(("ERROR", f"Can't reach Ollama at {cfg['ollama_url']} ({e}). "
                                "Start Ollama from the Start menu."))
+    return _check_jev(cfg, report, lines)
+
+
+def _check_jev(cfg, report, lines):
     report("Checking Jev…")
     try:
         usage = {"jev_calls": 0, "jev_tokens": 0}
@@ -1968,6 +2574,19 @@ def log(line):
 class V12Preferences(bpy.types.AddonPreferences):
     bl_idname = __name__
 
+    planner: bpy.props.EnumProperty(
+        name="Planner runs on",
+        items=[("OLLAMA", "This computer (Ollama)", "Free, private, limited by your GPU"),
+               ("OPENROUTER", "OpenRouter (cloud)", "Stronger models for fractions of a cent "
+                                                    "per request, using your OpenRouter key")],
+        default="OLLAMA")
+    planner_or_model: bpy.props.StringProperty(
+        name="Cloud model", default="qwen/qwen3.8-27b",
+        description="OpenRouter model id. It must support structured outputs")
+    planner_or_key: bpy.props.StringProperty(
+        name="OpenRouter key (optional)", subtype='PASSWORD', default="",
+        description="Leave empty to reuse the Jev key when it is an OpenRouter key (sk-or-...)")
+
     ollama_url: bpy.props.StringProperty(name="Ollama URL", default="http://127.0.0.1:11434")
     ollama_model: bpy.props.StringProperty(
         name="Local model", default="qwen3.5:9b",
@@ -2012,9 +2631,14 @@ class V12Preferences(bpy.types.AddonPreferences):
     def draw(self, context):
         col = self.layout.column()
         box = col.box()
-        box.label(text="Local model (Ollama) — plans steps, fills numbers", icon='CONSOLE')
-        for p in ("ollama_url", "ollama_model", "keep_alive", "no_think", "llm_timeout"):
-            box.prop(self, p)
+        box.label(text="Planner — splits requests into steps, fills numbers", icon='CONSOLE')
+        box.prop(self, "planner")
+        if self.planner == "OPENROUTER":
+            for p in ("planner_or_model", "planner_or_key", "no_think", "llm_timeout"):
+                box.prop(self, p)
+        else:
+            for p in ("ollama_url", "ollama_model", "keep_alive", "no_think", "llm_timeout"):
+                box.prop(self, p)
         box = col.box()
         box.label(text="Jev — routes, picks options, gates", icon='CHECKMARK')
         for p in ("jev_provider", "jev_api_key", "jev_model_override", "jev_url_override"):
@@ -2037,6 +2661,9 @@ class _Defaults:
     keep_alive = "5m"
     no_think = True
     llm_timeout = 180
+    planner = "OLLAMA"
+    planner_or_model = "qwen/qwen3.8-27b"
+    planner_or_key = ""
     jev_provider = "AUTO"
     jev_api_key = ""
     jev_model_override = ""
@@ -2081,7 +2708,11 @@ def cfg_from_prefs():
     prov, jurl, jmodel = resolve_jev(p.jev_provider, key, p.jev_model_override,
                                      p.jev_url_override)
     overridden = bool(p.jev_url_override.strip())
+    planner_key = p.planner_or_key.strip() or (key if key.startswith("sk-or-") else "") or \
+        os.environ.get("OPENROUTER_API_KEY", "").strip()
     return {
+        "planner": p.planner, "planner_model": p.planner_or_model.strip() or "qwen/qwen3.8-27b",
+        "planner_key": planner_key,
         "ollama_url": p.ollama_url.rstrip("/"), "ollama_model": p.ollama_model.strip(),
         "keep_alive": p.keep_alive.strip() or "5m", "no_think": p.no_think,
         "llm_timeout": p.llm_timeout,
@@ -2199,8 +2830,12 @@ def _on_plan_done(result):
             f"{item.args_json} :: {item.route} :: {item.reason}")
     u = result["usage"]
     cost = u.get("jev_cost", 0.0)
+    if u.get("checks"):
+        log(f"CHECKS {u['checks']}")
     summary = (f"{u['jev_calls']} Jev calls, {u['jev_tokens']:,} tokens (≈${cost:.5f}), "
-               f"{u['llm_calls']} local-model calls, {u['seconds']} s")
+               f"{u['llm_calls']} planner calls"
+               f"{' (≈$%.4f)' % u['llm_cost'] if u.get('llm_cost') else ' (local)'}, "
+               f"{u['seconds']} s")
     log(f"PLAN {summary}")
     all_ready = len(st.steps) > 0 and all(s.status == "ready" for s in st.steps)
     if all_ready and cfg["autorun"]:
@@ -2258,7 +2893,8 @@ class V12_OT_plan(bpy.types.Operator):
             self.report({'WARNING'}, "Type a request first")
             return {'CANCELLED'}
         cfg = cfg_from_prefs()
-        log(f"REQUEST {prompt!r} (model {cfg['ollama_model']}, Jev {cfg['jev_model']})")
+        planner = cfg["planner_model"] if cfg["planner"] == "OPENROUTER" else cfg["ollama_model"]
+        log(f"REQUEST {prompt!r} (planner {planner}, Jev {cfg['jev_model']})")
         st.steps.clear()
         st.status = "Starting…"
         _start_job(build_plan, (cfg, prompt, scene_snapshot()), _on_plan_done)
