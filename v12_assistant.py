@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 8, 3),
+    "version": (0, 8, 4),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -3474,7 +3474,9 @@ from parts on top of Crate". Do not split it into separate shapes.
 - To use a READY-MADE model (the user says "find", "download", "get a free model", or wants a \
 realistic object), use ONE step: "Find a free model of a red sports car named Red Car, about \
 4.5 m long". Building from parts is for simple stylised objects.
-- To rig something with wheels, use ONE step: "Rig Red Car as a vehicle".
+- To rig something with wheels, use ONE step: "Rig Red Car as a vehicle". "Get a model of a \
+car and rig it" is TWO steps: "Find a free model of a car named Car" and "Rig Car as a vehicle".
+- Every action in the request needs its own step. Do not stop after the first one.
 - To position or aim several existing cameras around something, use ONE step: "Arrange all \
 cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
 lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
@@ -3664,8 +3666,23 @@ def jev_route(cfg, prompt, instr, scene, usage):
     return tname, min(confs), route
 
 
-def check_steps(cfg, prompt, steps, usage):
-    """Returns (indexes of steps that combine actions, P(steps cover the whole request))."""
+_PART_SPLIT = re.compile(r"\s*(?:[;.!?]+\s+|,\s*(?:and\s+|then\s+)?|\s+and\s+then\s+|"
+                         r"\s+then\s+|\s+and\s+(?:also\s+)?)", re.IGNORECASE)
+
+
+def request_parts(prompt):
+    """The request cut at 'and', 'then', commas and full stops: 'Get a model of a car and rig
+    it' -> ['Get a model of a car', 'rig it']. Cuts can fall inside a description ('red and
+    blue'); Jev decides which parts are separate actions, so those are harmless."""
+    parts = [" ".join(x.split()).strip(" ,.;") for x in _PART_SPLIT.split(prompt or "")]
+    parts = [x for x in parts if len(x) > 1]
+    return parts[:8] if len(parts) > 1 else []
+
+
+def check_steps(cfg, prompt, steps, usage, parts=None):
+    """Returns (indexes of steps that combine actions, P(steps cover the whole request),
+    parts of the request that are separate actions no step carries out)."""
+    parts = request_parts(prompt) if parts is None else parts
     qs = {f"multi_{i}": {"type": "noul", "instructions":
                          f"Does step {i + 1} ('{st}') ask for more than one separate action, "
                          "such as creating something AND also resizing, moving, coloring or "
@@ -3675,14 +3692,30 @@ def check_steps(cfg, prompt, steps, usage):
     qs["coverage"] = {"type": "noul", "instructions":
                       "Do these steps together do everything the request asks for, without "
                       "leaving any part of it out?"}
+    for j, part in enumerate(parts):
+        qs[f"done_{j}"] = {"type": "noul", "instructions":
+                           f"The request contains the words '{part}'. Does one of the steps "
+                           "actually carry this out? Finding or creating an object is NOT "
+                           "the same as rigging, animating, coloring or moving it."}
+        qs[f"act_{j}"] = {"type": "noul", "instructions":
+                          f"Is '{part}' an action the user asks for (to do something), rather "
+                          "than only a description of a thing?"}
     state = {"request": prompt, "steps": [f"{i + 1}. {x}" for i, x in enumerate(steps)]}
     answers, items = {}, list(qs.items())
     for k in range(0, len(items), 8):  # keep each request small
         answers.update(jev_ask(cfg, state, dict(items[k:k + 8]), usage))
-    multi = [i for i in range(len(steps))
-             if float(answers.get(f"multi_{i}", {}).get("noul", 0.0)) >= 0.6]
-    covered = float(answers.get("coverage", {}).get("noul", 1.0))
-    return multi, covered
+
+    def p(key, default):
+        return float(answers.get(key, {}).get("noul", default))
+    multi = [i for i in range(len(steps)) if p(f"multi_{i}", 0.0) >= 0.6]
+    missing = [part for j, part in enumerate(parts)
+               if p(f"done_{j}", 1.0) < 0.5 and p(f"act_{j}", 0.0) >= 0.5]
+    return multi, p("coverage", 1.0), missing
+
+
+_STEPS_SCHEMA = {"type": "object", "properties": {"steps": {
+    "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 12}},
+    "required": ["steps"]}
 
 
 def build_plan(cfg, prompt, scene, report):
@@ -3691,42 +3724,58 @@ def build_plan(cfg, prompt, scene, report):
 
     report("Planner: splitting request into steps…")
     dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
-                      f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}",
-                      {"type": "object", "properties": {"steps": {
-                          "type": "array", "items": {"type": "string"},
-                          "minItems": 1, "maxItems": 12}}, "required": ["steps"]}, usage)
+                   f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}", _STEPS_SCHEMA, usage)
     steps = [str(s).strip() for s in (dec.get("steps") or []) if str(s).strip()][:12]
     if not steps:
-        raise ServiceError("The local model returned no steps — try rephrasing.")
+        raise ServiceError("The planner returned no steps — try rephrasing.")
 
-    # Jev checks the split: combined actions, and anything from the request left out.
+    # Jev checks the split: combined actions, and each part of the request left out.
+    parts = request_parts(prompt)
     report("Jev: checking the steps…")
-    multi, covered = check_steps(cfg, prompt, steps, usage)
-    usage["checks"] = f"combined: {[i + 1 for i in multi] or 'none'}, coverage {covered:.0%}"
-    if multi or covered < 0.5:
+    multi, covered, missing = check_steps(cfg, prompt, steps, usage, parts)
+    usage["checks"] = (f"combined: {[i + 1 for i in multi] or 'none'}, coverage {covered:.0%}"
+                       + (f", missing: {missing}" if missing else ""))
+    if multi or covered < 0.5 or missing:
         problems = []
         if multi:
             problems.append("These steps combine several actions and must each be split into "
                             "one action per step: " + "; ".join(f"step {i + 1} ('{steps[i]}')"
                                                                 for i in multi))
-        if covered < 0.5:
+        if missing:
+            problems.append("No step does these parts of the request; add a step for each: " +
+                            "; ".join(f"'{m}'" for m in missing))
+        elif covered < 0.5:
             problems.append("The steps leave out part of the request. Add steps for everything "
                             "the request asks for.")
         report("Planner: fixing the steps…")
         dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
-                          f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}\n\n"
-                          "Your previous steps:\n" +
-                          "\n".join(f"{i + 1}. {x}" for i, x in enumerate(steps)) +
-                          "\n\nProblems to fix:\n- " + "\n- ".join(problems),
-                          {"type": "object", "properties": {"steps": {
-                              "type": "array", "items": {"type": "string"},
-                              "minItems": 1, "maxItems": 12}}, "required": ["steps"]}, usage)
+                       f"Scene: {json.dumps(scene)}\n\nRequest: {prompt}\n\n"
+                       "Your previous steps:\n" +
+                       "\n".join(f"{i + 1}. {x}" for i, x in enumerate(steps)) +
+                       "\n\nProblems to fix:\n- " + "\n- ".join(problems), _STEPS_SCHEMA, usage)
         fixed = [str(x).strip() for x in (dec.get("steps") or []) if str(x).strip()][:12]
         if fixed:
             steps = fixed
             usage["checks"] += " -> replanned"
+            if missing:
+                report("Jev: checking the new steps…")
+                _, _, missing = check_steps(cfg, prompt, steps, usage, missing)
+
+    # Still missing after the retry: add the user's own words as the step. Jev routes it
+    # like any other step, and earlier steps tell the planner what 'it' refers to.
+    added = {}
+    for m in missing[:max(0, 12 - len(steps))]:
+        added[len(steps)] = m
+        steps.append(m[:1].upper() + m[1:])
+    if added:
+        usage["checks"] += f" -> added {len(added)} left-out part(s)"
 
     plan = route_steps(cfg, prompt, steps, scene, report, usage)
+    for i, m in added.items():
+        note = f"Added by V12: the planner left out '{m}' from your request"
+        plan[i]["reason"] = note + ("; " + plan[i]["reason"] if plan[i]["reason"] else "")
+        if plan[i]["status"] == "ready":
+            plan[i]["status"] = "confirm"
     usage["seconds"] = round(time.time() - t0, 1)
     return {"plan": plan, "usage": usage}
 
@@ -4620,9 +4669,11 @@ def write_checks(cfg, request, facts, usage):
         checks += [q for q in more if q.lower() not in have]
         rejected += rej2
     if not checks:
-        raise ServiceError("The planner couldn't write usable checks for this request (they "
-                           "copied numbers or added things you didn't ask for). Try again, or "
-                           "switch the planner to OpenRouter.")
+        # Fall back on the user's own words: they can't add details nobody asked for.
+        parts = request_parts(request) or [request.strip()]
+        checks = [f"Has this part of the request been carried out: '{x}'?" for x in parts]
+        rejected.append(("(fallback)", "the planner's checks were all rejected, so each part "
+                                       "of your request is checked in your own words"))
     return checks[:6], rejected
 
 
@@ -5384,6 +5435,8 @@ def _on_verify_done(result):
     cost = u.get("jev_cost", 0.0) + u.get("llm_cost", 0.0)
     mode = " (judged from measurements only: Jev didn't accept the images)" \
         if result["text_only"] else ""
+    if any(q == "(fallback)" for q, _ in result.get("rejected", [])):
+        mode += " (the planner's checks were unusable, so each part of your request was checked)"
     log(f"VERIFY round {result['round']}: {n - k}/{n} passed{mode} :: {_usage_summary(u)}")
     ign = f", {n_ignored} ignored" if n_ignored else ""
     if not failed:
