@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 8, 1),
+    "version": (0, 8, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -1972,7 +1972,8 @@ def _add_credit(line):
 
 
 @tool("import_asset", "assets", "library",
-      "Find a free ready-made model in an online library (Poly Haven, Sketchfab) that matches "
+      "Find a free ready-made model in an online library (Poly Haven, Poly Pizza, Sketchfab) "
+      "that matches "
       "a description, then import it scaled to real size and standing on the ground. Its "
       "author and license are recorded in the file.",
       params={
@@ -2052,6 +2053,8 @@ def t_import_asset(a, st):
               f"{asset.get('license_url', '')}. Imported and resized with V12 Assistant.")
     if asset["source"] == "sketchfab":
         credit += " Model provided by Sketchfab."
+    elif asset["source"] == "polypizza":
+        credit += " Via poly.pizza."
     _add_credit(credit)
     if cfg.get("mark_as_asset", True):
         try:
@@ -2640,6 +2643,7 @@ def _fmt_top(top):
 ASSET_UA = "V12-Assistant/0.8 (Blender add-on)"
 POLYHAVEN_API = "https://api.polyhaven.com"
 SKETCHFAB_API = "https://api.sketchfab.com/v3"
+POLYPIZZA_API = "https://api.poly.pizza/v1"
 
 _LICENSES = {  # slug: (label, url)
     "cc0": ("CC0 public domain (no credit needed)",
@@ -2672,6 +2676,15 @@ def license_slug(text):
             slug += "-sa"
         return slug
     return "unknown"
+
+
+def license_label_url(slug, text=""):
+    label, url = _LICENSES.get(slug, (slug, ""))
+    m = re.search(r"(\d)\.(\d)", str(text or ""))
+    if m and slug != "cc0" and url.endswith("/4.0/") and m.group(0) != "4.0":
+        url = url[:-4] + m.group(0) + "/"
+        label = label.replace("4.0", m.group(0))
+    return label, url
 
 
 def license_allowed(slug, cfg):
@@ -2856,11 +2869,36 @@ def search_sketchfab(cfg, query):
     return out
 
 
+def search_polypizza(cfg, query):
+    """Poly Pizza: ~10k free low-poly models (incl. Quaternius and Kenney packs), CC0/CC-BY."""
+    url = f"{POLYPIZZA_API}/search/{urllib.parse.quote(query)}?limit=24"
+    r = _http_json("GET", url, headers={"X-Auth-Token": cfg.get("polypizza_key", "")}, timeout=30)
+    out = []
+    for i, m in enumerate(r.get("results") or []):
+        if not isinstance(m, dict) or not m.get("ID") or not m.get("Download"):
+            continue
+        creator = m.get("Creator") or {}
+        tags = [str(t) for t in (m.get("Tags") or [])]
+        out.append({
+            "source": "polypizza", "source_label": "Poly Pizza", "id": str(m["ID"]),
+            "title": m.get("Title") or str(m["ID"]),
+            "author": creator.get("Username") or "unknown author",
+            "author_url": creator.get("PURL", ""),
+            "license": license_slug(m.get("Licence", "")), "license_text": m.get("Licence", ""),
+            "page": f"https://poly.pizza/m/{m['ID']}", "thumb": m.get("Thumbnail", ""),
+            "download": m["Download"], "faces": m.get("TriangleCount"), "size_mb": None,
+            "tags": tags[:12],
+            "score": _text_score(query, m.get("Title", ""), tags) + max(0.0, 0.3 - 0.0125 * i)})
+    return out
+
+
 def search_assets(cfg, query, report):
     """Candidates from every enabled source, filtered by license and size, best first."""
     sources = []
     if cfg.get("use_polyhaven", True):
         sources.append(("Poly Haven", search_polyhaven))
+    if cfg.get("polypizza_key"):
+        sources.append(("Poly Pizza", search_polypizza))
     if cfg.get("sketchfab_token"):
         sources.append(("Sketchfab", search_sketchfab))
     cands, skipped, errors = [], {}, []
@@ -2880,11 +2918,22 @@ def search_assets(cfg, query, report):
             elif c.get("size_mb") and c["size_mb"] > cfg.get("max_download_mb", 150):
                 skipped["download too large"] = skipped.get("download too large", 0) + 1
             else:
-                label_, url = _LICENSES.get(c["license"], (c["license"], ""))
+                label_, url = license_label_url(c["license"], c.get("license_text", ""))
                 c.update(license_label=label_, license_url=url)
                 cands.append(c)
-    cands.sort(key=lambda c: -c["score"])
-    return cands[:8], skipped, errors, [x[0] for x in sources]
+    return _mix_sources(cands, 8), skipped, errors, [x[0] for x in sources]
+
+
+def _mix_sources(cands, n):
+    """Best few from EVERY source first (so one site's weak matches can't crowd out another's
+    good ones), then fill the rest by score."""
+    by_src = {}
+    for c in sorted(cands, key=lambda c: -c["score"]):
+        by_src.setdefault(c["source"], []).append(c)
+    per = max(1, n // max(1, len(by_src)))
+    picked = [c for lst in by_src.values() for c in lst[:per]]
+    rest = sorted((c for c in cands if c not in picked), key=lambda c: -c["score"])
+    return sorted(picked, key=lambda c: -c["score"]) + rest[:max(0, n - len(picked))]
 
 
 def _describe_candidate(c):
@@ -2974,7 +3023,7 @@ def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None)
 
 
 _ASSET_KEYS = ("source", "source_label", "id", "title", "author", "author_url", "license",
-               "license_label", "license_url", "page", "faces", "size_mb", "tags")
+               "license_label", "license_url", "page", "faces", "size_mb", "tags", "download")
 
 
 def _query_variants(query, step):
@@ -3033,9 +3082,11 @@ def prepare_import_asset(cfg, request, step, args, usage, report):
             why.append("no model library is enabled in the preferences")
         why += all_errors
         why += [f"{n} skipped: {k}" for k, n in all_skipped.items()]
-        if "Sketchfab" not in sources:
-            why.append("Poly Haven is mostly props and furniture; add a Sketchfab API token in "
-                       "the preferences to search far more models")
+        keys = [k for n, k in (("Poly Pizza", "a free Poly Pizza key"),
+                               ("Sketchfab", "a free Sketchfab token")) if n not in sources]
+        if keys:
+            why.append("add " + " or ".join(keys) + " in the preferences to search far more "
+                       "models")
         raise StepBlocked("No usable free model found for " +
                           " / ".join(f"'{q}'" for q in tried) +
                           (" (" + "; ".join(why) + ")" if why else "") + ".")
@@ -3198,6 +3249,26 @@ def _download_sketchfab(cfg, a, report):
     return _finish_download(cfg, a, tmp, mains[0])
 
 
+def _download_polypizza(cfg, a, report):
+    url = a.get("download")
+    if not url or not str(url).lower().startswith("https://"):
+        raise ServiceError(f"Poly Pizza gave no download link for '{a['title']}'.")
+    limit = int(cfg.get("max_download_mb", 150) * 1e6)
+
+    def progress(got, total):
+        if total:
+            report(f"Downloading '{a['title']}' from Poly Pizza: {got * 100 // total}%…")
+    data = _http_bytes(url, timeout=180, max_bytes=limit, progress=progress)
+    if data[:4] != b"glTF":
+        raise ServiceError(f"Poly Pizza's file for '{a['title']}' isn't a GLB model; refused.")
+    tmp = asset_dir(cfg, a) + ".part"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    with open(os.path.join(tmp, "model.glb"), "wb") as f:
+        f.write(data)
+    return _finish_download(cfg, a, tmp, "model.glb")
+
+
 def download_assets(cfg, assets, report):
     """Background: fetch every chosen model that isn't cached yet."""
     done = []
@@ -3210,6 +3281,8 @@ def download_assets(cfg, assets, report):
                 _download_polyhaven(cfg, a, report)
             elif a["source"] == "sketchfab":
                 _download_sketchfab(cfg, a, report)
+            elif a["source"] == "polypizza":
+                _download_polypizza(cfg, a, report)
             else:
                 raise ServiceError(f"Unknown model source '{a['source']}'.")
         except (_HTTPFail, _ConnFail) as e:
@@ -3663,6 +3736,22 @@ def _check_libraries(cfg, report, lines):
                                 "furniture, plants)"))
         except (_HTTPFail, _ConnFail) as e:
             lines.append(("ERROR", f"Can't reach Poly Haven ({e})"))
+    if cfg.get("polypizza_key"):
+        report("Checking Poly Pizza…")
+        try:
+            r = _http_json("GET", f"{POLYPIZZA_API}/search/car?limit=1",
+                           headers={"X-Auth-Token": cfg["polypizza_key"]}, timeout=10)
+            lines.append(("OK", "Poly Pizza key accepted: free low-poly models (CC0 / CC BY), "
+                                "incl. Quaternius and Kenney vehicles" if "results" in r else
+                                "Poly Pizza answered, but not with search results"))
+        except _HTTPFail as e:
+            lines.append(("ERROR", "Poly Pizza rejected the key" if e.code in (401, 403) else
+                          f"Poly Pizza error {e.code}"))
+        except _ConnFail as e:
+            lines.append(("ERROR", f"Can't reach Poly Pizza ({e})"))
+    else:
+        lines.append(("INFO", "No Poly Pizza key: add a free one (poly.pizza/settings/api) for "
+                              "~10,000 low-poly models, many vehicles"))
     if cfg.get("sketchfab_token"):
         report("Checking Sketchfab…")
         me, err = None, None
@@ -3679,8 +3768,8 @@ def _check_libraries(cfg, report, lines):
         else:
             lines.append(("ERROR", f"Sketchfab token not accepted ({err})"))
     else:
-        lines.append(("INFO", "No Sketchfab token: only Poly Haven is searched (add one in the "
-                              "preferences for far more models)"))
+        lines.append(("INFO", "No Sketchfab token: add a free one for the largest catalog of "
+                              "realistic models"))
 
 
 def _check_jev(cfg, report, lines):
@@ -4617,6 +4706,10 @@ class V12Preferences(bpy.types.AddonPreferences):
     use_polyhaven: bpy.props.BoolProperty(
         name="Search Poly Haven", default=True,
         description="Free CC0 models, no account needed (mostly props, furniture, plants)")
+    polypizza_key: bpy.props.StringProperty(
+        name="Poly Pizza API key", subtype='PASSWORD', default="",
+        description="Free: poly.pizza/settings/api (needs an account). ~10,000 low-poly models "
+                    "under CC0 / CC BY, including Quaternius and Kenney vehicle packs")
     sketchfab_token: bpy.props.StringProperty(
         name="Sketchfab API token", subtype='PASSWORD', default="",
         description="Free: sketchfab.com > Settings > Password & API. Enables searching and "
@@ -4689,6 +4782,7 @@ class V12Preferences(bpy.types.AddonPreferences):
         row = box.row()
         row.prop(self, "use_polyhaven")
         row.prop(self, "keep_imported_cameras")
+        box.prop(self, "polypizza_key")
         box.prop(self, "sketchfab_token")
         row = box.row()
         row.prop(self, "allow_sa")
@@ -4728,6 +4822,7 @@ class _Defaults:
     vision_planner = True
     use_polyhaven = True
     sketchfab_token = ""
+    polypizza_key = ""
     allow_sa = True
     allow_nc = False
     max_download_mb = 150
@@ -4798,6 +4893,7 @@ def cfg_from_prefs():
         "jev_url_overridden": overridden,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
         "use_polyhaven": p.use_polyhaven, "sketchfab_token": p.sketchfab_token.strip(),
+        "polypizza_key": p.polypizza_key.strip(),
         "allow_sa": p.allow_sa, "allow_nc": p.allow_nc,
         "max_download_mb": p.max_download_mb, "max_faces": p.max_faces,
         "asset_cache": _asset_cache_dir(p), "keep_imported_cameras": p.keep_imported_cameras,
