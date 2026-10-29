@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 2, 0),
+    "version": (0, 2, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -1224,26 +1224,64 @@ def jev_ask(cfg, state, questions, usage):
     headers = {"Authorization": f"Bearer {cfg['jev_key']}"}
     if prov == "OpenRouter":
         headers["X-Title"] = "V12 Assistant"
-    try:
-        r = _http_json("POST", cfg["jev_url"], body, headers=headers, timeout=30)
-    except _HTTPFail as e:
-        if e.code in (401, 403):
-            hint = ""
-            if prov == "TypeSafe" and cfg["jev_key"].startswith("sk-or-"):
-                hint = " This looks like an OpenRouter key — set Jev provider to OpenRouter or Auto."
-            elif prov == "OpenRouter" and not cfg["jev_key"].startswith("sk-or-"):
-                hint = " OpenRouter keys start with 'sk-or-' — is this a TypeSafe key?"
-            raise ServiceError(f"{prov} rejected the API key (HTTP {e.code}).{hint}")
-        if e.code == 402:
-            raise ServiceError(f"{prov} says the account is out of credit (HTTP 402).")
-        if e.code == 404:
-            raise ServiceError(f"{prov} doesn't know the model '{cfg['jev_model']}' or the "
-                               f"endpoint {cfg['jev_url']} (HTTP 404): {e.detail[:200]}")
-        if e.code == 429:
-            raise ServiceError(f"{prov} rate limit reached — wait a moment and try again.")
-        raise ServiceError(f"Jev error {e.code}: {e.detail}")
-    except _ConnFail as e:
-        raise ServiceError(f"Can't reach Jev at {cfg['jev_url']} ({e}).")
+    # OpenRouter serves Jev on two routes with the same format; if one has a server-side
+    # failure (5xx / unreachable), try the other and remember whichever worked.
+    urls = [cfg["jev_url"]]
+    if prov == "OpenRouter" and not cfg.get("jev_url_overridden"):
+        preferred = _JEV_ROUTE_CACHE.get("OpenRouter")
+        urls = ([preferred] if preferred else []) + [u for u in OPENROUTER_JEV_ROUTES
+                                                     if u != preferred]
+    r, errors = None, []
+    for url in urls:
+        try:
+            r = _http_json("POST", url, body, headers=headers, timeout=30)
+            if prov == "OpenRouter":
+                _JEV_ROUTE_CACHE["OpenRouter"] = url
+            break
+        except _HTTPFail as e:
+            route_problem = e.code >= 500 or e.code == 404
+            if route_problem and url != urls[-1]:
+                errors.append(f"{url} -> HTTP {e.code}")
+                continue
+            if e.code == 404 and errors and all("HTTP 404" in x for x in errors):
+                _jev_http_error(prov, cfg, e, url)  # every route 404 -> wrong model name
+            if route_problem and errors:
+                raise ServiceError(f"{prov} is failing on every Jev route "
+                                   f"({'; '.join(errors)}; {url} -> HTTP {e.code}: "
+                                   f"{e.detail[:150]}). Try again later.")
+            _jev_http_error(prov, cfg, e, url)
+        except _ConnFail as e:
+            if url != urls[-1]:
+                errors.append(f"{url} -> {e}")
+                continue
+            raise ServiceError(f"Can't reach Jev at {url} ({e}).")
+    return _jev_finish(r, usage)
+
+
+OPENROUTER_JEV_ROUTES = ["https://openrouter.ai/api/alpha/decisions",
+                         "https://openrouter.ai/api/v1/systemone"]
+_JEV_ROUTE_CACHE = {}
+
+
+def _jev_http_error(prov, cfg, e, url):
+    if e.code in (401, 403):
+        hint = ""
+        if prov == "TypeSafe" and cfg["jev_key"].startswith("sk-or-"):
+            hint = " This looks like an OpenRouter key — set Jev provider to OpenRouter or Auto."
+        elif prov == "OpenRouter" and not cfg["jev_key"].startswith("sk-or-"):
+            hint = " OpenRouter keys start with 'sk-or-' — is this a TypeSafe key?"
+        raise ServiceError(f"{prov} rejected the API key (HTTP {e.code}).{hint}")
+    if e.code == 402:
+        raise ServiceError(f"{prov} says the account is out of credit (HTTP 402).")
+    if e.code == 404:
+        raise ServiceError(f"{prov} doesn't know the model '{cfg['jev_model']}' or the "
+                           f"endpoint {url} (HTTP 404): {e.detail[:200]}")
+    if e.code == 429:
+        raise ServiceError(f"{prov} rate limit reached — wait a moment and try again.")
+    raise ServiceError(f"Jev error {e.code}: {e.detail}")
+
+
+def _jev_finish(r, usage):
     usage["jev_calls"] += 1
     u = r.get("usage") or {}
     tokens = int(u.get("input_tokens", 0) or 0)
@@ -1545,7 +1583,8 @@ def test_connections(cfg, report):
                       {"t": {"type": "choice", "instructions": "Which area?",
                              "criteria": {"modeling": None, "audio": None}}}, usage)
         ch, c, _ = _choice_result(ans.get("t", {}))
-        lines.append(("OK", f"Jev via {cfg['jev_provider_name']} ({cfg['jev_model']}) "
+        route = _JEV_ROUTE_CACHE.get(cfg["jev_provider_name"], cfg["jev_url"])
+        lines.append(("OK", f"Jev via {route.split('//')[1]} ({cfg['jev_model']}) "
                             f"answered '{ch}' at {c:.0%} ({usage['jev_tokens']} tokens)"))
     except ServiceError as e:
         lines.append(("ERROR", str(e)))
@@ -1753,11 +1792,13 @@ def cfg_from_prefs():
         key = (os.environ.get("OPENROUTER_API_KEY") or os.environ.get("TYPESAFE_API_KEY", "")).strip()
     prov, jurl, jmodel = resolve_jev(p.jev_provider, key, p.jev_model_override,
                                      p.jev_url_override)
+    overridden = bool(p.jev_url_override.strip())
     return {
         "ollama_url": p.ollama_url.rstrip("/"), "ollama_model": p.ollama_model.strip(),
         "keep_alive": p.keep_alive.strip() or "5m", "no_think": p.no_think,
         "llm_timeout": p.llm_timeout,
         "jev_key": key, "jev_provider_name": prov, "jev_url": jurl, "jev_model": jmodel,
+        "jev_url_overridden": overridden,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
     }
 
