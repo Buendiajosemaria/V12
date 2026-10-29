@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 2, 1),
+    "version": (0, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -97,9 +97,11 @@ UNSUPPORTED = (
 )
 
 SUBSYSTEMS = {
-    "modeling": "Creating or changing geometry: adding basic shapes, moving/rotating/scaling "
-                "objects, modifiers (bevel, subdivision, mirror, array, thickness) and smooth "
-                "or flat shading. Not colors or materials.",
+    "modeling": "Creating or changing geometry and where parts go: adding basic shapes, "
+                "moving/rotating/resizing objects, placing objects relative to each other, "
+                "duplicating or mirroring parts, parenting or joining parts, modifiers (bevel, "
+                "subdivision, mirror, array, thickness, boolean cuts) and smooth or flat "
+                "shading. Not colors or materials.",
     "texturing": "Surface appearance: materials, colors, metal/glass/plastic finishes, procedural "
                  "patterns (wood, stone, bricks, checker) and UV unwrapping. Not lights.",
     "rigging": "Skeletons: creating armatures/bones and binding a mesh to bones with automatic "
@@ -117,10 +119,19 @@ CATEGORIES = {
     "modeling": {
         "primitives": "Adding a brand-new object with a basic shape (cube, sphere, cylinder, "
                       "cone, plane, monkey).",
-        "transform": "Moving, rotating or scaling an existing object. Not adding new geometry.",
-        "modifiers": "Non-destructive geometry modifiers on an existing object: rounded/bevelled "
-                     "edges, smoothing subdivision, mirroring, repeating copies in a row, adding "
-                     "thickness.",
+        "transform": "Moving, rotating or resizing an object using explicit numbers: "
+                     "coordinates, degrees, scale factors, or exact real-world dimensions in "
+                     "meters. Not positioning it relative to another object.",
+        "placement": "Positioning an object relative to another object without coordinates: on "
+                     "top of, under, beside, in front of, behind, at a corner of, centered on, "
+                     "or resting on the ground.",
+        "duplicate": "Making a separate copy of an object, including a mirrored copy on the "
+                     "opposite side (the other wheel, the other headlight, the other leg).",
+        "assembly": "Combining parts: parenting one object to another so they move together, "
+                    "or merging two objects into a single mesh.",
+        "modifiers": "Non-destructive geometry modifiers on one object: rounded/bevelled edges, "
+                     "smoothing subdivision, making the mesh itself symmetric, repeating copies "
+                     "in a row, adding thickness, cutting a hole with another object (boolean).",
         "shading": "Making an object's surface look smooth or faceted (smooth/flat shading). "
                    "Not color or material.",
     },
@@ -377,7 +388,8 @@ def t_rotate(a, st):
 
 
 @tool("scale_object", "modeling", "transform",
-      "Scale (resize) an existing object by factors on X, Y, Z. Not moving or rotating.",
+      "Scale an existing object by factors on X, Y, Z (2 = twice as big). Not exact sizes "
+      "in meters, not moving or rotating.",
       params={
           "object": P_obj("object to scale"),
           "scale": P_vec("scale factors [x, y, z]; [2,2,2] doubles the size", (1, 1, 1)),
@@ -425,7 +437,8 @@ def t_subsurf(a, st):
 
 
 @tool("add_mirror", "modeling", "modifiers",
-      "Make the mesh symmetric by mirroring it across an axis (Mirror modifier).",
+      "Make one mesh symmetric by mirroring its own geometry across its axis (Mirror "
+      "modifier). Not a separate copied object.",
       params={
           "object": P_obj("mesh to mirror"),
           "axis": P_choice("axis to mirror across", {
@@ -492,6 +505,270 @@ def t_shading(a, st):
         me.polygons.foreach_set("use_smooth", [a["smooth"]] * len(me.polygons))
         me.update()
     return f"{'Smooth' if a['smooth'] else 'Flat'} shading on '{obj.name}'", obj
+
+
+# --- MODELING: real-world size -------------------------------------------------
+
+@tool("set_dimensions", "modeling", "transform",
+      "Resize an object to exact real-world dimensions in meters (e.g. a sedan is about "
+      "1.8 wide, 4.7 long, 1.45 high). Not a scale factor.",
+      params={
+          "object": P_obj("object to resize"),
+          "dimensions": P_vec("size [x = left-right width, y = front-back length, "
+                              "z = height] in meters; 0 = keep that axis", (0, 0, 0)),
+          "keep_proportions": P_bool("if only one axis is given, scale the others by the same "
+                                     "factor", True),
+      })
+def t_set_dimensions(a, st):
+    obj = a["object"]
+    _view_layer().update()
+    if obj.type != 'MESH':
+        raise ToolError(f"'{obj.name}' is a {obj.type.lower()}; only meshes can be sized")
+    # obj.dimensions is measured along the object's own axes. Map them to world axes so
+    # "x = left-right width" stays true after a rotation (exact for 90-degree turns).
+    rot = obj.matrix_world.to_3x3().normalized()
+    to_world = [max(range(3), key=lambda j: abs(rot.col[i][j])) for i in range(3)]
+    if sorted(to_world) != [0, 1, 2]:
+        to_world = [0, 1, 2]  # odd angle: fall back to the object's own axes
+    local = Vector(obj.dimensions)
+    cur = [0.0, 0.0, 0.0]
+    for i in range(3):
+        cur[to_world[i]] = local[i]
+    want = [max(0.0, x) for x in a["dimensions"]]
+    given = [i for i in range(3) if want[i] > 0]
+    if not given:
+        raise ToolError("No dimensions given")
+    new = list(cur)
+    if len(given) == 1 and a["keep_proportions"]:
+        i = given[0]
+        if cur[i] <= 0:
+            raise ToolError("That axis has zero size, so it can't be scaled proportionally")
+        f = want[i] / cur[i]
+        new = [c * f for c in cur]
+    else:
+        for i in given:
+            if cur[i] <= 0:
+                raise ToolError(f"'{obj.name}' is flat along {'XYZ'[i]}, so it can't be "
+                                "given a size there — use add_solidify for thickness")
+            new[i] = want[i]
+    obj.dimensions = [new[to_world[i]] for i in range(3)]
+    _view_layer().update()
+    lo, hi = _world_bbox(obj)
+    d = tuple(round(x, 3) for x in (hi - lo))
+    return f"'{obj.name}' is now {d[0]} x {d[1]} x {d[2]} m (width x length x height)", obj
+
+
+# --- MODELING: relative placement ------------------------------------------------
+
+ANCHORS = {
+    "on_top_of": "Resting on top of the reference: its bottom touches the reference's top, "
+                 "centered on it.",
+    "under": "Directly below the reference: its top touches the reference's bottom.",
+    "in_front_of": "In front of the reference (the -Y side, toward the Front view).",
+    "behind": "Behind the reference (the +Y side).",
+    "left_of": "To the left of the reference (the -X side).",
+    "right_of": "To the right of the reference (the +X side).",
+    "centered_on": "At the same center as the reference (inside it, or overlapping it).",
+    "front_left_corner": "Centered on the reference's bottom front-left corner: wheels, legs.",
+    "front_right_corner": "Centered on the reference's bottom front-right corner: wheels, legs.",
+    "back_left_corner": "Centered on the reference's bottom back-left corner: wheels, legs.",
+    "back_right_corner": "Centered on the reference's bottom back-right corner: wheels, legs.",
+    "on_ground": "Resting on the ground (its bottom at height 0), no reference needed.",
+}
+_SIDE_ANCHORS = {"in_front_of", "behind", "left_of", "right_of"}
+
+
+@tool("place_relative", "modeling", "placement",
+      "Place an object relative to another object (on top, under, beside, in front, behind, "
+      "at a corner, centered) or on the ground. Positions come from the real sizes of both "
+      "objects when the step runs.",
+      params={
+          "object": P_obj("object to place"),
+          "anchor": P_choice("where the object goes relative to the reference", ANCHORS,
+                             "on_top_of"),
+          "reference": P_obj("object to place it relative to (empty only for on_ground)",
+                             optional=True),
+          "vertical": P_choice("for side placements, how it lines up vertically", {
+              "same_floor": "Both stand on the same floor (bottoms aligned): furniture, "
+                            "objects standing next to each other.",
+              "centered": "Attached at mid-height (centers aligned): handles, lights, mirrors, "
+                          "signs on the side of something.",
+          }, "same_floor"),
+          "gap": P_num("space between the two objects in meters (negative = overlap/embed)",
+                       0.0, -100.0, 100.0),
+          "inset_front_back": P_num("for corners: move this far (m) toward the reference's "
+                                    "center along front-back", 0.0, -100.0, 100.0),
+          "inset_left_right": P_num("for corners: move this far (m) toward the reference's "
+                                    "center along left-right", 0.0, -100.0, 100.0),
+          "offset": P_vec("final nudge [x, y, z] in meters (+X right, -Y front, +Z up)",
+                          (0, 0, 0)),
+      })
+def t_place_relative(a, st):
+    obj, ref, anchor, gap = a["object"], a["reference"], a["anchor"], a["gap"]
+    if ref is None and anchor != "on_ground":
+        raise ToolError(f"'{anchor.replace('_', ' ')}' needs a reference object")
+    if ref is not None and ref == obj:
+        raise ToolError("An object can't be placed relative to itself")
+    lo, hi = _world_bbox(obj)
+    size, c_o = hi - lo, (lo + hi) / 2
+    t = Vector(c_o)
+    if ref is not None:
+        rlo, rhi = _world_bbox(ref)
+        c_r = (rlo + rhi) / 2
+    if anchor == "on_ground":
+        t.z = size.z / 2
+    elif anchor == "on_top_of":
+        t = Vector((c_r.x, c_r.y, rhi.z + gap + size.z / 2))
+    elif anchor == "under":
+        t = Vector((c_r.x, c_r.y, rlo.z - gap - size.z / 2))
+    elif anchor == "centered_on":
+        t = Vector(c_r)
+    elif anchor in _SIDE_ANCHORS:
+        t = Vector(c_r)
+        if anchor == "in_front_of":
+            t.y = rlo.y - gap - size.y / 2
+        elif anchor == "behind":
+            t.y = rhi.y + gap + size.y / 2
+        elif anchor == "left_of":
+            t.x = rlo.x - gap - size.x / 2
+        else:
+            t.x = rhi.x + gap + size.x / 2
+        t.z = rlo.z + size.z / 2 if a["vertical"] == "same_floor" else c_r.z
+    else:  # corners
+        front, left = anchor.startswith("front"), "_left_" in anchor
+        x = rlo.x if left else rhi.x
+        y = rlo.y if front else rhi.y
+        x += a["inset_left_right"] if left else -a["inset_left_right"]
+        y += a["inset_front_back"] if front else -a["inset_front_back"]
+        t = Vector((x, y, rlo.z))
+    t += Vector(a["offset"])
+    obj.matrix_world.translation += (t - c_o)
+    _view_layer().update()
+    where = anchor.replace("_", " ") + (f" '{ref.name}'" if ref is not None else "")
+    return f"Placed '{obj.name}' {where}", obj
+
+
+# --- MODELING: duplicates ----------------------------------------------------------
+
+MIRRORS = {
+    "none": "A plain copy in the same place (move it afterwards).",
+    "left_right": "Mirrored to the opposite left/right side (across X): the right wheel from "
+                  "the left wheel, the other headlight.",
+    "front_back": "Mirrored to the opposite front/back side (across Y): rear wheels from front "
+                  "wheels.",
+    "up_down": "Mirrored to the opposite top/bottom side (across Z).",
+}
+
+
+@tool("duplicate_object", "modeling", "duplicate",
+      "Make a separate copy of an object, optionally mirrored to the opposite side of a "
+      "reference object. Not a modifier: the copy is its own object.",
+      params={
+          "object": P_obj("object to copy"),
+          "name": P_str("name for the copy"),
+          "mirror": P_choice("where the copy goes", MIRRORS, "none"),
+          "reference": P_obj("object whose center the mirror goes through (empty = world "
+                             "center)", optional=True),
+          "linked": P_bool("true = copy shares the original's mesh (edit one, both change)",
+                           False),
+          "offset": P_vec("extra move [x, y, z] in meters for the copy", (0, 0, 0)),
+      }, creates=True)
+def t_duplicate(a, st):
+    obj = a["object"]
+    _view_layer().update()
+    new = obj.copy()
+    if obj.data is not None and not a["linked"]:
+        new.data = obj.data.copy()
+    new.name = a["name"].strip() or f"{obj.name}.copy"
+    for coll in obj.users_collection:
+        coll.objects.link(new)
+    if a["mirror"] != "none":
+        axis = {"left_right": 0, "front_back": 1, "up_down": 2}[a["mirror"]]
+        if a["reference"] is not None:
+            rlo, rhi = _world_bbox(a["reference"])
+            c = (rlo + rhi) / 2
+        else:
+            c = Vector((0, 0, 0))
+        n = Vector((0, 0, 0))
+        n[axis] = 1.0
+        refl = Matrix.Scale(-1.0, 4, n)
+        world = Matrix.Translation(c) @ refl @ Matrix.Translation(-c)
+        # reflect in world, then reflect locally so the copy keeps positive scale
+        new.matrix_world = world @ obj.matrix_world @ refl
+    if any(a["offset"]):
+        new.matrix_world.translation += Vector(a["offset"])
+    _select_only(new)
+    side = "" if a["mirror"] == "none" else f", mirrored {a['mirror'].replace('_', '/')}"
+    return f"Copied '{obj.name}' to '{new.name}'{side}", new
+
+
+# --- MODELING: assembly ------------------------------------------------------------
+
+@tool("parent_object", "modeling", "assembly",
+      "Make one object the child of another so it follows it when moved, keeping where it "
+      "is now.",
+      params={
+          "object": P_obj("child object (the one that follows)"),
+          "parent": P_obj("parent object (the one that leads)"),
+      })
+def t_parent(a, st):
+    child, parent = a["object"], a["parent"]
+    if child == parent:
+        raise ToolError("An object can't be its own parent")
+    p = parent
+    while p is not None:
+        if p == child:
+            raise ToolError(f"'{parent.name}' is already under '{child.name}'")
+        p = p.parent
+    _view_layer().update()
+    mw = child.matrix_world.copy()
+    child.parent = parent
+    child.matrix_world = mw
+    return f"'{child.name}' now follows '{parent.name}'", child
+
+
+@tool("join_objects", "modeling", "assembly",
+      "Merge one mesh object into another so they become a single object.",
+      params={
+          "object": P_obj("object that gets merged in (it stops existing on its own)"),
+          "target": P_obj("object that remains and receives the geometry"),
+      }, destructive="merge or join objects together into one object")
+def t_join(a, st):
+    src, dst = a["object"], a["target"]
+    if src == dst:
+        raise ToolError("Choose two different objects to join")
+    for o in (src, dst):
+        _require_mesh(o)
+    name = src.name
+    _select_only(src, dst, active=dst)
+    with _override(active=dst, selected=[src, dst]):
+        bpy.ops.object.join()
+    return f"Joined '{name}' into '{dst.name}'", dst
+
+
+@tool("boolean_cut", "modeling", "modifiers",
+      "Cut the shape of one object out of another (Boolean difference): holes, windows, "
+      "wheel arches. The cutter stays editable.",
+      params={
+          "object": P_obj("object to cut into"),
+          "cutter": P_obj("object whose shape is removed"),
+          "hide_cutter": P_bool("show the cutter as a wireframe and leave it out of renders",
+                                True),
+      })
+def t_boolean(a, st):
+    obj, cutter = a["object"], a["cutter"]
+    if obj == cutter:
+        raise ToolError("An object can't cut itself")
+    _require_mesh(obj)
+    _require_mesh(cutter)
+    m = obj.modifiers.new("Cut", 'BOOLEAN')
+    m.operation = 'DIFFERENCE'
+    m.object = cutter
+    if a["hide_cutter"]:
+        cutter.display_type = 'WIRE'
+        cutter.hide_render = True
+    return f"'{cutter.name}' cuts into '{obj.name}'", obj
+
 
 
 # =============================================================================
@@ -1330,6 +1607,14 @@ Rules:
 - Do not write code. Do not name tools or Blender operators.
 - Never add steps the user did not ask for (no extra lights, cameras, renders or deletions).
 - If the request is a single action, return exactly one step.
+- Give sizes as real-world dimensions in meters ("Set Car Body to 1.8 x 4.7 x 1.4 m: width, \
+length, height").
+- Position parts relative to each other, not with coordinates ("Place Front Left Wheel at the \
+front-left corner of Car Body", "Place Lamp on top of Desk").
+- For symmetric parts, make one, then mirrored copies ("Make a mirrored copy of Front Left \
+Wheel on the right side of Car Body, named Front Right Wheel").
+- Directions: front = -Y, back = +Y, left = -X, right = +X, up = +Z. Long objects such as \
+vehicles run front-to-back along Y.
 The assistant can work in these areas:
 """
 
@@ -1340,7 +1625,10 @@ Rules:
 plan, "@last" (the object created or changed by the previous step) or "@active" (the currently \
 active object). For optional object fields use "" when none applies.
 - Units: meters, degrees, frames. Colors: [r, g, b] with each value from 0 to 1.
-- If the step does not specify a value, use the default shown."""
+- If the step does not specify a value, use the default shown.
+- Directions: front = -Y, back = +Y, left = -X, right = +X, up = +Z. Vectors are [x, y, z].
+- Use real-world sizes you know (a sedan is about 1.8 m wide, 4.7 m long, 1.45 m tall; a car \
+wheel about 0.65 m across)."""
 
 
 def _schema_for(spec):
