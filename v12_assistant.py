@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -1216,24 +1216,41 @@ def ollama_json(cfg, system, user, schema):
 
 def jev_ask(cfg, state, questions, usage):
     """One TypeSafe System One call. Returns the `answers` map."""
+    prov = cfg["jev_provider_name"]
     if not cfg["jev_key"]:
-        raise ServiceError("No TypeSafe API key. Add it in Edit > Preferences > Add-ons > "
-                           "V12 Assistant (or set the TYPESAFE_API_KEY environment variable).")
+        raise ServiceError("No Jev API key. Paste your OpenRouter or TypeSafe key in Edit > "
+                           "Preferences > Add-ons > V12 Assistant.")
     body = {"model": cfg["jev_model"], "state": state, "questions": questions}
+    headers = {"Authorization": f"Bearer {cfg['jev_key']}"}
+    if prov == "OpenRouter":
+        headers["X-Title"] = "V12 Assistant"
     try:
-        r = _http_json("POST", cfg["jev_url"], body,
-                       headers={"Authorization": f"Bearer {cfg['jev_key']}"}, timeout=30)
+        r = _http_json("POST", cfg["jev_url"], body, headers=headers, timeout=30)
     except _HTTPFail as e:
         if e.code in (401, 403):
-            raise ServiceError(f"TypeSafe rejected the API key (HTTP {e.code}). Check it in "
-                               "the add-on preferences.")
+            hint = ""
+            if prov == "TypeSafe" and cfg["jev_key"].startswith("sk-or-"):
+                hint = " This looks like an OpenRouter key — set Jev provider to OpenRouter or Auto."
+            elif prov == "OpenRouter" and not cfg["jev_key"].startswith("sk-or-"):
+                hint = " OpenRouter keys start with 'sk-or-' — is this a TypeSafe key?"
+            raise ServiceError(f"{prov} rejected the API key (HTTP {e.code}).{hint}")
+        if e.code == 402:
+            raise ServiceError(f"{prov} says the account is out of credit (HTTP 402).")
+        if e.code == 404:
+            raise ServiceError(f"{prov} doesn't know the model '{cfg['jev_model']}' or the "
+                               f"endpoint {cfg['jev_url']} (HTTP 404): {e.detail[:200]}")
         if e.code == 429:
-            raise ServiceError("TypeSafe rate limit reached — wait a moment and try again.")
+            raise ServiceError(f"{prov} rate limit reached — wait a moment and try again.")
         raise ServiceError(f"Jev error {e.code}: {e.detail}")
     except _ConnFail as e:
         raise ServiceError(f"Can't reach Jev at {cfg['jev_url']} ({e}).")
     usage["jev_calls"] += 1
-    usage["jev_tokens"] += int((r.get("usage") or {}).get("input_tokens", 0) or 0)
+    u = r.get("usage") or {}
+    tokens = int(u.get("input_tokens", 0) or 0)
+    usage["jev_tokens"] += tokens
+    # OpenRouter reports the real cost; otherwise estimate at $0.042 per million input tokens
+    usage["jev_cost"] = usage.get("jev_cost", 0.0) + float(
+        u.get("cost") if u.get("cost") is not None else tokens * 0.042 / 1_000_000)
     answers = r.get("answers")
     if not isinstance(answers, dict):
         raise ServiceError(f"Unexpected Jev response: {str(r)[:200]}")
@@ -1528,8 +1545,8 @@ def test_connections(cfg, report):
                       {"t": {"type": "choice", "instructions": "Which area?",
                              "criteria": {"modeling": None, "audio": None}}}, usage)
         ch, c, _ = _choice_result(ans.get("t", {}))
-        lines.append(("OK", f"Jev ({cfg['jev_model']}) answered '{ch}' at {c:.0%} "
-                            f"({usage['jev_tokens']} input tokens)"))
+        lines.append(("OK", f"Jev via {cfg['jev_provider_name']} ({cfg['jev_model']}) "
+                            f"answered '{ch}' at {c:.0%} ({usage['jev_tokens']} tokens)"))
     except ServiceError as e:
         lines.append(("ERROR", str(e)))
     return {"lines": lines}
@@ -1638,15 +1655,24 @@ class V12Preferences(bpy.types.AddonPreferences):
     llm_timeout: bpy.props.IntProperty(
         name="Local model timeout (s)", default=180, min=10, max=1800,
         description="First request also loads the model into VRAM, which can take a while")
+    jev_provider: bpy.props.EnumProperty(
+        name="Jev provider",
+        items=[("AUTO", "Auto (from key)", "OpenRouter if the key starts with 'sk-or-', "
+                                           "otherwise TypeSafe"),
+               ("OPENROUTER", "OpenRouter", "openrouter.ai — uses an OpenRouter key"),
+               ("TYPESAFE", "TypeSafe", "api.typesafe.ai — uses a TypeSafe key")],
+        default="AUTO")
     jev_api_key: bpy.props.StringProperty(
-        name="TypeSafe API key", subtype='PASSWORD', default="",
-        description="Stored in Blender's preferences. Leave empty to use the "
-                    "TYPESAFE_API_KEY environment variable instead")
-    jev_url: bpy.props.StringProperty(name="Jev endpoint",
-                                      default="https://api.typesafe.ai/v1/systemone")
-    jev_model: bpy.props.StringProperty(
-        name="Jev model", default="jev-latest",
-        description="'jev-latest' follows upgrades; pin e.g. 'jev-1.13.0' for stability")
+        name="Jev API key", subtype='PASSWORD', default="",
+        description="Your OpenRouter key (sk-or-...) or TypeSafe key. Stored in Blender's "
+                    "preferences. Leave empty to use OPENROUTER_API_KEY / TYPESAFE_API_KEY")
+    jev_model_override: bpy.props.StringProperty(
+        name="Model (optional)", default="",
+        description="Leave empty for the provider default. OpenRouter: typesafe/jev-1.14 or "
+                    "~typesafe/jev-latest. TypeSafe: jev-latest or a pinned version")
+    jev_url_override: bpy.props.StringProperty(
+        name="Endpoint (optional)", default="",
+        description="Leave empty for the provider default")
     auto_threshold: bpy.props.FloatProperty(
         name="Auto-run above", default=0.90, min=0.5, max=1.0, subtype='FACTOR',
         description="Steps routed with at least this confidence run without asking")
@@ -1663,9 +1689,12 @@ class V12Preferences(bpy.types.AddonPreferences):
         for p in ("ollama_url", "ollama_model", "keep_alive", "no_think", "llm_timeout"):
             box.prop(self, p)
         box = col.box()
-        box.label(text="Jev (TypeSafe) — routes, picks options, gates", icon='CHECKMARK')
-        for p in ("jev_api_key", "jev_url", "jev_model"):
+        box.label(text="Jev — routes, picks options, gates", icon='CHECKMARK')
+        for p in ("jev_provider", "jev_api_key", "jev_model_override", "jev_url_override"):
             box.prop(self, p)
+        prov, url, model = resolve_jev(self.jev_provider, self.jev_api_key,
+                                       self.jev_model_override, self.jev_url_override)
+        box.label(text=f"Using {prov}: {model}", icon='INFO')
         box = col.box()
         box.label(text="Gating", icon='LOCKED')
         row = box.row()
@@ -1681,9 +1710,10 @@ class _Defaults:
     keep_alive = "5m"
     no_think = True
     llm_timeout = 180
+    jev_provider = "AUTO"
     jev_api_key = ""
-    jev_url = "https://api.typesafe.ai/v1/systemone"
-    jev_model = "jev-latest"
+    jev_model_override = ""
+    jev_url_override = ""
     auto_threshold = 0.90
     reject_threshold = 0.50
     autorun = True
@@ -1696,14 +1726,38 @@ def get_prefs():
         return _Defaults
 
 
+JEV_PROVIDERS = {
+    "OPENROUTER": ("OpenRouter", "https://openrouter.ai/api/alpha/decisions", "typesafe/jev-1.14",
+                   "OPENROUTER_API_KEY"),
+    "TYPESAFE": ("TypeSafe", "https://api.typesafe.ai/v1/systemone", "jev-latest",
+                 "TYPESAFE_API_KEY"),
+}
+
+
+def resolve_jev(provider, key, model_override="", url_override=""):
+    """Returns (provider name, endpoint, model). Same request format on both providers."""
+    key = (key or "").strip()
+    if provider == "AUTO":
+        if not key:
+            provider = "OPENROUTER" if os.environ.get("OPENROUTER_API_KEY") else "TYPESAFE"
+        else:
+            provider = "OPENROUTER" if key.startswith("sk-or-") else "TYPESAFE"
+    name, url, model, _ = JEV_PROVIDERS[provider]
+    return name, (url_override.strip() or url), (model_override.strip() or model)
+
+
 def cfg_from_prefs():
     p = get_prefs()
+    key = p.jev_api_key.strip()
+    if not key:
+        key = (os.environ.get("OPENROUTER_API_KEY") or os.environ.get("TYPESAFE_API_KEY", "")).strip()
+    prov, jurl, jmodel = resolve_jev(p.jev_provider, key, p.jev_model_override,
+                                     p.jev_url_override)
     return {
         "ollama_url": p.ollama_url.rstrip("/"), "ollama_model": p.ollama_model.strip(),
         "keep_alive": p.keep_alive.strip() or "5m", "no_think": p.no_think,
         "llm_timeout": p.llm_timeout,
-        "jev_key": (p.jev_api_key or os.environ.get("TYPESAFE_API_KEY", "")).strip(),
-        "jev_url": p.jev_url.strip(), "jev_model": p.jev_model.strip() or "jev-latest",
+        "jev_key": key, "jev_provider_name": prov, "jev_url": jurl, "jev_model": jmodel,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
     }
 
@@ -1815,7 +1869,7 @@ def _on_plan_done(result):
         log(f"STEP {item.instruction!r} -> {item.tool or '-'} [{item.status}] "
             f"{item.args_json} :: {item.route} :: {item.reason}")
     u = result["usage"]
-    cost = u["jev_tokens"] * 0.042 / 1_000_000
+    cost = u.get("jev_cost", 0.0)
     summary = (f"{u['jev_calls']} Jev calls, {u['jev_tokens']:,} tokens (≈${cost:.5f}), "
                f"{u['llm_calls']} local-model calls, {u['seconds']} s")
     log(f"PLAN {summary}")
