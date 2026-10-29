@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 8, 2),
+    "version": (0, 8, 3),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -1972,7 +1972,8 @@ def _add_credit(line):
 
 
 @tool("import_asset", "assets", "library",
-      "Find a free ready-made model in an online library (Poly Haven, Poly Pizza, Sketchfab) "
+      "Find a free ready-made model in an online library (Poly Haven, Icosa Gallery, Poly "
+      "Pizza, Sketchfab) "
       "that matches "
       "a description, then import it scaled to real size and standing on the ground. Its "
       "author and license are recorded in the file.",
@@ -2055,6 +2056,8 @@ def t_import_asset(a, st):
         credit += " Model provided by Sketchfab."
     elif asset["source"] == "polypizza":
         credit += " Via poly.pizza."
+    elif asset["source"] == "icosa":
+        credit += " Via icosa.gallery."
     _add_credit(credit)
     if cfg.get("mark_as_asset", True):
         try:
@@ -2636,14 +2639,17 @@ def _fmt_top(top):
 # =============================================================================
 # 11b. Model libraries — search, licenses, download (background thread, no bpy)
 # =============================================================================
-# Sources: Poly Haven (CC0, no account) and Sketchfab (free CC models; needs the user's own
-# API token, and Epic is winding Sketchfab down in favour of Fab, so it may stop working).
+# Sources: Poly Haven (CC0, no account), Icosa Gallery (the open-source home of Google Poly /
+# Blocks / Open Brush models; CC0 / CC BY, no account), Poly Pizza (free key) and Sketchfab
+# (free CC models; needs the user's own API token, and Epic is winding Sketchfab down in
+# favour of Fab, so it may stop working).
 # Only glTF is downloaded — never .blend files, which can carry scripts.
 
 ASSET_UA = "V12-Assistant/0.8 (Blender add-on)"
 POLYHAVEN_API = "https://api.polyhaven.com"
 SKETCHFAB_API = "https://api.sketchfab.com/v3"
 POLYPIZZA_API = "https://api.poly.pizza/v1"
+ICOSA_API = "https://api.icosa.gallery/v1"
 
 _LICENSES = {  # slug: (label, url)
     "cc0": ("CC0 public domain (no credit needed)",
@@ -2892,11 +2898,79 @@ def search_polypizza(cfg, query):
     return out
 
 
+def _icosa_license(lic, version):
+    """Icosa license codes (CREATIVE_COMMONS_BY, CREATIVE_COMMONS_BY_ND_3_0,
+    CREATIVE_COMMONS_0, ...) -> (slug, text with a dotted version for the label)."""
+    code = str(lic or "").upper()
+    ver = str(version or "")
+    m = re.search(r"_(\d)_(\d)$", code)
+    if m:
+        ver = ver or f"{m.group(1)}.{m.group(2)}"
+        code = code[:m.start()]
+    if code in ("CREATIVE_COMMONS_0", "CC0", "CREATIVE_COMMONS_ZERO", "PUBLIC_DOMAIN"):
+        return "cc0", "CC0 1.0"
+    if not code.startswith("CREATIVE_COMMONS"):
+        return "unknown", code  # e.g. all rights reserved
+    return license_slug(code.replace("_", " ")), f"{code} {ver}".strip()
+
+
+def _icosa_gltf2(m):
+    """The asset's glTF 2.0 format entry (Blender can't import glTF 1.0), preferring the one
+    marked for download; None if there isn't one."""
+    fmts = [f for f in (m.get("formats") or []) if isinstance(f, dict) and
+            str(f.get("formatType") or "").upper() in ("GLTF2", "GLB")]
+    usable = [f for f in fmts if (f.get("root") or {}).get("url") or f.get("zip_archive_url")]
+    if not usable:
+        return None
+    return sorted(usable, key=lambda f: not f.get("isPreferredForDownload"))[0]
+
+
+def search_icosa(cfg, query):
+    """Icosa Gallery: open-source successor of Google Poly (Blocks low-poly models, Open Brush
+    paintings, uploads). Public API, no key. Only glTF 2.0, remixable licenses."""
+    params = [("keywords", query), ("format", "GLTF2"), ("license", "REMIXABLE"),
+              ("orderBy", "BEST"), ("pageSize", "24"),
+              ("triangleCountMax", str(int(cfg.get("max_faces", 300_000))))]
+    r = _http_json("GET", f"{ICOSA_API}/assets?{urllib.parse.urlencode(params)}", timeout=30)
+    out = []
+    for i, m in enumerate((r or {}).get("assets") or []):
+        if not isinstance(m, dict) or not m.get("assetId"):
+            continue
+        fmt = _icosa_gltf2(m)
+        if fmt is None:
+            continue
+        types = {str(f.get("formatType") or "").upper() for f in (m.get("formats") or [])
+                 if isinstance(f, dict)}
+        if "TILT" in types and not cfg.get("icosa_paintings"):
+            continue  # Open Brush paintings: brush strokes, not solid meshes
+        slug, lic_text = _icosa_license(m.get("license"), m.get("licenseVersion"))
+        tags = [str(t) for t in (m.get("tags") or [])]
+        title = m.get("displayName") or m.get("name") or m["assetId"]
+        slug_url = str(m.get("url") or m["assetId"])
+        page = slug_url if slug_url.startswith("https://") else \
+            f"https://icosa.gallery/view/{urllib.parse.quote(slug_url)}"
+        thumb = ((m.get("thumbnail") or {}).get("url")) or ""
+        faces = m.get("triangleCount") or (fmt.get("formatComplexity") or {}).get("triangleCount")
+        out.append({
+            "source": "icosa", "source_label": "Icosa Gallery", "id": str(m["assetId"]),
+            "title": title, "author": m.get("authorName") or "unknown author",
+            "author_url": "", "license": slug, "license_text": lic_text, "page": page,
+            "thumb": thumb, "download": json.dumps({
+                "root": fmt.get("root"), "resources": fmt.get("resources") or [],
+                "zip": fmt.get("zip_archive_url") or ""}),
+            "faces": faces, "size_mb": None, "tags": tags[:12],
+            "score": _text_score(query, title, tags + [str(m.get("description") or "")[:200]])
+            + max(0.0, 0.3 - 0.0125 * i)})
+    return out
+
+
 def search_assets(cfg, query, report):
     """Candidates from every enabled source, filtered by license and size, best first."""
     sources = []
     if cfg.get("use_polyhaven", True):
         sources.append(("Poly Haven", search_polyhaven))
+    if cfg.get("use_icosa", True):
+        sources.append(("Icosa Gallery", search_icosa))
     if cfg.get("polypizza_key"):
         sources.append(("Poly Pizza", search_polypizza))
     if cfg.get("sketchfab_token"):
@@ -3229,10 +3303,15 @@ def _download_sketchfab(cfg, a, report):
     tmp = asset_dir(cfg, a) + ".part"
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
+    return _finish_download(cfg, a, tmp, _unzip_model(data, tmp, limit, "Sketchfab"))
+
+
+def _unzip_model(data, tmp, limit, label):
+    """Unpack a model archive into tmp (zip-slip safe); returns the main glTF's path in it."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
-        raise ServiceError("Sketchfab's download wasn't a valid zip archive.")
+        raise ServiceError(f"{label}'s download wasn't a valid zip archive.")
     members = [m for m in zf.infolist() if not m.is_dir()]
     if len(members) > 3000 or sum(m.file_size for m in members) > 4 * limit:
         raise ServiceError("The archive is suspiciously large once unpacked; refused.")
@@ -3246,7 +3325,7 @@ def _download_sketchfab(cfg, a, report):
                    key=lambda x: (x.count(os.sep), not x.lower().startswith("scene"), x))
     if not mains:
         raise ServiceError("The archive contained no glTF model.")
-    return _finish_download(cfg, a, tmp, mains[0])
+    return mains[0]
 
 
 def _download_polypizza(cfg, a, report):
@@ -3269,6 +3348,76 @@ def _download_polypizza(cfg, a, report):
     return _finish_download(cfg, a, tmp, "model.glb")
 
 
+def _check_gltf2(path, base, title):
+    """Refuse anything that isn't a glTF 2.0 model whose external files are all present
+    inside the download folder."""
+    with open(path, "rb") as f:
+        head = f.read(12)
+    if head[:4] == b"glTF":
+        if int.from_bytes(head[4:8], "little") != 2:
+            raise ServiceError(f"'{title}' is an old glTF 1.0 file, which Blender can't import.")
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (UnicodeDecodeError, ValueError):
+        raise ServiceError(f"The file for '{title}' isn't a glTF model; refused.")
+    if not str((doc.get("asset") or {}).get("version", "")).startswith("2"):
+        raise ServiceError(f"'{title}' is an old glTF 1.0 file, which Blender can't import.")
+    folder = os.path.dirname(path)
+    for item in list(doc.get("buffers") or []) + list(doc.get("images") or []):
+        uri = (item or {}).get("uri") if isinstance(item, dict) else None
+        if not uri or uri.startswith("data:"):
+            continue
+        rel = urllib.parse.unquote(uri).replace("\\", "/")
+        dep = os.path.abspath(os.path.join(folder, rel))
+        if "://" in rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel) or \
+                os.path.commonpath([os.path.abspath(base), dep]) != os.path.abspath(base):
+            raise ServiceError(f"Refused an unsafe file path in the download: {uri}")
+        if not os.path.isfile(dep):
+            raise ServiceError(f"'{title}' is missing one of its files ({uri}).")
+
+
+def _download_icosa(cfg, a, report):
+    try:
+        fmt = json.loads(a.get("download") or "{}")
+    except ValueError:
+        fmt = {}
+    root, res, zip_url = fmt.get("root") or {}, fmt.get("resources") or [], fmt.get("zip")
+    limit = int(cfg.get("max_download_mb", 150) * 1e6)
+    tmp = asset_dir(cfg, a) + ".part"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    if root.get("url"):
+        main_rel = root.get("relativePath") or \
+            os.path.basename(urllib.parse.urlsplit(root["url"]).path) or "model.gltf"
+        jobs = [(root["url"], main_rel)] + [
+            (r["url"], r.get("relativePath") or
+             os.path.basename(urllib.parse.urlsplit(r["url"]).path))
+            for r in res if isinstance(r, dict) and r.get("url")]
+        got = 0
+        for i, (url, rel) in enumerate(jobs):
+            if not str(url).lower().startswith("https://"):
+                raise ServiceError(f"Icosa gave a non-HTTPS link for '{a['title']}'; refused.")
+            report(f"Downloading '{a['title']}' from Icosa Gallery: file {i + 1} of "
+                   f"{len(jobs)}…")
+            data = _http_bytes(url, timeout=180, max_bytes=max(1, limit - got))
+            got += len(data)
+            path = _safe_join(tmp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        main_rel = os.path.relpath(_safe_join(tmp, main_rel), tmp)
+    elif zip_url and str(zip_url).lower().startswith("https://"):
+        report(f"Downloading '{a['title']}' from Icosa Gallery…")
+        data = _http_bytes(zip_url, timeout=300, max_bytes=limit)
+        main_rel = _unzip_model(data, tmp, limit, "Icosa Gallery")
+    else:
+        raise ServiceError(f"Icosa Gallery has no glTF 2.0 download for '{a['title']}'.")
+    _check_gltf2(os.path.join(tmp, main_rel), tmp, a["title"])
+    return _finish_download(cfg, a, tmp, main_rel)
+
+
 def download_assets(cfg, assets, report):
     """Background: fetch every chosen model that isn't cached yet."""
     done = []
@@ -3283,6 +3432,8 @@ def download_assets(cfg, assets, report):
                 _download_sketchfab(cfg, a, report)
             elif a["source"] == "polypizza":
                 _download_polypizza(cfg, a, report)
+            elif a["source"] == "icosa":
+                _download_icosa(cfg, a, report)
             else:
                 raise ServiceError(f"Unknown model source '{a['source']}'.")
         except (_HTTPFail, _ConnFail) as e:
@@ -3736,6 +3887,18 @@ def _check_libraries(cfg, report, lines):
                                 "furniture, plants)"))
         except (_HTTPFail, _ConnFail) as e:
             lines.append(("ERROR", f"Can't reach Poly Haven ({e})"))
+    if cfg.get("use_icosa", True):
+        report("Checking Icosa Gallery…")
+        try:
+            r = _http_json("GET", f"{ICOSA_API}/assets?keywords=car&format=GLTF2&pageSize=1",
+                           timeout=10)
+            lines.append(("OK", "Icosa Gallery reachable: free Google Poly / Blocks models "
+                                "(CC0 / CC BY)" if "assets" in (r or {}) else
+                                "Icosa Gallery answered, but not with search results"))
+        except _HTTPFail as e:
+            lines.append(("ERROR", f"Icosa Gallery error {e.code}"))
+        except _ConnFail as e:
+            lines.append(("ERROR", f"Can't reach Icosa Gallery ({e})"))
     if cfg.get("polypizza_key"):
         report("Checking Poly Pizza…")
         try:
@@ -4706,6 +4869,16 @@ class V12Preferences(bpy.types.AddonPreferences):
     use_polyhaven: bpy.props.BoolProperty(
         name="Search Poly Haven", default=True,
         description="Free CC0 models, no account needed (mostly props, furniture, plants)")
+    use_icosa: bpy.props.BoolProperty(
+        name="Search Icosa Gallery", default=True,
+        description="No account needed. The open-source home of the old Google Poly library: "
+                    "thousands of low-poly Blocks models (vehicles, animals, props) under "
+                    "CC0 / CC BY")
+    icosa_paintings: bpy.props.BoolProperty(
+        name="Include Open Brush paintings", default=False,
+        description="Icosa also hosts 3D paintings made of brush strokes. They aren't solid "
+                    "meshes and their brush materials import poorly, so they're skipped unless "
+                    "you turn this on")
     polypizza_key: bpy.props.StringProperty(
         name="Poly Pizza API key", subtype='PASSWORD', default="",
         description="Free: poly.pizza/settings/api (needs an account). ~10,000 low-poly models "
@@ -4782,6 +4955,11 @@ class V12Preferences(bpy.types.AddonPreferences):
         row = box.row()
         row.prop(self, "use_polyhaven")
         row.prop(self, "keep_imported_cameras")
+        row = box.row()
+        row.prop(self, "use_icosa")
+        sub = row.row()
+        sub.enabled = self.use_icosa
+        sub.prop(self, "icosa_paintings")
         box.prop(self, "polypizza_key")
         box.prop(self, "sketchfab_token")
         row = box.row()
@@ -4821,6 +4999,8 @@ class _Defaults:
     max_views = 4
     vision_planner = True
     use_polyhaven = True
+    use_icosa = True
+    icosa_paintings = False
     sketchfab_token = ""
     polypizza_key = ""
     allow_sa = True
@@ -4894,6 +5074,7 @@ def cfg_from_prefs():
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
         "use_polyhaven": p.use_polyhaven, "sketchfab_token": p.sketchfab_token.strip(),
         "polypizza_key": p.polypizza_key.strip(),
+        "use_icosa": p.use_icosa, "icosa_paintings": p.icosa_paintings,
         "allow_sa": p.allow_sa, "allow_nc": p.allow_nc,
         "max_download_mb": p.max_download_mb, "max_faces": p.max_faces,
         "asset_cache": _asset_cache_dir(p), "keep_imported_cameras": p.keep_imported_cameras,
