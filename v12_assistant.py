@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 10, 0),
+    "version": (0, 10, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -127,6 +127,7 @@ SUBSYSTEMS = {
     "rigging": "Skeletons and rigs: creating armatures/bones, binding a mesh to bones with "
                "automatic weights, and rigging vehicles so their wheels spin and steer.",
     "animation": "Motion over time: keyframes on position, rotation or scale at a frame, "
+                 "removing or resetting animation and transforms, "
                  "animating a rigged vehicle (steering its wheels, driving it), and the scene's "
                  "start/end frame and frame rate. Not physics simulations.",
     "simulation": "Physics: objects that fall and collide (rigid body), cloth, collision objects, "
@@ -176,8 +177,13 @@ CATEGORIES = {
                    "wheels spin, the front wheels steer and the body moves as one.",
     },
     "animation": {
-        "keyframes": "Recording an object's position, rotation or scale at a specific frame. "
-                     "Not for rigged vehicles: steering or driving a vehicle is 'vehicle'.",
+        "keyframes": "ADDING keyframes: recording an object's position, rotation or scale at a "
+                     "specific frame. Deleting, clearing or removing keyframes is 'reset'; "
+                     "steering or driving a rigged vehicle is 'vehicle'.",
+        "reset": "Undoing animation and placement: deleting, removing or clearing keyframes "
+                 "and animation (of one object or the whole scene), putting a rig back in its "
+                 "rest pose, or resetting an object's position, rotation and scale to the "
+                 "defaults.",
         "vehicle": "Animating a vehicle that has a rig (wheel and steering bones): turning or "
                    "rotating its front wheels left, right or back to straight over time, or "
                    "driving it forward or backward with the wheels rolling.",
@@ -2811,6 +2817,99 @@ def t_animate_drive(a, st):
             f"{', easing in and out' if a['ease'] else ', constant speed'}); {how}{end}"), arm
 
 
+@tool("reset_object", "animation", "reset",
+      "Reset an object or a rigged vehicle, or every object in the scene: delete its animation "
+      "(keyframes, steering, driving) and/or put it back in place (rig in rest pose; position, "
+      "rotation and scale cleared). For a vehicle, its rig, the vehicle and all its parts are "
+      "covered. The model's own shape and the rig itself (bones, drivers) are kept.",
+      params={
+          "object": P_obj("the object, vehicle or rig to reset (empty = every object in the "
+                          "scene, for deleting all animation)", optional=True),
+          "what": P_choice("what to reset", {
+              "animation": "Only the animation: delete keyframes (and a vehicle's steering and "
+                           "driving), leaving where things stand as they are.",
+              "transforms": "Only the placement: rig back to its rest pose and the object's "
+                            "position, rotation and scale cleared; keyframes stay.",
+              "everything": "Both: delete all animation AND reset placement.",
+          }, "everything"),
+      },
+      destructive="delete animation or reset an object's position, rotation or scale")
+def t_reset_object(a, st):
+    obj, what = a["object"], a["what"]
+    ensure_object_mode()
+    sc = _scene()
+    if obj is None:  # the whole scene
+        if what != "animation":
+            raise ToolError("Resetting the position of every object would stack them all at "
+                            "the centre of the scene; name the object or vehicle to put back")
+        top, group = None, list(sc.objects)
+        rigs = [o for o in group if o.type == 'ARMATURE' and o.get("v12_rig")]
+    else:
+        try:
+            arm = _vehicle_rig(obj)
+        except ToolError:
+            arm = obj if obj.type == 'ARMATURE' else None
+        top = arm or obj
+        group = [top, *top.children_recursive]
+        rigs = [o for o in group if o.type == 'ARMATURE']
+    done = []
+    if what in ("animation", "everything"):
+        if what == "animation":
+            sc.frame_set(sc.frame_start)  # keep things where they stand at the first frame
+        curves, objs = 0, 0
+        for o in group:
+            holders = [(o.animation_data, len(_all_fcurves(o)))]
+            data = getattr(o, "data", None)
+            if data is not None and getattr(data, "shape_keys", None) is not None:
+                holders.append((data.shape_keys.animation_data, 1))
+            hit = False
+            for ad, n in holders:
+                if ad is not None and ad.action is not None:
+                    curves += n
+                    ad.action = None  # drivers (rig wiring) are kept
+                    hit = True
+            objs += hit
+        done.append(f"deleted {curves} animation curve(s) from {objs} object(s)"
+                    if objs else "there was no animation to delete")
+        for r in rigs:
+            root = r.pose.bones.get("Root") if r.get("v12_rig") else None
+            if root is not None:
+                for prop in ("steer", "distance"):
+                    if prop in root.keys():
+                        root[prop] = 0.0
+                if "v12_drive" in r.keys():
+                    del r["v12_drive"]
+        if any(r.get("v12_rig") for r in rigs):
+            done.append("vehicle steering and distance back to 0")
+    reset_pose = [r for r in rigs if what != "animation" or r.get("v12_rig")]
+    for r in reset_pose:
+        for pb in r.pose.bones:
+            pb.location = (0, 0, 0)
+            pb.rotation_quaternion = (1, 0, 0, 0)
+            pb.rotation_euler = (0, 0, 0)
+            pb.scale = (1, 1, 1)
+    if reset_pose:
+        done.append(f"{len(reset_pose)} rig(s) in their rest pose")
+    if what in ("transforms", "everything"):
+        before = top.matrix_world.translation.copy()
+        moved = (top.location.length > 1e-6 or any(abs(x) > 1e-6 for x in top.rotation_euler)
+                 or any(abs(x - 1) > 1e-6 for x in top.scale))
+        top.location = (0, 0, 0)
+        top.rotation_mode = 'XYZ'
+        top.rotation_euler = (0, 0, 0)
+        top.scale = (1, 1, 1)
+        done.append(f"'{top.name}' moved from ({before.x:.2f}, {before.y:.2f}, {before.z:.2f}) "
+                    "back to its default position, rotation and scale" if moved else
+                    f"'{top.name}' was already at its default position")
+    _view_layer().update()
+    sc.frame_set(sc.frame_current)
+    if top is None:
+        return "Whole scene: " + "; ".join(done) + ". Ctrl+Z brings it back.", None
+    parts = len(group) - 1
+    who = f"'{top.name}'" + (f" and its {parts} part(s)" if parts else "")
+    return f"Reset {who}: " + "; ".join(done) + ". Ctrl+Z brings it back.", top
+
+
 def _vehicle_motion_text(arm):
     """Measured motion of a vehicle rig, for the visual check (one still image can't show it)."""
     out = []
@@ -4042,6 +4141,9 @@ car and rig it" is TWO steps: "Find a free model of a car named Car" and "Rig Ca
 - To animate a rigged vehicle, use ONE step per motion, with the timing inside it: "Animate \
 Car Rig steering left, then right, holding each turn 1 second", "Drive Car Rig 10 m forward \
 over 4 seconds". Never write "wait" or "pause" steps: waiting is part of the timing.
+- To clear, remove or reset animation and/or transforms, use ONE step per object: "Reset all \
+animation and transforms of Car Rig". For a rigged vehicle, its rig covers all its parts. To \
+delete every keyframe in the scene: "Delete all animation in the scene".
 - To position or aim several existing cameras around something, use ONE step: "Arrange all \
 cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
 lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
@@ -4257,11 +4359,23 @@ def _tools_in(subsystem, category=None):
             if t["subsystem"] == subsystem and (category is None or t["category"] == category)}
 
 
+class _NoFit(StepBlocked):
+    """Jev found nothing that fits below the level it chose: try another branch."""
+
+
+MAX_REROUTES = 2
+_SCOPE = ("Route THIS STEP by its own words ('this_step'). The user's request is context only: "
+          "other steps of the plan handle the rest of it. ")
+
+
 def jev_route(cfg, prompt, instr, scene, usage):
-    """Three-tier routing. Returns (tool_name, min_confidence, route_lines).
+    """Three-tier routing with backtracking. Returns (tool_name, min_confidence, route_lines).
 
     If Jev is torn between two areas or categories (both plausible, together likely), it
-    chooses directly among the concrete tools of both instead of blocking the step.
+    chooses directly among the concrete tools of both instead of blocking the step. If the
+    branch it chose turns out to have no tool for the step ('unsupported' one level down),
+    Jev is told so and asked again without that branch, up to MAX_REROUTES times; a step that
+    needed this is never run without the user's OK.
     """
     state = {"user_request": prompt, "this_step": instr,
              "scene_objects": [f"{o['name']} ({o['type']}"
@@ -4270,20 +4384,22 @@ def jev_route(cfg, prompt, instr, scene, usage):
     if scene.get("vehicle_rigs"):
         state["vehicle_rigs"] = [f"{r['rig']} rigs {r['vehicle']} (wheels "
                                  f"{', '.join(r['wheels'])})" for r in scene["vehicle_rigs"]]
-    route, confs = [], []
+    route, confs, rerouted = [], [], []
 
-    def ask(label, instructions, options):
-        """Returns (choice, None) when confident, or (None, top-two options) when split."""
+    def ask(label, instructions, options, fallible):
+        """Returns (choice, None) when confident, or (None, top-two options) when split.
+        fallible: 'unsupported' here means the branch above was wrong (raise _NoFit)."""
         # Always ask, even with a single option: "unsupported" must stay on the table, or a
         # step like "move the camera" gets forced onto the only camera tool ("add camera").
         crit = dict(options)
         crit["unsupported"] = UNSUPPORTED
-        ans = jev_ask(cfg, state, {"q": {"type": "choice", "instructions": instructions,
+        ans = jev_ask(cfg, state, {"q": {"type": "choice", "instructions": _SCOPE + instructions,
                                          "criteria": crit}}, usage)
         choice, conf, top = _choice_result(ans.get("q", {}))
         route.append(f"{label}: {choice} {conf:.0%}  [{_fmt_top(top)}]")
         if choice == "unsupported" or choice not in options:
-            raise StepBlocked(f"No tool covers this step yet ({label}: {_fmt_top(top)})")
+            raise (_NoFit if fallible else StepBlocked)(
+                f"No tool covers this step yet ({label}: {_fmt_top(top)})")
         if conf >= cfg["reject"]:
             confs.append(conf)
             return choice, None
@@ -4295,27 +4411,65 @@ def jev_route(cfg, prompt, instr, scene, usage):
 
     def flat(pair_label, tools):
         tname, _ = ask(f"tool across {pair_label}", "Which tool performs exactly this step?",
-                       tools)
+                       tools, True)
         if tname is None:
             raise StepBlocked(f"Too unclear to route even among the tools of {pair_label}. "
                               "Rephrase this step more specifically.")
         return tname
 
-    sub, pair = ask("subsystem", "Which area of Blender handles this step of the request?",
-                    SUBSYSTEMS)
-    if pair:
-        tools = {**_tools_in(pair[0]), **_tools_in(pair[1])}
-        return flat(" + ".join(pair), tools), min(confs) if confs else 1.0, route
-    cat, pair = ask("category", f"Within {sub}, which kind of operation is this step?",
-                    CATEGORIES[sub])
-    if pair:
-        tools = {**_tools_in(sub, pair[0]), **_tools_in(sub, pair[1])}
-        return flat(" + ".join(pair), tools), min(confs), route
-    tname, pair = ask("tool", "Which tool performs exactly this step?", _tools_in(sub, cat))
-    if pair:
-        raise StepBlocked(f"Unsure between {pair[0]} and {pair[1]} for this step. "
-                          "Rephrase it more specifically.")
-    return tname, min(confs), route
+    def tried_note(tried, what):
+        return (f" (Already checked: {', '.join(repr(t) for t in tried)} has no tool for this "
+                f"step, so pick another {what}, or 'unsupported'.)" if tried else "")
+
+    def in_subsystem(sub):
+        tried = []
+        while True:
+            cats = {k: v for k, v in CATEGORIES[sub].items() if k not in tried}
+            if not cats:
+                raise _NoFit(f"No kind of {sub} operation fits this step")
+            cat, pair = ask("category", f"Within {sub}, which kind of operation is this step?"
+                            + tried_note(tried, "kind"), cats, True)
+            if pair:
+                return flat(" + ".join(pair), {**_tools_in(sub, pair[0]),
+                                               **_tools_in(sub, pair[1])})
+            try:
+                tname, pair = ask("tool", "Which tool performs exactly this step?",
+                                  _tools_in(sub, cat), True)
+            except _NoFit:
+                if len(rerouted) >= MAX_REROUTES:
+                    raise
+                rerouted.append(f"{sub}/{cat}")
+                route.append(f"  ↳ '{sub}/{cat}' has no tool for this step; asking again")
+                tried.append(cat)
+                continue
+            if pair:
+                raise StepBlocked(f"Unsure between {pair[0]} and {pair[1]} for this step. "
+                                  "Rephrase it more specifically.")
+            return tname
+
+    tried_subs = []
+    while True:
+        subs = {k: v for k, v in SUBSYSTEMS.items() if k not in tried_subs}
+        sub, pair = ask("subsystem", "Which area of Blender handles this step of the request?"
+                        + tried_note(tried_subs, "area"), subs, False)
+        try:
+            if pair:
+                tname = flat(" + ".join(pair), {**_tools_in(pair[0]), **_tools_in(pair[1])})
+            else:
+                tname = in_subsystem(sub)
+            break
+        except _NoFit as e:
+            if pair or len(rerouted) >= MAX_REROUTES:
+                raise StepBlocked(str(e) + (f"; also tried {', '.join(rerouted)}"
+                                            if rerouted else ""))
+            rerouted.append(sub)
+            route.append(f"  ↳ nothing in '{sub}' fits this step; asking again")
+            tried_subs.append(sub)
+    conf = min(confs) if confs else 1.0
+    if rerouted:  # Jev's first branch was wrong: never auto-run on the second guess
+        conf = min(conf, cfg["auto"] - 0.01)
+        route.append(f"re-routed after: {', '.join(rerouted)}")
+    return tname, conf, route
 
 
 _PART_SPLIT = re.compile(r"\s*(?:[;.!?]+\s+|,\s*(?:and\s+|then\s+)?|\s+and\s+then\s+|"
@@ -4349,9 +4503,14 @@ def check_steps(cfg, prompt, steps, usage, parts=None):
                            f"The request contains the words '{part}'. Does one of the steps "
                            "actually carry this out? Finding or creating an object is NOT "
                            "the same as rigging, animating, coloring or moving it."}
-        qs[f"act_{j}"] = {"type": "noul", "instructions":
-                          f"Is '{part}' an action the user asks for (to do something), rather "
-                          "than only a description of a thing?"}
+        if j:  # the first piece always starts an action
+            qs[f"act_{j}"] = {"type": "noul", "instructions":
+                              f"The request was cut into pieces at 'and', commas and 'then'. "
+                              f"Is the piece '{part}' an action of its own, with its own verb "
+                              "(like 'rig it' or 'make it red'), rather than words that "
+                              f"continue the piece before it, '{parts[j - 1]}' (like "
+                              "'transforms from the vehicle' continuing 'reset all the "
+                              "animations', or 'blue cube' continuing 'make a red')?"}
     state = {"request": prompt, "steps": [f"{i + 1}. {x}" for i, x in enumerate(steps)]}
     answers, items = {}, list(qs.items())
     for k in range(0, len(items), 8):  # keep each request small
@@ -4360,8 +4519,16 @@ def check_steps(cfg, prompt, steps, usage, parts=None):
     def p(key, default):
         return float(answers.get(key, {}).get("noul", default))
     multi = [i for i in range(len(steps)) if p(f"multi_{i}", 0.0) >= 0.6]
-    missing = [part for j, part in enumerate(parts)
-               if p(f"done_{j}", 1.0) < 0.5 and p(f"act_{j}", 0.0) >= 0.5]
+    # glue pieces that only continue the one before back onto it ('reset the animations' +
+    # 'transforms from the vehicle' -> one action), then report actions some step misses
+    groups = []
+    for j, part in enumerate(parts):
+        if j and p(f"act_{j}", 0.0) < 0.5 and groups:
+            groups[-1][0] += " and " + part
+            groups[-1][1].append(j)
+        else:
+            groups.append([part, [j]])
+    missing = [text for text, idx in groups if any(p(f"done_{j}", 1.0) < 0.5 for j in idx)]
     return multi, p("coverage", 1.0), missing
 
 
@@ -4475,6 +4642,10 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
             tdef = TOOLS[tname]
             step.update(tool=tname, confidence=conf, route=route)
             notes = []
+            back = next((ln for ln in route if ln.startswith("re-routed after: ")), None)
+            if back:
+                notes.append(f"Jev's first choice ({back[17:]}) had no tool for this step, so "
+                             "it was routed again — check it")
 
             # Numeric / name arguments: local model, constrained by a JSON schema
             llm_params = {k: s for k, s in tdef["params"].items()
