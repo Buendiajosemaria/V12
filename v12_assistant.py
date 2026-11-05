@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 13, 0),
+    "version": (0, 13, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -1656,8 +1656,9 @@ def _glass_settings(mat):
                           "part below)"),
           "part": P_part("which part of the object, in the user's words, e.g. 'cap', 'body', "
                          "'handle' (empty = the whole object)"),
-          "color": P_color("base color [r, g, b], each 0-1 (glass: its tint, near white for "
-                           "clear glass)", (0.8, 0.8, 0.8)),
+          "color": P_color("base color [r, g, b], each 0-1. Glass: this is its tint — use "
+                           "[1, 1, 1] (clear) unless the user names a color for it",
+                           (0.8, 0.8, 0.8)),
           "finish": P_choice("which surface finish best matches the request", FINISHES, "matte"),
           "region": P_internal("the part of the object chosen while planning"),
       })
@@ -6059,6 +6060,25 @@ def build_plan(cfg, prompt, scene, report):
     return {"plan": plan, "usage": usage}
 
 
+_COLOR_WORDS = re.compile(
+    r"\b(red|pink|rose|purple|violet|lilac|magenta|blue|navy|cyan|teal|turquoise|green|"
+    r"emerald|lime|yellow|amber|gold(en)?|orange|brown|bronze|copper|black|white|grey|gray|"
+    r"silver|beige|cream|smoky|smoked|tinted|tint|colou?red|frosted|"
+    r"rojo|roja|rosa|rosado|morado|violeta|azul|celeste|verde|amarillo|ámbar|ambar|dorado|"
+    r"naranja|marr[oó]n|caf[eé]|negro|negra|blanco|blanca|gris|plateado)\b", re.IGNORECASE)
+
+
+def _guard_invented_tint(prompt, args, notes):
+    """Glass takes its colour as a tint. If the user named no colour at all, a tint the
+    planner filled in is invented (a 'perfume bottle' tempts it towards pink): make it clear."""
+    if args.get("finish") == "glass" and isinstance(args.get("color"), list) and \
+            not _COLOR_WORDS.search(prompt or ""):
+        if any(abs(c - 1.0) > 0.03 for c in args["color"][:3]):
+            notes.append("clear glass: your request names no tint, so the planner's "
+                         f"{_color_name(args['color'])} tint was dropped")
+        args["color"] = [1.0, 1.0, 1.0]
+
+
 def _resolve_parts(cfg, prompt, instr, tdef, args, scene, usage, step, report, i):
     """Part words ('the bottle cap', 'the legs') -> real regions of the model, decided by Jev
     now, from colour-coded pictures of the candidates, so the plan shows what will change.
@@ -6174,6 +6194,7 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
                             notes.append(f"Jev unsure about {k}; using '{s['default']}'")
 
                 args, cnotes = coerce_args(tdef, raw)
+                _guard_invented_tint(prompt, args, cnotes)
                 step["args"] = args
                 if tdef.get("prepare"):  # e.g. search the model libraries; Jev picks the model
                     try:
@@ -7114,6 +7135,8 @@ FIX_SYSTEM = """You are the planning layer of a Blender assistant. It carried ou
 request, but some checks of the result FAILED. Write the steps that fix the failed checks.
 Rules:
 - Fix only what failed. Don't redo or undo what already works.
+- A step that already ran with the same values won't change the result: if you repeat an \
+action, change the value that caused the failure (e.g. a different color or finish).
 - Change existing objects instead of creating new ones; use their exact names.
 - One action per step, each matching one action from the list at the end. Position things \
 relative to other objects ("Place Red Car on top of Crate"), never with coordinates.
@@ -7763,7 +7786,16 @@ def _poll_job():
     return 0.1 if _JOBS else None
 
 
+_APPLIED = []  # (tool, args) applied for the current request, across fix rounds
+
+
+def _step_key(tool, args):
+    a = {k: v for k, v in (args or {}).items() if k not in ("candidates",)}
+    return tool, json.dumps(a, sort_keys=True)
+
+
 def _on_plan_done(result):
+    _APPLIED.clear()  # a new request
     _load_plan(result["plan"], result["usage"], "Plan")
 
 
@@ -7855,7 +7887,9 @@ def _do_run(st):
                            touched)
     for s, (status, msg) in zip(todo, results):
         s.status, s.result = status, msg
-        log(f"RUN {s.tool}: {status} — {msg}")
+        log(f"RUN {s.tool}: {status} — {msg} | {s.args_json[:300]}")
+        if status == "done":
+            _APPLIED.append(_step_key(s.tool, json.loads(s.args_json or "{}")))
     failed = next((i for i, s in enumerate(st.steps) if s.status == "failed"), None)
     if failed is None:
         how = " automatically (Jev was confident about every step)" if st.auto_ran else ""
@@ -7983,7 +8017,15 @@ def start_fix(st, cfg=None):
     if _LAST_CAPTURE.get("request") != (st.last_request or st.prompt.strip()):
         st.status = "Press Check result first, so the fix is planned from the current scene."
         return False
-    prev = [f"{s.instruction} -> {s.tool or 'no tool'} ({s.status})" for s in st.steps]
+    def used(s):
+        try:
+            a = {k: v for k, v in json.loads(s.args_json or "{}").items()
+                 if k not in ("candidates", "asset", "region") and v not in ("", None)}
+        except ValueError:
+            a = {}
+        return json.dumps(a)[:220]
+    prev = [f"{s.instruction} -> {s.tool or 'no tool'} {used(s)} ({s.status})"
+            for s in st.steps]
     _start_job(fix_job, (cfg, _LAST_CAPTURE["request"], _LAST_CAPTURE["facts"],
                          _LAST_CAPTURE["views"], failed, prev, scene_snapshot()), _on_fix_done)
     return True
@@ -7999,6 +8041,13 @@ def _on_fix_done(result):
     st.verify_round += 1
     for q, p in result["failed"]:
         log(f"FIXING {p:.0%} {q}")
+    for step in result["plan"]:
+        if step.get("tool") and _step_key(step["tool"], step.get("args")) in _APPLIED:
+            step["status"] = "confirm" if step["status"] != "blocked" else "blocked"
+            step["reason"] = ("Exactly repeats a step that already ran and still failed the "
+                              "check, so it would likely change nothing — edit the request or "
+                              "untick the check" + ("; " + step["reason"] if step["reason"]
+                                                    else ""))
     _load_plan(result["plan"], result["usage"], f"Proposed fix {st.verify_round}",
                autorun=cfg["auto_fix"] and cfg["autorun"])
 
