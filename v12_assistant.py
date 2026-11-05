@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 11, 0),
+    "version": (0, 12, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -163,13 +163,19 @@ CATEGORIES = {
                    "Not color or material.",
     },
     "texturing": {
-        "materials": "Giving an object a NEW material that replaces its current one: a solid "
-                     "color with a finish (metal, glass, plastic, rubber, glowing) or a "
-                     "procedural pattern all over (wood grain, stone, cells, bricks, checker).",
+        "materials": "Giving an object or one of its parts a NEW material made in Blender: a "
+                     "solid color with a finish (metal, glass, plastic, rubber, glowing), or a "
+                     "procedural pattern from shader nodes (wood grain, stone, cells, bricks, "
+                     "checker).",
+        "surfaces": "Covering an object or one of its parts with a realistic photo-scanned "
+                    "texture of a real material, downloaded from a free texture library: "
+                    "wood with real grain, stone, brick, concrete, metal, fabric, leather, "
+                    "marble, tiles, ground.",
         "markings": "Painting stripes or bands ONTO an object's existing paint, keeping the "
                     "paint underneath: racing stripes, a centre stripe, a band around it, or "
                     "removing such stripes.",
-        "images": "Putting an image file (photo, texture, logo) on an object's surface.",
+        "images": "Putting an image FILE the user names (a path to a .png / .jpg) on an "
+                  "object. Not for textures the user didn't supply a file for.",
         "uv": "UV unwrapping: flattening the surface into texture coordinates so image "
               "textures map correctly (smart, cube, cylinder, sphere, lightmap).",
     },
@@ -930,7 +936,7 @@ _FINISH_VALUES = {
     "glossy": dict(metallic=0.0, roughness=0.15),
     "polished_metal": dict(metallic=1.0, roughness=0.08),
     "brushed_metal": dict(metallic=1.0, roughness=0.35),
-    "glass": dict(metallic=0.0, roughness=0.0, transmission=1.0, ior=1.45),
+    "glass": dict(metallic=0.0, roughness=0.0, transmission=1.0, ior=1.5),
     "rubber": dict(metallic=0.0, roughness=0.95),
     "emissive": dict(metallic=0.0, roughness=0.5, emission=5.0),
 }
@@ -987,27 +993,329 @@ def _assign_material(obj, mat):
         obj.data.materials.append(mat)
 
 
+def P_part(desc):
+    """Which part of the step's object, in the user's words ('cap', 'body'); Jev maps it to a
+    real piece of the model while planning (see resolve_part)."""
+    return {"kind": "string", "desc": desc, "default": "", "part_of": "object"}
+
+
+# --- parts: which piece of an object a texturing step means --------------------------------
+
+PIECE_MAX_FACES = 50000
+MAX_REGIONS = 24
+
+
+def _loose_pieces(obj):
+    """The disconnected pieces of a mesh as face-index lists, sorted bottom-up. Vertices at
+    the same spot count as joined: exported models often split them at hard edges."""
+    me = obj.data
+    if not len(me.polygons) or len(me.polygons) > PIECE_MAX_FACES:
+        return []
+    parent = list(range(len(me.vertices)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+    spot = {}
+    for v in me.vertices:
+        k = (round(v.co.x, 5), round(v.co.y, 5), round(v.co.z, 5))
+        if k in spot:
+            union(v.index, spot[k])
+        else:
+            spot[k] = v.index
+    for p in me.polygons:
+        vs = p.vertices
+        for j in range(1, len(vs)):
+            union(vs[0], vs[j])
+    groups = {}
+    for p in me.polygons:
+        groups.setdefault(find(p.vertices[0]), []).append(p.index)
+    mw = obj.matrix_world
+
+    def key(faces):
+        c = sum((mw @ me.polygons[f].center for f in faces), Vector()) / len(faces)
+        return (round(c.z, 4), round(c.x, 4), round(c.y, 4))
+    return sorted(groups.values(), key=key)
+
+
+def _faces_box(obj, faces):
+    me, mw = obj.data, obj.matrix_world
+    pts = [mw @ me.vertices[v].co for v in {v for f in faces for v in me.polygons[f].vertices}]
+    return (Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts))),
+            Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts))))
+
+
+def _part_regions(top):
+    """Every part a texturing step could mean, each with a plain description of where it is
+    and what it looks like: separate meshes; else the materials of a single mesh; else the
+    disconnected pieces of a single mesh (a bottle and its cap modelled as one object)."""
+    meshes = [o for o in [top, *top.children_recursive] if o.type == 'MESH' and
+              not o.get("v12_base_piece") and len(o.data.polygons)]
+    regions = []
+    if len(meshes) > 1:
+        regions = [{"id": o.name, "obj": o, "box": _world_bbox(o), "what": f"'{o.name}'",
+                    "mat": o.active_material} for o in meshes]
+    elif meshes:
+        o = meshes[0]
+        me = o.data
+        used = sorted({p.material_index for p in me.polygons})
+        if len(used) > 1 and len(me.materials) > 1:
+            for si in used:
+                faces = [p.index for p in me.polygons if p.material_index == si]
+                m = me.materials[si] if si < len(me.materials) else None
+                regions.append({"id": f"{o.name}#slot{si}", "obj": o,
+                                "box": _faces_box(o, faces), "what": "faces",
+                                "mat": m})
+        else:
+            pieces = _loose_pieces(o)
+            if 2 <= len(pieces) <= 16:
+                for k, faces in enumerate(pieces):
+                    regions.append({"id": f"{o.name}#piece{k}", "obj": o,
+                                    "box": _faces_box(o, faces), "what": "piece",
+                                    "mat": o.active_material})
+    if len(regions) < 2:
+        return []
+
+    def vol(r):
+        d = r["box"][1] - r["box"][0]
+        return max(d.x, 1e-4) * max(d.y, 1e-4) * max(d.z, 1e-4)
+    if len(regions) > MAX_REGIONS:
+        regions = sorted(regions, key=vol, reverse=True)[:MAX_REGIONS]
+    lo = Vector((min(r["box"][0].x for r in regions), min(r["box"][0].y for r in regions),
+                 min(r["box"][0].z for r in regions)))
+    hi = Vector((max(r["box"][1].x for r in regions), max(r["box"][1].y for r in regions),
+                 max(r["box"][1].z for r in regions)))
+    ext = hi - lo
+    total = sum(vol(r) for r in regions)
+    biggest = max(regions, key=vol)
+    for r in regions:
+        b0, b1 = r["box"]
+        size, c = b1 - b0, (b0 + b1) / 2
+
+        def rel(v, a, b):
+            return (v - a) / max(b - a, 1e-6)
+        vz = rel(c.z, lo.z, hi.z)
+        where = ["top" if vz > 0.75 else "upper" if vz > 0.55 else "middle" if vz > 0.42
+                 else "lower" if vz > 0.22 else "bottom"]
+        if ext.x > 0.2 * max(ext):
+            vx = rel(c.x, lo.x, hi.x)
+            where.insert(0, "left" if vx < 0.3 else "right" if vx > 0.7 else "")
+        if ext.y > 0.2 * max(ext):
+            vy = rel(c.y, lo.y, hi.y)
+            where.insert(0, "front" if vy < 0.3 else "back" if vy > 0.7 else "")
+        others = [x for x in regions if x is not r]
+        facts = [f"{size.x:.2f} x {size.y:.2f} x {size.z:.2f} m",
+                 f"{size.z / max(ext.z, 1e-6):.0%} of the height",
+                 f"{vol(r) / max(total, 1e-12):.0%} of the volume"]
+        tol = 0.03 * max(ext.z, 1e-6)
+        if others and b0.z >= max(x["box"][1].z for x in others) - tol:
+            facts.append("sits on top of all the other parts")
+        elif others and b1.z <= min(x["box"][0].z for x in others) + tol:
+            facts.append("under all the other parts")
+        if r is biggest:
+            facts.append("the biggest part")
+        look = _material_desc(r["obj"], short=True, mat=r["mat"]) if r["mat"] else "no material"
+        r["desc"] = (f"{' '.join(w for w in where if w)} {r['what']}"
+                     f"{'' if r['what'] != 'piece' else ' of ' + repr(r['obj'].name)} "
+                     f"({', '.join(facts)}); currently {look}")
+    return regions
+
+
+def resolve_part(cfg, request, step, words, regions, usage):
+    """Jev decides which region the user's words ('the bottle cap') mean. Returns
+    (region id, or '' for the whole object; confidence; top options)."""
+    keyed = {f"p{i + 1}": r for i, r in enumerate(regions)}
+    crit = {k: r["desc"] for k, r in keyed.items()}
+    crit["whole"] = "The whole object: the words mean all of it, not one part."
+    q = {"part": {"type": "choice", "criteria": crit, "instructions":
+                  f"Which part of the object is '{words}' in the user's request? Each part is "
+                  "described by where it is, its size and how it looks now."}}
+    ans = jev_ask(cfg, {"user_request": request, "this_step": step, "the_part": words}, q,
+                  usage)
+    choice, conf, top = _choice_result(ans.get("part", {}))
+    r = keyed.get(choice)
+    return (r["id"] if r else ""), conf, [(keyed[k]["id"] if k in keyed else k, p)
+                                          for k, p in top]
+
+
+def _set_all_slots(o, mat):
+    me = o.data
+    if not len(me.materials):
+        me.materials.append(mat)
+    for i in range(len(me.materials)):
+        me.materials[i] = mat
+
+
+def _region_for(obj, a):
+    """The region a texturing step targets: decided while planning, or (if the object only
+    appeared during this run) asked of Jev now."""
+    region = (a.get("region") or "").strip()
+    words = (a.get("part") or "").strip()
+    if region or not words:
+        return region
+    regions = _part_regions(_top_level(obj))
+    if not regions:
+        return ""
+    u = {"jev_calls": 0, "jev_tokens": 0}
+    try:
+        rid, conf, _ = resolve_part(cfg_from_prefs(), words, "", words, regions, u)
+    except ServiceError as e:
+        raise ToolError(f"Couldn't ask Jev which part is '{words}' ({e})")
+    return rid
+
+
+def _region_material(obj, region):
+    """The material that region shows now (to copy its finish)."""
+    if not region:
+        o = obj if obj.type == 'MESH' else next(
+            (x for x in obj.children_recursive if x.type == 'MESH'), None)
+        return o.active_material if o is not None else None
+    name, _, rest = region.partition("#")
+    o = bpy.data.objects.get(name)
+    if o is None or o.type != 'MESH':
+        return None
+    if rest.startswith("slot"):
+        si = int(rest[4:])
+        return o.data.materials[si] if si < len(o.data.materials) else None
+    if rest.startswith("piece"):
+        pieces = _loose_pieces(o)
+        k = int(rest[5:])
+        if k < len(pieces):
+            si = o.data.polygons[pieces[k][0]].material_index
+            return o.data.materials[si] if si < len(o.data.materials) else None
+    return o.active_material
+
+
+def _region_objects(obj, region):
+    if region:
+        o = bpy.data.objects.get(region.partition("#")[0])
+        return [o] if o is not None else []
+    return [obj] if obj.type == 'MESH' else [
+        o for o in obj.children_recursive if o.type == 'MESH' and not o.get("v12_base_piece")]
+
+
+def _assign_part(obj, a, region, mat):
+    """_assign_region, worded with the user's own name for the part."""
+    where = _assign_region(obj, region, mat)
+    words = (a.get("part") or "").strip()
+    return f"the {words} ({where})" if words and region else where
+
+
+def _assign_region(obj, region, mat):
+    """Put mat on the region; returns words for the message. Only that region changes."""
+    if not region:
+        if obj.type == 'MESH':
+            _assign_material(obj, mat)
+            return f"'{obj.name}'"
+        meshes = _region_objects(obj, "")
+        if not meshes:
+            raise ToolError(f"'{obj.name}' ({obj.type.lower()}) has no surfaces to texture")
+        for o in meshes:
+            _set_all_slots(o, mat)
+        return f"all {len(meshes)} part(s) of '{obj.name}'"
+    name, _, rest = region.partition("#")
+    o = bpy.data.objects.get(name)
+    if o is None or o.type != 'MESH':
+        raise ToolError(f"The part '{name}' isn't in the scene any more; plan it again")
+    me = o.data
+    if not rest:
+        _set_all_slots(o, mat)
+        return f"'{o.name}'"
+    if rest.startswith("slot"):
+        si = int(rest[4:])
+        if si >= len(me.materials):
+            raise ToolError(f"'{o.name}' has changed since planning; plan it again")
+        old = me.materials[si]
+        me.materials[si] = mat
+        return f"the part of '{o.name}' that was {old.name if old else 'unpainted'}"
+    if rest.startswith("piece"):
+        pieces = _loose_pieces(o)
+        k = int(rest[5:])
+        if k >= len(pieces):
+            raise ToolError(f"'{o.name}' has changed since planning; plan it again")
+        faces = set(pieces[k])
+        idx = {me.polygons[f].material_index for f in faces}
+        rest_idx = {p.material_index for p in me.polygons if p.index not in faces}
+        si = next(iter(idx))
+        if len(idx) == 1 and si not in rest_idx and si < len(me.materials):
+            me.materials[si] = mat  # this piece already has a material of its own
+        else:
+            if not len(me.materials):
+                me.materials.append(None)
+            me.materials.append(mat)
+            si = len(me.materials) - 1
+            for p in me.polygons:
+                if p.index in faces:
+                    p.material_index = si
+        me.update()
+        return f"piece {k + 1} of '{o.name}'"
+    raise ToolError(f"Unknown part '{region}'")
+
+
+def _per_world_meter(objs):
+    """Mapping scale factor so a pattern sized in meters stays that size on a scaled object
+    (Object texture coordinates are in the object's own, unscaled units)."""
+    scales = sorted(sum(abs(x) for x in o.matrix_world.to_scale()) / 3 for o in objs) or [1.0]
+    return scales[len(scales) // 2] or 1.0
+
+
+def _glass_settings(mat):
+    """EEVEE needs these to refract instead of showing a flat see-through surface."""
+    for attr, val in (("use_raytrace_refraction", True), ("use_screen_refraction", True),
+                      ("surface_render_method", 'DITHERED'), ("blend_method", 'HASHED')):
+        if hasattr(mat, attr):
+            try:
+                setattr(mat, attr, val)
+            except (TypeError, AttributeError):
+                pass
+    eevee = _scene().eevee
+    for attr in ("use_raytracing", "use_ssr", "use_ssr_refraction"):
+        if hasattr(eevee, attr) and not getattr(eevee, attr):
+            try:
+                setattr(eevee, attr, True)
+                return " (turned on EEVEE ray tracing so the glass refracts)"
+            except (TypeError, AttributeError):
+                pass
+    return ""
+
+
 @tool("set_material", "texturing", "materials",
-      "Give an object a single solid color with a surface finish (metal, glass, plastic, "
-      "rubber, glowing). Not a pattern.",
+      "Give an object, or one part of it, a single solid color with a surface finish (metal, "
+      "glass, plastic, rubber, glowing). Not a pattern or texture.",
       params={
-          "object": P_obj("object to color"),
-          "color": P_color("base color [r, g, b], each 0-1", (0.8, 0.8, 0.8)),
+          "object": P_obj("object to color (for one part, name the whole object here and the "
+                          "part below)"),
+          "part": P_part("which part of the object, in the user's words, e.g. 'cap', 'body', "
+                         "'handle' (empty = the whole object)"),
+          "color": P_color("base color [r, g, b], each 0-1 (glass: its tint, near white for "
+                           "clear glass)", (0.8, 0.8, 0.8)),
           "finish": P_choice("which surface finish best matches the request", FINISHES, "matte"),
+          "region": P_internal("the part of the object chosen while planning"),
       })
 def t_set_material(a, st):
     obj = a["object"]
-    mat, bsdf = _new_material(f"{obj.name}_{a['finish']}")
+    region = _region_for(obj, a)
+    mat, bsdf = _new_material(f"{(region.replace('#', '_') or obj.name)}_{a['finish']}")
     _apply_finish(bsdf, a["finish"], a["color"])
     _set_viewport_color(mat, a["color"], a["finish"])
-    _assign_material(obj, mat)
-    return f"Material '{mat.name}' on '{obj.name}'", obj
+    extra = _glass_settings(mat) if a["finish"] == "glass" else ""
+    where = _assign_part(obj, a, region, mat)
+    return f"Material '{mat.name}' on {where}{extra}", obj
 
 
 PATTERNS = {
+    "wood": "Wood grain: growth rings and fine fibres with a slight bump (planks, furniture, "
+            "wooden caps, handles, bowls).",
     "noise": "Cloudy organic variation: stone, dirt, rust, marble-like blotches, terrain.",
     "voronoi": "Cells and scales: lizard skin, cracked mud, cobblestones, foam.",
-    "wave": "Repeating bands or rings all over: wood grain, sand ripples, zebra-like bands.",
+    "wave": "Repeating bands all over: zebra-like stripes, sand ripples (not wood: use wood).",
     "checker": "A checkerboard of alternating squares.",
     "bricks": "Rows of offset bricks or tiles with mortar.",
 }
@@ -1017,7 +1325,9 @@ _PATTERN_NODES = {
     "wave": ("ShaderNodeTexWave", "Fac"),
     "checker": ("ShaderNodeTexChecker", "Fac"),
     "bricks": ("ShaderNodeTexBrick", "Fac"),
+    "wood": ("ShaderNodeTexWave", "Fac"),
 }
+_BUMPY = {"wood": 0.25, "noise": 0.1, "voronoi": 0.1, "bricks": 0.15}
 
 
 def _mapping_chain(nt, x, y, coords="Object", scale=1.0, obj=None):
@@ -1028,52 +1338,83 @@ def _mapping_chain(nt, x, y, coords="Object", scale=1.0, obj=None):
         tc.object = obj
     mp = nt.nodes.new("ShaderNodeMapping")
     mp.location = (x - 200, y)
-    mp.inputs["Scale"].default_value = (scale, scale, scale)
+    mp.inputs["Scale"].default_value = scale if isinstance(scale, tuple) else (scale,) * 3
     nt.links.new(tc.outputs[coords], mp.inputs["Vector"])
     return mp
 
 
 @tool("set_procedural_material", "texturing", "materials",
-      "REPLACE an object's material with a procedural two-color pattern covering all of it "
-      "(wood grain, stone, cells, bricks, checker) built from shader nodes. Not for stripes "
-      "or markings on top of existing paint, and not a single solid color.",
+      "REPLACE the material of an object, or one part of it, with a procedural pattern built "
+      "from shader nodes: wood grain, stone, cells, bricks, checker. Editable, works offline. "
+      "Not for stripes on top of existing paint, and not a single solid color.",
       params={
-          "object": P_obj("object to texture"),
+          "object": P_obj("object to texture (for one part, name the whole object here and the "
+                          "part below)"),
+          "part": P_part("which part of the object, in the user's words, e.g. 'cap', 'body' "
+                         "(empty = the whole object)"),
           "pattern": P_choice("which pattern best matches the request", PATTERNS, "noise"),
-          "color_a": P_color("first pattern color [r, g, b], 0-1", (0.15, 0.1, 0.07)),
-          "color_b": P_color("second pattern color [r, g, b], 0-1 (must differ from the "
-                             "first)", (0.6, 0.45, 0.3)),
+          "color_a": P_color("first (darker) pattern color [r, g, b], 0-1; for wood the grain",
+                             (0.15, 0.08, 0.04)),
+          "color_b": P_color("second (lighter) pattern color [r, g, b], 0-1 (must differ from "
+                             "the first); for wood the wood between the grain",
+                             (0.55, 0.33, 0.16)),
           "scale": P_num("pattern density: how many features per meter (e.g. 2 = 50 cm "
                          "bricks/cells, 10 = fine grain)", 4.0, 0.01, 1000.0),
           "finish": P_choice("which surface finish best matches the request", FINISHES, "matte"),
+          "region": P_internal("the part of the object chosen while planning"),
       })
 def t_procedural(a, st):
     obj = a["object"]
     if all(abs(x - y) < 0.02 for x, y in zip(a["color_a"], a["color_b"])):
         raise ToolError("The two pattern colors are the same, so the pattern wouldn't show")
-    mat, bsdf = _new_material(f"{obj.name}_{a['pattern']}")
+    region = _region_for(obj, a)
+    targets = _region_objects(obj, region)
+    pat = a["pattern"]
+    mat, bsdf = _new_material(f"{(region.replace('#', '_') or obj.name)}_{pat}")
     _apply_finish(bsdf, a["finish"], a["color_a"])
     nt = mat.node_tree
-    node_type, out_name = _PATTERN_NODES[a["pattern"]]
+    node_type, out_name = _PATTERN_NODES[pat]
     tex = nt.nodes.new(node_type)
     tex.location = (bsdf.location.x - 600, bsdf.location.y)
-    # meters, not the bounding box: a pattern keeps its size on long or flat objects
-    mp = _mapping_chain(nt, tex.location.x, tex.location.y, "Object", a["scale"])
+    # meters, not the bounding box, and corrected for the object's own scale
+    k = a["scale"] * _per_world_meter(targets)
+    scale = (k, k, k * 0.25) if pat == "wood" else k  # wood: fibres run lengthwise
+    mp = _mapping_chain(nt, tex.location.x, tex.location.y, "Object", scale)
     nt.links.new(mp.outputs["Vector"], tex.inputs["Vector"])
     _set_input(tex, ["Scale"], 1.0)
+    if pat == "wood":
+        tex.wave_type = 'RINGS'
+        tex.rings_direction = 'Z'
+        _set_input(tex, ["Distortion"], 6.0)
+        _set_input(tex, ["Detail"], 4.0)
+        _set_input(tex, ["Detail Scale"], 2.5)
+        _set_input(tex, ["Detail Roughness"], 0.7)
+        if a["finish"] == "matte":
+            _set_input(bsdf, ["Roughness"], 0.55)
     ramp = nt.nodes.new("ShaderNodeValToRGB")
     ramp.location = (bsdf.location.x - 320, bsdf.location.y)
     ramp.color_ramp.elements[0].color = (*a["color_a"], 1.0)
     ramp.color_ramp.elements[1].color = (*a["color_b"], 1.0)
+    if pat == "wood":  # thin dark grain lines on lighter wood
+        ramp.color_ramp.elements[0].position = 0.08
+        ramp.color_ramp.elements[1].position = 0.45
     nt.links.new(tex.outputs[out_name], ramp.inputs["Fac"])
     nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    if pat in _BUMPY:  # the grain / mortar / pores can be felt, not just seen
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.location = (bsdf.location.x - 320, bsdf.location.y - 260)
+        bump.inputs["Strength"].default_value = _BUMPY[pat]
+        bump.inputs["Distance"].default_value = 0.002
+        nt.links.new(tex.outputs[out_name], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
     _set_viewport_color(mat, [(x + y) / 2 for x, y in zip(a["color_a"], a["color_b"])],
                         a["finish"])
-    mat["v12_pattern"] = (f"{a['pattern']} pattern of {_color_name(a['color_a'])} and "
-                          f"{_color_name(a['color_b'])}, about {a['scale']:g} per meter")
-    _assign_material(obj, mat)
-    return (f"Procedural {a['pattern']} material '{mat.name}' on '{obj.name}' "
-            f"({a['scale']:g} per meter; size it with the Mapping node's Scale)"), obj
+    mat["v12_pattern"] = (f"{'wood-grain' if pat == 'wood' else pat} pattern of "
+                          f"{_color_name(a['color_a'])} and {_color_name(a['color_b'])}, about "
+                          f"{a['scale']:g} per meter")
+    where = _assign_part(obj, a, region, mat)
+    return (f"Procedural {pat} material '{mat.name}' on {where} ({a['scale']:g} per meter; "
+            "size it with the Mapping node's Scale)"), obj
 
 
 # --- stripes and markings ON existing paint ------------------------------------------------
@@ -1292,13 +1633,17 @@ def t_add_stripes(a, st):
 # --- images ------------------------------------------------------------------------------
 
 @tool("apply_image_texture", "texturing", "images",
-      "Put an image file (photo, texture, logo) on an object's surface, mapped with its UVs or "
-      "projected onto it from all sides (box projection, needs no UVs). Keeps the object's "
-      "finish; replaces only its base color.",
+      "Put an image FILE THE USER NAMED (a path to a .png / .jpg on this computer) on an "
+      "object or one part of it, mapped with its UVs or projected from all sides. Only when "
+      "the user gives a file; for 'a wood texture' etc. without a file, use a library texture "
+      "or a procedural pattern.",
       params={
-          "object": P_obj("object to put the image on"),
-          "image_path": P_str("full path of the image file on this computer (png, jpg, …)",
-                              ""),
+          "object": P_obj("object to put the image on (for one part, name the whole object "
+                          "here and the part below)"),
+          "part": P_part("which part of the object, in the user's words (empty = the whole "
+                         "object)"),
+          "image_path": P_str("the full path of the image file exactly as the user wrote it "
+                              "(empty if the user named no file)", ""),
           "mapping": P_choice("how the image is placed", {
               "uv": "Follow the object's UV map (unwrapped automatically if it has none): "
                     "best for models made for textures, labels, characters.",
@@ -1307,48 +1652,176 @@ def t_add_stripes(a, st):
           }, "box"),
           "scale": P_num("for box: how many times the image repeats per meter; for uv: how "
                          "many times it repeats across the UV map", 1.0, 0.001, 1000),
+          "region": P_internal("the part of the object chosen while planning"),
       })
 def t_apply_image(a, st):
     obj = a["object"]
-    _require_mesh(obj)
     path = bpy.path.abspath(a["image_path"].strip().strip('"'))
     if not path or not os.path.isfile(path):
-        raise ToolError(f"Image file not found: '{a['image_path']}'. Give its full path, e.g. "
-                        "C:\\Users\\you\\Pictures\\bricks.jpg")
+        raise ToolError(f"Image file not found: '{a['image_path']}'. Give the full path of a "
+                        "file on this computer, e.g. C:\\Users\\<you>\\Pictures\\my_image.jpg")
     try:
         img = bpy.data.images.load(path, check_existing=True)
     except RuntimeError as e:
         raise ToolError(f"Blender couldn't read that image ({e})")
-    mat = obj.active_material
-    if mat is None or mat.node_tree is None or not any(
-            n.type == 'BSDF_PRINCIPLED' for n in mat.node_tree.nodes):
-        mat, _ = _new_material(f"{obj.name}_image")
-        _apply_finish(next(n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'),
-                      "matte", (0.8, 0.8, 0.8))
-        _assign_material(obj, mat)
+    region = _region_for(obj, a)
+    targets = _region_objects(obj, region)
+    old = _region_material(obj, region)
+    if old is not None and old.node_tree is not None and any(
+            n.type == 'BSDF_PRINCIPLED' for n in old.node_tree.nodes):
+        mat = old.copy()  # keep its finish; the original stays untouched for other parts
+        mat.name = f"{old.name}_image"
+    else:
+        mat, b = _new_material(f"{(region.replace('#', '_') or obj.name)}_image")
+        _apply_finish(b, "matte", (0.8, 0.8, 0.8))
     nt = mat.node_tree
     bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
     note = ""
-    if a["mapping"] == "uv" and not obj.data.uv_layers:
-        t_uv_unwrap({"object": obj, "method": "smart", "island_margin": 0,
-                     "keep_existing": True}, st)
-        note = "; it had no UVs, so it was unwrapped automatically first"
+    if a["mapping"] == "uv":
+        for o in targets:
+            if not o.data.uv_layers:
+                t_uv_unwrap({"object": o, "method": "smart", "island_margin": 0,
+                             "keep_existing": True}, st)
+                note = "; it had no UVs, so it was unwrapped automatically first"
     tex = nt.nodes.new("ShaderNodeTexImage")
     tex.name = tex.label = "V12 Image"
     tex.image = img
     tex.location = (bsdf.location.x - 330, bsdf.location.y)
     if a["mapping"] == "box":
         tex.projection, tex.projection_blend = 'BOX', 0.15
+    k = a["scale"] * (_per_world_meter(targets) if a["mapping"] == "box" else 1.0)
     mp = _mapping_chain(nt, tex.location.x, tex.location.y,
-                        "Object" if a["mapping"] == "box" else "UV", a["scale"])
+                        "Object" if a["mapping"] == "box" else "UV", k)
     nt.links.new(mp.outputs["Vector"], tex.inputs["Vector"])
     nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
     nt.nodes.active = tex
+    where = _assign_part(obj, a, region, mat)
     w, h = img.size
-    return (f"Image '{os.path.basename(path)}' ({w}×{h}) on '{obj.name}' "
+    return (f"Image '{os.path.basename(path)}' ({w}×{h}) on {where} "
             f"({'box projection' if a['mapping'] == 'box' else 'UV mapped'}, repeating "
             f"{a['scale']:g}×{' per meter' if a['mapping'] == 'box' else ''}){note}; adjust "
             "placement with the Mapping node"), obj
+
+
+def prepare_image_texture(cfg, request, step, args, usage, report):
+    """No file named: this isn't the right tool for the step (route it elsewhere)."""
+    path = (args.get("image_path") or "").strip().strip('"')
+    if not path or not re.search(r"\.(png|jpe?g|tiff?|bmp|exr|hdr|webp|tga)$", path, re.I):
+        raise _NoFit("the request names no image file")
+    return args, []
+
+
+# --- library textures (Poly Haven, CC0) -----------------------------------------------------
+
+@tool("apply_library_texture", "texturing", "surfaces",
+      "Cover an object, or one part of it, with a realistic photo-scanned surface from a free "
+      "texture library (Poly Haven, CC0): wood with real grain, stone, brick, concrete, metal, "
+      "fabric, leather, marble, plaster, tiles, ground. Color, roughness and bumps at "
+      "real-world scale; needs no image file and no UVs.",
+      params={
+          "object": P_obj("object to texture (for one part, name the whole object here and the "
+                          "part below)"),
+          "part": P_part("which part of the object, in the user's words, e.g. 'cap', 'body', "
+                         "'table top' (empty = the whole object)"),
+          "query": P_str("the surface to search for, in a few words (e.g. 'oak wood', 'red "
+                         "brick', 'brushed metal')"),
+          "size": P_num("size of one repeat of the texture in meters (0 = its real-world "
+                        "size)", 0.0, 0.0, 1000.0),
+          "mapping": P_choice("how the texture is placed", {
+              "box": "Projected from the six sides at real-world size: works on any model, "
+                     "no UVs needed.",
+              "uv": "Follow the object's UV map: for models whose UVs were made for "
+                    "texturing.",
+          }, "box"),
+          "region": P_internal("the part of the object chosen while planning"),
+          "asset": P_internal("the library texture chosen while planning"),
+          "candidates": P_internal("every texture found, for the thumbnail picker"),
+      },
+      confirm="Downloads a texture from the internet (Poly Haven, CC0) — check the pick before "
+              "you run it")
+def t_library_texture(a, st):
+    cfg = cfg_from_prefs()
+    try:
+        asset = json.loads(a["asset"])
+        asset["title"]
+    except (ValueError, KeyError, TypeError):
+        raise ToolError("No library texture was chosen for this step; plan it again")
+    main = asset_ready(cfg, asset)
+    if not main:
+        raise ToolError(f"'{asset['title']}' isn't downloaded yet; press Run again")
+    folder = os.path.dirname(main)
+    try:
+        with open(os.path.join(folder, "v12_ready.json"), encoding="utf-8") as f:
+            maps = json.load(f).get("maps") or {"diffuse": os.path.basename(main)}
+    except (OSError, ValueError):
+        maps = {"diffuse": os.path.basename(main)}
+    obj = a["object"]
+    region = _region_for(obj, a)
+    targets = _region_objects(obj, region)
+    note = ""
+    if a["mapping"] == "uv":
+        for o in targets:
+            if not o.data.uv_layers:
+                t_uv_unwrap({"object": o, "method": "smart", "island_margin": 0,
+                             "keep_existing": True}, st)
+                note = "; it had no UVs, so it was unwrapped automatically first"
+    size = a["size"] or float(asset.get("size_m") or 0) or 1.0
+    mat = _pbr_material(asset["title"], {k: os.path.join(folder, v) for k, v in maps.items()},
+                        a["mapping"], (1.0 / size) * _per_world_meter(targets)
+                        if a["mapping"] == "box" else 1.0)
+    mat["v12_texture"] = f"photo texture '{asset['title']}' from Poly Haven"
+    where = _assign_part(obj, a, region, mat)
+    _add_credit(f"Texture \"{asset['title']}\" by {asset['author']} — {asset['page']} — "
+                f"CC0 (no credit required). Powered by Poly Haven.")
+    have = ", ".join(k for k in ("color", "roughness", "bumps", "metal") if
+                     {"color": "diffuse", "roughness": "rough", "bumps": "normal",
+                      "metal": "metal"}[k] in maps)
+    return (f"'{asset['title']}' (Poly Haven, CC0) on {where}: {have}; one repeat = "
+            f"{size:g} m ({'box projection' if a['mapping'] == 'box' else 'UV mapped'}){note}. "
+            "Resize it with the Mapping node's Scale"), obj
+
+
+def _pbr_material(name, maps, mapping, scale):
+    """Image maps -> one Principled material: color (sRGB), roughness / metal / normal
+    (non-color), all sharing one editable Mapping node."""
+    mat, bsdf = _new_material(name)
+    nt = mat.node_tree
+    x, y = bsdf.location.x - 420, bsdf.location.y
+    mp = _mapping_chain(nt, x - 300, y, "Object" if mapping == "box" else "UV", scale)
+    nodes = {}
+    for i, key in enumerate(("diffuse", "rough", "metal", "normal")):
+        if key not in maps or not os.path.isfile(maps[key]):
+            continue
+        img = bpy.data.images.load(maps[key], check_existing=True)
+        if key != "diffuse":
+            try:
+                img.colorspace_settings.name = 'Non-Color'
+            except TypeError:
+                pass
+        t = nt.nodes.new("ShaderNodeTexImage")
+        t.image, t.label = img, key
+        t.location = (x, y - 280 * i)
+        if mapping == "box":
+            t.projection, t.projection_blend = 'BOX', 0.2
+        nt.links.new(mp.outputs["Vector"], t.inputs["Vector"])
+        nodes[key] = t
+    if "diffuse" not in nodes:
+        raise ToolError(f"The texture '{name}' has no color image")
+    nt.links.new(nodes["diffuse"].outputs["Color"], bsdf.inputs["Base Color"])
+    if "rough" in nodes:
+        nt.links.new(nodes["rough"].outputs["Color"], bsdf.inputs["Roughness"])
+    if "metal" in nodes:
+        nt.links.new(nodes["metal"].outputs["Color"], bsdf.inputs["Metallic"])
+    if "normal" in nodes:
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nm.location = (x + 220, y - 840)
+        nt.links.new(nodes["normal"].outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    nt.nodes.active = nodes["diffuse"]  # what Workbench shows
+    avg = _image_average(nodes["diffuse"].image)
+    _set_viewport_color(mat, avg or (0.6, 0.6, 0.6),
+                        "matte" if "rough" in nodes else "glossy")
+    return mat
 
 
 # --- UV unwrapping -----------------------------------------------------------------------
@@ -4091,6 +4564,8 @@ def _describe_candidate(c):
     bits = [f'"{c["title"]}" by {c["author"]}', c["source_label"], c["license_label"]]
     if c.get("faces"):
         bits.append(f"{c['faces']:,} faces")
+    if c.get("size_m"):
+        bits.append(f"{c['size_m']:g} m across in real life")
     if c.get("tags"):
         bits.append("tags: " + ", ".join(c["tags"][:8]))
     return "; ".join(bits)
@@ -4140,7 +4615,8 @@ def fetch_thumbnails(cfg, cands, report):
     return jev
 
 
-def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None):
+def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None,
+               noun="model"):
     """Jev chooses among the candidates (with up to 4 thumbnails) or answers 'none'.
     Returns (pick or None, confidence, top, thumbnails seen, {candidate index: probability})."""
     keyed = {f"m{i + 1}": c for i, c in enumerate(cands)}
@@ -4150,16 +4626,18 @@ def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None)
         jev_images = fetch_thumbnails(cfg, cands, report)
     thumbs = [(f"m{i + 1}", img) for i, img in sorted(jev_images.items())][:4]
     head = (f"User request: {request}\nThis step: {step}\nSearched for: {query}\n"
-            "Candidate models:\n" + "\n".join(f"{k}: {v}" for k, v in crit.items()
+            f"Candidate {noun}s:\n" + "\n".join(f"{k}: {v}" for k, v in crit.items()
                                              if k != "none"))
     state = [head + ("\nThumbnails follow, each after its label." if thumbs else "")]
     for k, (mime, b64) in thumbs:
         state += [f"Thumbnail of {k}", {"type": "image_url",
                                          "image_url": {"url": f"data:{mime};base64,{b64}"}}]
     q = {"pick": {"type": "choice", "criteria": crit, "instructions":
-                  "Which candidate model best matches what the user asked for? Use the "
-                  "thumbnails to check color and shape. Choose none if nothing fits."}}
-    report("Jev: choosing a model…")
+                  f"Which candidate {noun} best matches what the user asked for? Use the "
+                  "thumbnails to check color and "
+                  f"{'pattern' if noun == 'texture' else 'shape'}. Choose none if nothing "
+                  "fits."}}
+    report(f"Jev: choosing a {noun}…")
     try:
         ans = jev_ask(cfg, state if thumbs else state[0], q, usage)
     except ServiceError as e:
@@ -4174,7 +4652,8 @@ def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None)
 
 
 _ASSET_KEYS = ("source", "source_label", "id", "title", "author", "author_url", "license",
-               "license_label", "license_url", "page", "faces", "size_mb", "tags", "download")
+               "license_label", "license_url", "page", "faces", "size_mb", "tags", "download",
+               "kind", "size_m")
 
 
 def _query_variants(query, step):
@@ -4503,7 +4982,9 @@ def download_assets(cfg, assets, report):
             done.append((a["title"], "cached"))
             continue
         try:
-            if a["source"] == "polyhaven":
+            if a["source"] == "polyhaven" and a.get("kind") == "texture":
+                _download_polyhaven_texture(cfg, a, report)
+            elif a["source"] == "polyhaven":
                 _download_polyhaven(cfg, a, report)
             elif a["source"] == "sketchfab":
                 _download_sketchfab(cfg, a, report)
@@ -4523,7 +5004,160 @@ def download_assets(cfg, assets, report):
     return {"done": done}
 
 
+# --- library textures --------------------------------------------------------------------
+
+def search_polyhaven_textures(cfg, query):
+    """Poly Haven texture search (CC0). Each texture knows its real-world size."""
+    if "textures" not in _PH_CACHE:
+        _PH_CACHE["textures"] = _http_json("GET", POLYHAVEN_API + "/assets?type=textures",
+                                           timeout=30)
+    out = []
+    for aid, a in (_PH_CACHE["textures"] or {}).items():
+        if not isinstance(a, dict):
+            continue
+        tags = [str(x) for x in (a.get("tags") or [])] + \
+            [str(x) for x in (a.get("categories") or [])]
+        if isinstance(a.get("category"), str):
+            tags += [w for w in re.split(r"[/&]", a["category"]) if w.strip()]
+        attrs = a.get("attributes") or {}
+        if (attrs.get("aerial")):  # drone shots: kilometre-scale, useless on an object
+            continue
+        title = a.get("name") or aid
+        score = _text_score(query, title, tags)
+        if score <= 0:
+            continue
+        dims = [d for d in (a.get("dimensions") or []) if isinstance(d, (int, float)) and d > 0]
+        authors = a.get("authors") or {}
+        label, url = license_label_url("cc0")
+        out.append({
+            "source": "polyhaven", "source_label": "Poly Haven", "kind": "texture", "id": aid,
+            "title": title, "author": ", ".join(authors) if isinstance(authors, dict) and
+            authors else "Poly Haven", "license": "cc0", "license_label": label,
+            "license_url": url, "page": f"https://polyhaven.com/a/{aid}",
+            "thumb": _ph_thumb(a.get("thumbnail_url") or
+                               f"https://cdn.polyhaven.com/asset_img/thumbs/{aid}.png"),
+            "size_m": round(min(dims) / 1000.0, 3) if dims else None, "faces": None,
+            "size_mb": None, "tags": tags[:12], "score": score})
+    out.sort(key=lambda c: -c["score"])
+    return out[:8]
+
+
+def prepare_library_texture(cfg, request, step, args, usage, report):
+    """Planning hook: search the texture library, Jev picks with the thumbnails."""
+    if not cfg.get("use_polyhaven", True):
+        raise StepBlocked("The texture library is switched off (tick 'Search Poly Haven' in "
+                          "the preferences), or ask for a procedural pattern instead.")
+    cands, ids, tried = [], set(), []
+    for q in _query_variants(args.get("query") or step, step):
+        if len(cands) >= 6:
+            break
+        tried.append(q)
+        report(f"Searching Poly Haven textures for '{q}'…")
+        try:
+            found = search_polyhaven_textures(cfg, q)
+        except _HTTPFail as e:
+            raise StepBlocked(f"Poly Haven error {e.code}; try again, or ask for a procedural "
+                              "pattern instead.")
+        except _ConnFail as e:
+            raise StepBlocked(f"Can't reach Poly Haven ({e}); ask for a procedural pattern "
+                              "instead, which works offline.")
+        for c in found:
+            if c["id"] not in ids:
+                ids.add(c["id"])
+                cands.append(c)
+    cands = cands[:8]
+    if not cands:
+        raise StepBlocked("No texture found for " + " / ".join(f"'{q}'" for q in tried) +
+                          "; try other words (e.g. 'oak', 'walnut', 'pine'), or ask for a "
+                          "procedural pattern.")
+    jev_images = fetch_thumbnails(cfg, cands, report)
+    pick, conf, top, n_thumbs, per = pick_asset(cfg, request, step, args.get("query") or step,
+                                                cands, usage, report, jev_images,
+                                                noun="texture")
+    args["candidates"] = json.dumps([_candidate_record(c, per.get(i))
+                                     for i, c in enumerate(cands)])
+    if pick is None or conf < cfg["reject"]:
+        args["asset"] = ""
+        raise StepBlocked(f"Jev doesn't think any of the {len(cands)} textures found fits "
+                          f"({_fmt_top(top)}). Pick one below if it does, or remove this step.",
+                          step_args=args)
+    args["asset"] = json.dumps({k: pick.get(k) for k in _ASSET_KEYS})
+    size = f", {pick['size_m']:g} m across in real life" if pick.get("size_m") else ""
+    notes = [f"Uses '{pick['title']}' by {pick['author']} (Poly Haven, CC0{size})",
+             f"Jev's pick of {len(cands)} textures ({conf:.0%}); choose another below"]
+    if conf < cfg["auto"]:
+        notes.append(f"Jev unsure ({_fmt_top(top)})")
+    return args, notes
+
+
+_MAP_KEYS = {"diffuse": ("diffuse", "diff", "albedo", "color", "col", "basecolor",
+                         "base_color"),
+             "rough": ("rough", "roughness"), "normal": ("nor_gl", "normal_gl", "normal"),
+             "metal": ("metal", "metallic", "metalness")}
+
+
+def _download_polyhaven_texture(cfg, a, report):
+    files = _http_json("GET", f"{POLYHAVEN_API}/files/{urllib.parse.quote(a['id'])}",
+                       timeout=30)
+    want = cfg.get("texture_res", "2k")
+    order = [want] + [r for r in ("2k", "1k", "4k", "8k") if r != want]
+    limit = int(cfg.get("max_download_mb", 150) * 1e6)
+    lower = {str(k).lower(): v for k, v in (files or {}).items() if isinstance(v, dict)}
+    jobs = {}
+    for role, names in _MAP_KEYS.items():
+        tree = next((lower[n] for n in names if n in lower), None)
+        if not tree:
+            continue
+        res = next((r for r in order if isinstance(tree.get(r), dict)), None)
+        if res is None:
+            continue
+        fmt = next((f for f in ("jpg", "png") if isinstance(tree[res].get(f), dict)), None)
+        if fmt is None:
+            continue
+        jobs[role] = (tree[res][fmt], fmt)
+    if "diffuse" not in jobs:
+        raise ServiceError(f"Poly Haven has no color image for '{a['title']}'.")
+    total = sum(int(f.get("size") or 0) for f, _ in jobs.values())
+    if total > limit:
+        raise ServiceError(f"'{a['title']}' is {total / 1e6:.0f} MB, over your "
+                           f"{limit / 1e6:.0f} MB limit.")
+    tmp = asset_dir(cfg, a) + ".part"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    maps, got = {}, 0
+    for i, (role, (f, fmt)) in enumerate(jobs.items()):
+        url = str(f.get("url") or "")
+        if not url.lower().startswith("https://"):
+            raise ServiceError(f"Poly Haven gave a non-HTTPS link for '{a['title']}'; refused.")
+        report(f"Downloading '{a['title']}' from Poly Haven: {role} map ({i + 1} of "
+               f"{len(jobs)})…")
+        data = _http_bytes(url, timeout=120, max_bytes=max(1, limit - got))
+        got += len(data)
+        if f.get("md5") and hashlib.md5(data).hexdigest() != f["md5"]:
+            raise ServiceError(f"The {role} map of '{a['title']}' arrived damaged (checksum).")
+        if not (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"):
+            raise ServiceError(f"The {role} map of '{a['title']}' isn't an image; refused.")
+        rel = f"{role}.{fmt}"
+        with open(os.path.join(tmp, rel), "wb") as fh:
+            fh.write(data)
+        maps[role] = rel
+    with open(os.path.join(tmp, "maps.json"), "w", encoding="utf-8") as fh:
+        json.dump(maps, fh)
+    final = _finish_download(cfg, a, tmp, maps["diffuse"])
+    ready = os.path.join(os.path.dirname(final), "v12_ready.json")
+    with open(ready, encoding="utf-8") as fh:
+        info = json.load(fh)
+    info["maps"] = maps
+    with open(ready, "w", encoding="utf-8") as fh:
+        json.dump(info, fh)
+    return final
+
+
 TOOLS["import_asset"]["prepare"] = prepare_import_asset
+TOOLS["import_asset"]["downloads"] = True
+TOOLS["apply_library_texture"]["prepare"] = prepare_library_texture
+TOOLS["apply_library_texture"]["downloads"] = True
+TOOLS["apply_image_texture"]["prepare"] = prepare_image_texture
 
 # =============================================================================
 # 12. Planner (background thread)
@@ -4562,6 +5196,9 @@ animation and transforms of Car Rig". For a rigged vehicle, its rig covers all i
 delete every keyframe in the scene: "Delete all animation in the scene".
 - Stripes or markings on something that already has paint go ON the paint, in ONE step: "Add \
 black twin racing stripes to Car Rig". Don't replace its material with a pattern.
+- To texture or color one PART of an object, name the object and the part in the user's \
+words, one step per part: "Give the cap of Perfume Bottle a wood texture", "Make the body of \
+Perfume Bottle clear glass". Don't invent part names; V12 works out which piece is meant.
 - To position or aim several existing cameras around something, use ONE step: "Arrange all \
 cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
 lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
@@ -4740,10 +5377,22 @@ def scene_snapshot():
                                        f"left, then right' or 'Drive {a.name} 10 m forward'"})
     active = vl.objects.active
     selected = [o.name for o in vl.objects if o.select_get()][:20]
+    parts, top_of = {}, {}
+    for o in allo:
+        t = _top_level(o)
+        top_of[o.name.lower()] = t.name.lower()
+    for t in [o for o in allo if o.parent is None][:40]:
+        try:
+            regs = _part_regions(t)
+        except Exception:
+            regs = []
+        if regs:
+            parts[t.name.lower()] = [{"id": r["id"], "desc": r["desc"]} for r in regs]
     out = {"active_object": active.name if active else None, "selected": selected,
            "object_count": len(allo), "objects": objs,
            "frame_range": [sc.frame_start, sc.frame_end], "fps": round(_fps(), 3),
-           "render_engine": sc.render.engine, "_all_names": [o.name for o in allo]}
+           "render_engine": sc.render.engine, "_all_names": [o.name for o in allo],
+           "_parts": parts, "_top_of": top_of}
     if rigs:
         out["vehicle_rigs"] = rigs
     if len(objs) < len(allo):
@@ -4786,7 +5435,7 @@ _SCOPE = ("Route THIS STEP by its own words ('this_step'). The user's request is
           "other steps of the plan handle the rest of it. ")
 
 
-def jev_route(cfg, prompt, instr, scene, usage):
+def jev_route(cfg, prompt, instr, scene, usage, exclude=()):
     """Three-tier routing with backtracking. Returns (tool_name, min_confidence, route_lines).
 
     If Jev is torn between two areas or categories (both plausible, together likely), it
@@ -4803,6 +5452,9 @@ def jev_route(cfg, prompt, instr, scene, usage):
         state["vehicle_rigs"] = [f"{r['rig']} rigs {r['vehicle']} (wheels "
                                  f"{', '.join(r['wheels'])})" for r in scene["vehicle_rigs"]]
     route, confs, rerouted = [], [], []
+
+    def tools_in(sub, cat=None):  # minus tools that already turned this step down
+        return {k: v for k, v in _tools_in(sub, cat).items() if k not in exclude}
 
     def ask(label, instructions, options, fallible):
         """Returns (choice, None) when confident, or (None, top-two options) when split.
@@ -4842,17 +5494,18 @@ def jev_route(cfg, prompt, instr, scene, usage):
     def in_subsystem(sub):
         tried = []
         while True:
-            cats = {k: v for k, v in CATEGORIES[sub].items() if k not in tried}
+            cats = {k: v for k, v in CATEGORIES[sub].items() if k not in tried and
+                    tools_in(sub, k)}
             if not cats:
                 raise _NoFit(f"No kind of {sub} operation fits this step")
             cat, pair = ask("category", f"Within {sub}, which kind of operation is this step?"
                             + tried_note(tried, "kind"), cats, True)
             if pair:
-                return flat(" + ".join(pair), {**_tools_in(sub, pair[0]),
-                                               **_tools_in(sub, pair[1])})
+                return flat(" + ".join(pair), {**tools_in(sub, pair[0]),
+                                               **tools_in(sub, pair[1])})
             try:
                 tname, pair = ask("tool", "Which tool performs exactly this step?",
-                                  _tools_in(sub, cat), True)
+                                  tools_in(sub, cat), True)
             except _NoFit:
                 if len(rerouted) >= MAX_REROUTES:
                     raise
@@ -4867,12 +5520,12 @@ def jev_route(cfg, prompt, instr, scene, usage):
 
     tried_subs = []
     while True:
-        subs = {k: v for k, v in SUBSYSTEMS.items() if k not in tried_subs}
+        subs = {k: v for k, v in SUBSYSTEMS.items() if k not in tried_subs and tools_in(k)}
         sub, pair = ask("subsystem", "Which area of Blender handles this step of the request?"
                         + tried_note(tried_subs, "area"), subs, False)
         try:
             if pair:
-                tname = flat(" + ".join(pair), {**_tools_in(pair[0]), **_tools_in(pair[1])})
+                tname = flat(" + ".join(pair), {**tools_in(pair[0]), **tools_in(pair[1])})
             else:
                 tname = in_subsystem(sub)
             break
@@ -5043,6 +5696,37 @@ def build_plan(cfg, prompt, scene, report):
     return {"plan": plan, "usage": usage}
 
 
+def _resolve_parts(cfg, prompt, instr, tdef, args, scene, usage, step, report, i):
+    """Part words ('the bottle cap') -> a real region of the model, decided by Jev now so the
+    plan shows which piece will change. Objects made earlier in this plan are resolved when
+    the step runs instead."""
+    notes = []
+    for k, spec in tdef["params"].items():
+        words = (args.get(k) or "").strip() if spec.get("part_of") else ""
+        if not words:
+            continue
+        ref = (args.get(spec["part_of"]) or "").strip().lower()
+        top = scene.get("_top_of", {}).get(ref, ref)
+        regions = scene.get("_parts", {}).get(top)
+        if not regions:
+            if ref in scene.get("_top_of", {}):
+                notes.append(f"'{args.get(spec['part_of'])}' is a single piece, so '{words}' "
+                             "means all of it")
+            else:
+                notes.append(f"which part is '{words}' will be decided when it runs")
+            continue
+        report(f"Jev: which part is '{words}' (step {i + 1})…")
+        rid, conf, top3 = resolve_part(cfg, prompt, instr, words, regions, usage)
+        args["region"] = rid
+        desc = next((r["desc"] for r in regions if r["id"] == rid), "the whole object")
+        step["route"].append(f"part '{words}': {rid or 'whole'} {conf:.0%}  "
+                             f"[{_fmt_top(top3)}]")
+        notes.append(f"'{words}' = {desc.split(';')[0]} (Jev {conf:.0%})")
+        if conf < cfg["auto"]:
+            notes.append(f"Jev unsure which part is '{words}'")
+    return notes
+
+
 def route_steps(cfg, prompt, steps, scene, report, usage):
     """Route each step to a tool, fill its arguments, and gate it. `prompt` is always the
     user's own request, so safety checks (e.g. 'did they ask to delete?') use their words."""
@@ -5055,71 +5739,88 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
                 "reason": "", "confidence": 0.0, "route": []}
         plan.append(step)
         try:
-            report(f"Jev: routing step {i + 1}/{len(steps)}…")
-            tname, conf, route = jev_route(cfg, prompt, instr, scene, usage)
-            tdef = TOOLS[tname]
-            step.update(tool=tname, confidence=conf, route=route)
-            notes = []
-            back = next((ln for ln in route if ln.startswith("re-routed after: ")), None)
-            if back:
-                notes.append(f"Jev's first choice ({back[17:]}) had no tool for this step, so "
-                             "it was routed again — check it")
+            excluded, prior_route = [], []
+            while True:
+                report(f"Jev: routing step {i + 1}/{len(steps)}…")
+                tname, conf, route = jev_route(cfg, prompt, instr, scene, usage, excluded)
+                route = prior_route + route
+                tdef = TOOLS[tname]
+                step.update(tool=tname, confidence=conf, route=route)
+                if excluded:
+                    conf = min(conf, cfg["auto"] - 0.01)
+                    step["confidence"] = conf
+                notes = []
+                back = next((ln for ln in route if ln.startswith("re-routed after: ")), None)
+                if back:
+                    notes.append(f"Jev's first choice ({back[17:]}) had no tool for this step, so "
+                                 "it was routed again — check it")
 
-            # Numeric / name arguments: local model, constrained by a JSON schema
-            llm_params = {k: s for k, s in tdef["params"].items()
-                          if s["kind"] not in ("choice", "internal")}
-            raw = {}
-            if llm_params:
-                report(f"Planner: arguments for step {i + 1}…")
-                earlier = [f"{j + 1}. {p['instruction']} -> {p['tool'] or 'blocked'} "
-                           f"{json.dumps(p['args'])}" for j, p in enumerate(plan[:-1])]
-                user = (f"Tool: {tname} — {tdef['description']}\nArguments:\n" +
-                        "\n".join(_param_doc(k, s) for k, s in llm_params.items()) +
-                        f"\n\nScene: {json.dumps(_llm_scene(scene))}\nEarlier steps in this plan:\n" +
-                        ("\n".join(earlier) or "(none)") +
-                        f"\n\nFull request: {prompt}\nThis step: {instr}")
-                schema = {"type": "object",
-                          "properties": {k: _schema_for(s) for k, s in llm_params.items()},
-                          "required": list(llm_params)}
-                raw = llm_json(cfg, FILL_SYSTEM, user, schema, usage)
+                # Numeric / name arguments: local model, constrained by a JSON schema
+                llm_params = {k: s for k, s in tdef["params"].items()
+                              if s["kind"] not in ("choice", "internal")}
+                raw = {}
+                if llm_params:
+                    report(f"Planner: arguments for step {i + 1}…")
+                    earlier = [f"{j + 1}. {p['instruction']} -> {p['tool'] or 'blocked'} "
+                               f"{json.dumps(p['args'])}" for j, p in enumerate(plan[:-1])]
+                    user = (f"Tool: {tname} — {tdef['description']}\nArguments:\n" +
+                            "\n".join(_param_doc(k, s) for k, s in llm_params.items()) +
+                            f"\n\nScene: {json.dumps(_llm_scene(scene))}\nEarlier steps in this plan:\n" +
+                            ("\n".join(earlier) or "(none)") +
+                            f"\n\nFull request: {prompt}\nThis step: {instr}")
+                    schema = {"type": "object",
+                              "properties": {k: _schema_for(s) for k, s in llm_params.items()},
+                              "required": list(llm_params)}
+                    raw = llm_json(cfg, FILL_SYSTEM, user, schema, usage)
 
-            # Discrete options: Jev, all in one batched request
-            choice_params = {k: s for k, s in tdef["params"].items() if s["kind"] == "choice"}
-            if choice_params:
-                report(f"Jev: options for step {i + 1}…")
-                qs = {k: {"type": "choice", "instructions":
-                          f"Decide for THIS step only ({s['desc']}). The other steps of the "
-                          "plan already do the rest of the request, so pick what this step's "
-                          "own words ask for.", "criteria": s["options"]}
-                      for k, s in choice_params.items()}
-                others = [f"{j + 1}. {x}" for j, x in enumerate(steps) if j != i]
-                jstate = {"user_request": prompt, "this_step": instr}
-                if others:
-                    jstate["other_steps_in_plan"] = others
-                answers = jev_ask(cfg, jstate, qs, usage)
-                for k, s in choice_params.items():
-                    ch, c, top = _choice_result(answers.get(k, {}))
-                    if ch in s["options"] and c >= cfg["reject"]:
-                        raw[k] = ch
-                        step["route"].append(f"{k}: {ch} {c:.0%}")
-                        if c < cfg["auto"]:
-                            notes.append(f"Jev unsure about {k} ({_fmt_top(top)})")
-                    elif top and top[0][0] in s["options"]:
-                        raw[k] = top[0][0]  # Jev's best guess beats a blind default
-                        step["route"].append(f"{k}: {top[0][0]} {top[0][1]:.0%} (best guess)")
-                        notes.append(f"Jev unsure about {k}; took its best guess "
-                                     f"'{top[0][0]}' ({_fmt_top(top)})")
-                    else:
-                        raw[k] = s["default"]
-                        notes.append(f"Jev unsure about {k}; using '{s['default']}'")
+                # Discrete options: Jev, all in one batched request
+                choice_params = {k: s for k, s in tdef["params"].items() if s["kind"] == "choice"}
+                if choice_params:
+                    report(f"Jev: options for step {i + 1}…")
+                    qs = {k: {"type": "choice", "instructions":
+                              f"Decide for THIS step only ({s['desc']}). The other steps of the "
+                              "plan already do the rest of the request, so pick what this step's "
+                              "own words ask for.", "criteria": s["options"]}
+                          for k, s in choice_params.items()}
+                    others = [f"{j + 1}. {x}" for j, x in enumerate(steps) if j != i]
+                    jstate = {"user_request": prompt, "this_step": instr}
+                    if others:
+                        jstate["other_steps_in_plan"] = others
+                    answers = jev_ask(cfg, jstate, qs, usage)
+                    for k, s in choice_params.items():
+                        ch, c, top = _choice_result(answers.get(k, {}))
+                        if ch in s["options"] and c >= cfg["reject"]:
+                            raw[k] = ch
+                            step["route"].append(f"{k}: {ch} {c:.0%}")
+                            if c < cfg["auto"]:
+                                notes.append(f"Jev unsure about {k} ({_fmt_top(top)})")
+                        elif top and top[0][0] in s["options"]:
+                            raw[k] = top[0][0]  # Jev's best guess beats a blind default
+                            step["route"].append(f"{k}: {top[0][0]} {top[0][1]:.0%} (best guess)")
+                            notes.append(f"Jev unsure about {k}; took its best guess "
+                                         f"'{top[0][0]}' ({_fmt_top(top)})")
+                        else:
+                            raw[k] = s["default"]
+                            notes.append(f"Jev unsure about {k}; using '{s['default']}'")
 
-            args, cnotes = coerce_args(tdef, raw)
-            step["args"] = args
-            if tdef.get("prepare"):  # e.g. search the model libraries; Jev picks the model
-                args, pnotes = tdef["prepare"](cfg, prompt, instr, args, usage, report)
-                cnotes += pnotes
-            notes += cnotes
-            step["args"] = args
+                args, cnotes = coerce_args(tdef, raw)
+                step["args"] = args
+                if tdef.get("prepare"):  # e.g. search the model libraries; Jev picks the model
+                    try:
+                        args, pnotes = tdef["prepare"](cfg, prompt, instr, args, usage, report)
+                    except _NoFit as e:  # this tool can't do the step after all: route again
+                        if len(excluded) >= 2:
+                            raise StepBlocked(f"No tool fits this step ({tname}: {e})")
+                        excluded.append(tname)
+                        prior_route = route + [f"  ↳ {tname} turned it down ({e}); "
+                                               "routing again"]
+                        continue
+                    cnotes += pnotes
+                cnotes += _resolve_parts(cfg, prompt, instr, tdef, args, scene, usage, step,
+                                         report, i)
+                notes += cnotes
+                step["args"] = args
+                break
 
             # Object references must exist now or be created earlier in this plan
             for k, s in tdef["params"].items():
@@ -5425,19 +6126,29 @@ def _show_textures_in_solid_view(mat):
 
 
 def _has_shader_pattern(mat):
-    """True if the material's look comes from shader nodes Workbench can't show."""
+    """True if the material's look comes from shader nodes Workbench can't show: patterns,
+    box-projected images, glass."""
     if mat is None or mat.node_tree is None:
         return False
+    b = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    for name in ("Transmission Weight", "Transmission"):
+        if b is not None and name in b.inputs and b.inputs[name].default_value > 0.5:
+            return True
+    if any(n.bl_idname == "ShaderNodeTexImage" and n.projection == 'BOX'
+           for n in mat.node_tree.nodes):
+        return True
     return mat.get("v12_stripes") is not None or any(
         n.bl_idname.startswith("ShaderNodeTex") and n.bl_idname not in
         ("ShaderNodeTexImage", "ShaderNodeTexEnvironment", "ShaderNodeTexCoord")
         for n in mat.node_tree.nodes)
 
 
-def _material_desc(obj, short=False):
+def _material_desc(obj, short=False, mat=None):
     """e.g. 'glossy metallic light grey (metallic 1.00, roughness 0.08)'; short=True leaves
-    out the numbers (but keeps stripes and patterns)."""
-    mats = [sl.material for sl in getattr(obj, "material_slots", []) if sl.material]
+    out the numbers (but keeps stripes and patterns). mat: describe this one instead of the
+    object's first material."""
+    mats = [mat] if mat is not None else \
+        [sl.material for sl in getattr(obj, "material_slots", []) if sl.material]
     if not mats:
         return "no material"
     m = mats[0]
@@ -5461,6 +6172,8 @@ def _material_desc(obj, short=False):
                         "band" else "around the middle"))
         elif m.get("v12_pattern"):
             extra = f", a {m['v12_pattern']}"
+        elif m.get("v12_texture"):
+            extra = f", {m['v12_texture']}"
         patterned = base.is_linked
         if not patterned:
             rgb = list(base.default_value[:3])
@@ -5597,6 +6310,12 @@ def scene_facts(focus=()):
                      f"{lo.z:.2f}, top z {hi.z:.2f}; {'; '.join(rel[:3])}.")
         based = [x for x in parts if x.get("v12_base_piece")]
         parts = [x for x in parts if not x.get("v12_base_piece")]
+        if o in focus_roots and len([x for x in [o, *parts] if x.type == 'MESH']) == 1:
+            try:  # one mesh holding several pieces / materials: describe each one
+                for r in _part_regions(o)[:8]:
+                    lines.append(f"  - {r['desc']}.")
+            except Exception:
+                pass
         for x in based:
             lines.append(f"  - {x.name}: a ground/display piece that came with the model (not "
                          "counted in its size).")
@@ -6318,6 +7037,13 @@ class V12Preferences(bpy.types.AddonPreferences):
     use_polyhaven: bpy.props.BoolProperty(
         name="Search Poly Haven", default=True,
         description="Free CC0 models, no account needed (mostly props, furniture, plants)")
+    texture_res: bpy.props.EnumProperty(
+        name="Texture resolution", default="2k",
+        items=[("1k", "1K", "Fast downloads (~2-5 MB a texture); fine for small or distant "
+                            "objects"),
+               ("2k", "2K", "Good detail for most close-ups (~5-15 MB a texture)"),
+               ("4k", "4K", "Very detailed, large downloads (~20-60 MB a texture)")],
+        description="Size of the library textures V12 downloads (Poly Haven)")
     use_icosa: bpy.props.BoolProperty(
         name="Search Icosa Gallery", default=True,
         description="No account needed. The open-source home of the old Google Poly library: "
@@ -6404,6 +7130,7 @@ class V12Preferences(bpy.types.AddonPreferences):
         box.label(text="Model libraries — free models, license-checked", icon='ASSET_MANAGER')
         row = box.row()
         row.prop(self, "use_polyhaven")
+        row.prop(self, "texture_res")
         row.prop(self, "keep_imported_cameras")
         row = box.row()
         row.prop(self, "use_icosa")
@@ -6450,6 +7177,7 @@ class _Defaults:
     max_views = 4
     vision_planner = True
     use_polyhaven = True
+    texture_res = "2k"
     use_icosa = True
     icosa_paintings = False
     sketchfab_token = ""
@@ -6524,6 +7252,7 @@ def cfg_from_prefs():
         "jev_url_overridden": overridden,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
         "use_polyhaven": p.use_polyhaven, "sketchfab_token": p.sketchfab_token.strip(),
+        "texture_res": p.texture_res,
         "polypizza_key": p.polypizza_key.strip(),
         "use_icosa": p.use_icosa, "icosa_paintings": p.icosa_paintings,
         "allow_sa": p.allow_sa, "allow_nc": p.allow_nc,
@@ -6730,7 +7459,7 @@ def _do_run(st):
     cfg_dl = cfg_from_prefs()
     pending = []
     for s in todo:
-        if s.tool == "import_asset":
+        if TOOLS.get(s.tool, {}).get("downloads"):
             try:
                 a = json.loads(json.loads(s.args_json).get("asset") or "{}")
             except ValueError:
@@ -6738,7 +7467,7 @@ def _do_run(st):
             if a and not asset_ready(cfg_dl, a):
                 pending.append(a)
     if pending:  # fetch first (background), then run the whole plan
-        st.status = f"Downloading {len(pending)} model(s)…"
+        st.status = f"Downloading {len(pending)} model(s) / texture(s)…"
         log("DOWNLOAD " + "; ".join(f"{a['title']} ({a['source_label']})" for a in pending))
         _start_job(download_assets, (cfg_dl, pending), _after_download,
                    on_error=lambda m: f"{m} Nothing in the scene was changed.")
@@ -7004,9 +7733,9 @@ class V12_OT_fix(bpy.types.Operator):
 
 class V12_OT_pick_asset(bpy.types.Operator):
     bl_idname = "v12.pick_asset"
-    bl_label = "Use this model"
-    bl_description = ("Use this model for the step. You still approve the download (OK) and "
-                      "press Run; nothing is downloaded before that")
+    bl_label = "Use this"
+    bl_description = ("Use this model or texture for the step. You still approve the download "
+                      "(OK) and press Run; nothing is downloaded before that")
     step: bpy.props.IntProperty()
     index: bpy.props.IntProperty()
 
@@ -7024,7 +7753,7 @@ class V12_OT_pick_asset(bpy.types.Operator):
         s.args_json = json.dumps(args)
         lic = c.get("license_label") or c.get("license")
         s.reason = (f"Downloads '{c['title']}' by {c['author']} from {c['source_label']} — "
-                    f"{lic}; your pick; {TOOLS['import_asset']['confirm']}")
+                    f"{lic}; your pick; {TOOLS[s.tool]['confirm']}")
         s.status, s.approved = "confirm", False
         waiting = f"waits for step {self.step + 1}, which makes"
         for later in list(st.steps)[self.step + 1:]:
@@ -7132,7 +7861,8 @@ def _draw_candidates(layout, step_index, s, width):
     if not cands or s.status == "done":
         return
     box = layout.box()
-    box.label(text="Models found — Use one, or open its page", icon='IMAGE_DATA')
+    noun = "Textures" if s.tool == "apply_library_texture" else "Models"
+    box.label(text=f"{noun} found — Use one, or open its page", icon='IMAGE_DATA')
     sc = _ui_scale()
     cols = 2 if width >= 260 * sc else 1
     chars = max(10, int((width / cols - 30 * sc) / (7.0 * sc)))
@@ -7220,7 +7950,7 @@ class V12_PT_panel(bpy.types.Panel):
                     _wrap(sb, s.reason, width - 20, icon='QUESTION')
                 if s.result:
                     _wrap(sb, s.result, width - 20, icon='FORWARD')
-                if s.tool == "import_asset":
+                if TOOLS.get(s.tool, {}).get("downloads"):
                     _draw_candidates(sb, i, s, width - 20)
                 if st.show_details:
                     if s.args_json and s.args_json != "{}":
