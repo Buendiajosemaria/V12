@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 10, 2),
+    "version": (0, 11, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -163,11 +163,15 @@ CATEGORIES = {
                    "Not color or material.",
     },
     "texturing": {
-        "materials": "Giving an object a material: a solid color with a finish (metal, glass, "
-                     "plastic, rubber, glowing) or a procedural pattern (wood grain, stone, "
-                     "cells, bricks, checker).",
+        "materials": "Giving an object a NEW material that replaces its current one: a solid "
+                     "color with a finish (metal, glass, plastic, rubber, glowing) or a "
+                     "procedural pattern all over (wood grain, stone, cells, bricks, checker).",
+        "markings": "Painting stripes or bands ONTO an object's existing paint, keeping the "
+                    "paint underneath: racing stripes, a centre stripe, a band around it, or "
+                    "removing such stripes.",
+        "images": "Putting an image file (photo, texture, logo) on an object's surface.",
         "uv": "UV unwrapping: flattening the surface into texture coordinates so image "
-              "textures map correctly.",
+              "textures map correctly (smart, cube, cylinder, sphere, lightmap).",
     },
     "rigging": {
         "armature": "Creating a new armature / skeleton / chain of bones.",
@@ -1003,7 +1007,7 @@ def t_set_material(a, st):
 PATTERNS = {
     "noise": "Cloudy organic variation: stone, dirt, rust, marble-like blotches, terrain.",
     "voronoi": "Cells and scales: lizard skin, cracked mud, cobblestones, foam.",
-    "wave": "Bands or rings: wood grain, stripes, sand ripples.",
+    "wave": "Repeating bands or rings all over: wood grain, sand ripples, zebra-like bands.",
     "checker": "A checkerboard of alternating squares.",
     "bricks": "Rows of offset bricks or tiles with mortar.",
 }
@@ -1016,26 +1020,47 @@ _PATTERN_NODES = {
 }
 
 
+def _mapping_chain(nt, x, y, coords="Object", scale=1.0, obj=None):
+    """Texture Coordinate -> Mapping: the editable 'where and how big' of a texture."""
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    tc.location = (x - 400, y)
+    if obj is not None:
+        tc.object = obj
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.location = (x - 200, y)
+    mp.inputs["Scale"].default_value = (scale, scale, scale)
+    nt.links.new(tc.outputs[coords], mp.inputs["Vector"])
+    return mp
+
+
 @tool("set_procedural_material", "texturing", "materials",
-      "Give an object a procedural two-color pattern (wood grain, stone, cells, bricks, "
-      "checker) built from shader nodes. Not a single solid color.",
+      "REPLACE an object's material with a procedural two-color pattern covering all of it "
+      "(wood grain, stone, cells, bricks, checker) built from shader nodes. Not for stripes "
+      "or markings on top of existing paint, and not a single solid color.",
       params={
           "object": P_obj("object to texture"),
           "pattern": P_choice("which pattern best matches the request", PATTERNS, "noise"),
           "color_a": P_color("first pattern color [r, g, b], 0-1", (0.15, 0.1, 0.07)),
-          "color_b": P_color("second pattern color [r, g, b], 0-1", (0.6, 0.45, 0.3)),
-          "scale": P_num("pattern scale (bigger = smaller, denser detail)", 5.0, 0.01, 1000.0),
+          "color_b": P_color("second pattern color [r, g, b], 0-1 (must differ from the "
+                             "first)", (0.6, 0.45, 0.3)),
+          "scale": P_num("pattern density: how many features per meter (e.g. 2 = 50 cm "
+                         "bricks/cells, 10 = fine grain)", 4.0, 0.01, 1000.0),
           "finish": P_choice("which surface finish best matches the request", FINISHES, "matte"),
       })
 def t_procedural(a, st):
     obj = a["object"]
+    if all(abs(x - y) < 0.02 for x, y in zip(a["color_a"], a["color_b"])):
+        raise ToolError("The two pattern colors are the same, so the pattern wouldn't show")
     mat, bsdf = _new_material(f"{obj.name}_{a['pattern']}")
     _apply_finish(bsdf, a["finish"], a["color_a"])
     nt = mat.node_tree
     node_type, out_name = _PATTERN_NODES[a["pattern"]]
     tex = nt.nodes.new(node_type)
     tex.location = (bsdf.location.x - 600, bsdf.location.y)
-    _set_input(tex, ["Scale"], a["scale"])
+    # meters, not the bounding box: a pattern keeps its size on long or flat objects
+    mp = _mapping_chain(nt, tex.location.x, tex.location.y, "Object", a["scale"])
+    nt.links.new(mp.outputs["Vector"], tex.inputs["Vector"])
+    _set_input(tex, ["Scale"], 1.0)
     ramp = nt.nodes.new("ShaderNodeValToRGB")
     ramp.location = (bsdf.location.x - 320, bsdf.location.y)
     ramp.color_ramp.elements[0].color = (*a["color_a"], 1.0)
@@ -1044,31 +1069,422 @@ def t_procedural(a, st):
     nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
     _set_viewport_color(mat, [(x + y) / 2 for x, y in zip(a["color_a"], a["color_b"])],
                         a["finish"])
+    mat["v12_pattern"] = (f"{a['pattern']} pattern of {_color_name(a['color_a'])} and "
+                          f"{_color_name(a['color_b'])}, about {a['scale']:g} per meter")
     _assign_material(obj, mat)
-    return f"Procedural {a['pattern']} material '{mat.name}' on '{obj.name}'", obj
+    return (f"Procedural {a['pattern']} material '{mat.name}' on '{obj.name}' "
+            f"({a['scale']:g} per meter; size it with the Mapping node's Scale)"), obj
 
 
-@tool("uv_smart_project", "texturing", "uv",
-      "Automatically UV-unwrap a mesh (Smart UV Project) so image textures map onto it.",
+# --- stripes and markings ON existing paint ------------------------------------------------
+
+STRIPE_LAYOUTS = {
+    "twin": "Two parallel racing stripes with a small gap, running front to back down the "
+            "middle (classic muscle-car / rally stripes).",
+    "center": "One single stripe running front to back down the middle.",
+    "band": "One band going across / around the middle, perpendicular to the length.",
+    "remove": "Remove stripes added earlier, restoring the paint underneath.",
+}
+_STRIPE_TAG = "V12Stripes"
+
+
+def _paint_target(obj):
+    """(meshes of the whole object/vehicle, top object or rig, the paint material).
+    The paint is the material covering the most surface, skipping see-through ones."""
+    try:
+        top = _vehicle_rig(obj)
+    except ToolError:
+        top = _top_level(obj)
+    meshes = [o for o in [top, *top.children_recursive] if o.type == 'MESH' and
+              not o.get("v12_base_piece")]
+    pool = [obj] if obj.type == 'MESH' else meshes
+    area = {}
+    for o in pool:
+        me = o.data
+        if not me.materials:
+            continue
+        sx, sy, sz = o.matrix_world.to_scale()
+        k = abs(sx * sy * sz) ** (2 / 3)
+        for poly in me.polygons:
+            if poly.material_index < len(me.materials):
+                m = me.materials[poly.material_index]
+                if m is not None:
+                    area[m] = area.get(m, 0.0) + poly.area * k
+    def clear(m):
+        b = next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) \
+            if m.node_tree else None
+        for name in ("Transmission Weight", "Transmission"):
+            if b is not None and name in b.inputs and b.inputs[name].default_value > 0.5:
+                return False
+        return b is not None
+    ranked = sorted((m for m in area if clear(m)), key=lambda m: -area[m])
+    if not ranked:
+        raise ToolError(f"'{obj.name}' has no paint material to put stripes on; give it a "
+                        "color first")
+    return meshes, top, ranked[0]
+
+
+def _stripe_frame(top, meshes, name):
+    """An empty on the object's centre line, local Y along its length, Z up: the stripes'
+    coordinate system. Moving / rotating / scaling it moves the stripes."""
+    lo, hi = _hierarchy_bbox(top)
+    center = (lo + hi) / 2
+    up = Vector((0, 0, 1))
+    if top.type == 'ARMATURE' and top.get("v12_rig"):
+        _, fwd = _rig_info(top)
+        along = (top.matrix_world.to_3x3() @ fwd).normalized()
+        along.z = 0
+        along.normalize()
+    else:
+        along = Vector((1, 0, 0)) if (hi.x - lo.x) >= (hi.y - lo.y) else Vector((0, 1, 0))
+    side = along.cross(up)  # local X = Y x Z
+    width = abs((hi - lo).dot(side))
+    length = abs((hi - lo).dot(along))
+    emp = bpy.data.objects.get(name)
+    if emp is None or emp.type != 'EMPTY':
+        emp = bpy.data.objects.new(name, None)
+        (top.users_collection[0] if top.users_collection else _scene().collection
+         ).objects.link(emp)
+    emp.empty_display_type = 'ARROWS'
+    emp.empty_display_size = max(0.2, width * 0.3)
+    emp.hide_render = True
+    mw = Matrix((side, along, up)).transposed().to_4x4()
+    mw.translation = center
+    emp.parent = None
+    emp.matrix_world = mw
+    if top.type == 'ARMATURE' and top.pose.bones.get("Body"):  # follow the car when it drives
+        emp.parent, emp.parent_type, emp.parent_bone = top, 'BONE', "Body"
+    else:
+        emp.parent = top
+    emp.matrix_world = mw
+    emp["v12_stripe_frame"] = True
+    return emp, width, length
+
+
+def _remove_stripes(mat):
+    nt = mat.node_tree
+    mix = nt.nodes.get(f"{_STRIPE_TAG} Mix")
+    if mix is None:
+        return False
+    bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    a_in = next(s for s in mix.inputs if s.identifier == "A_Color")
+    if bsdf is not None:
+        if a_in.is_linked:
+            nt.links.new(a_in.links[0].from_socket, bsdf.inputs["Base Color"])
+        else:
+            for l in list(bsdf.inputs["Base Color"].links):
+                nt.links.remove(l)
+            bsdf.inputs["Base Color"].default_value = a_in.default_value
+    for n in [n for n in nt.nodes if n.name.startswith(_STRIPE_TAG)]:
+        nt.nodes.remove(n)
+    if "v12_stripes" in mat.keys():
+        del mat["v12_stripes"]
+    return True
+
+
+@tool("add_stripes", "texturing", "markings",
+      "Paint stripes ONTO an object's existing paint, keeping the paint underneath: racing "
+      "stripes or a centre stripe running front to back down the middle, or a band across. "
+      "Lined up with the object's (or vehicle's) length and centre line; works on whole cars "
+      "made of many parts without needing UVs.",
       params={
-          "object": P_obj("mesh to unwrap"),
-          "angle_limit": P_num("angle in degrees above which faces are split into islands",
-                               66.0, 1.0, 89.0),
-          "island_margin": P_num("gap between UV islands (0-1)", 0.02, 0.0, 0.5),
+          "object": P_obj("the object or vehicle to stripe (for a vehicle: its rig, body or "
+                          "any part)"),
+          "layout": P_choice("which stripes", STRIPE_LAYOUTS, "twin"),
+          "color": P_color("stripe color [r, g, b], 0-1", (0.02, 0.02, 0.02)),
+          "width": P_num("width of each stripe in meters (0 = automatic, in proportion to "
+                         "the object)", 0, 0, 20),
+          "gap": P_num("gap between the two twin stripes in meters (0 = automatic)", 0, 0, 20),
       })
-def t_uv(a, st):
+def t_add_stripes(a, st):
+    obj = a["object"]
+    meshes, top, mat = _paint_target(obj)
+    if a["layout"] == "remove":
+        mats = {m for o in meshes for m in o.data.materials if m is not None}
+        n = sum(_remove_stripes(m) for m in mats)
+        if not n:
+            raise ToolError(f"There are no V12 stripes on '{top.name}' to remove")
+        return f"Removed the stripes from {n} material(s) of '{top.name}'", top
+    nt = mat.node_tree
+    bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    _remove_stripes(mat)  # re-running replaces the earlier stripes
+    frame, width, length = _stripe_frame(top, meshes, f"{top.name} Stripes")
+    lay = a["layout"]
+    w = a["width"] or (0.11 * width if lay == "twin" else 0.2 * width if lay == "center"
+                       else 0.1 * length)
+    gap = (a["gap"] or 0.05 * width) if lay == "twin" else 0.0
+    if lay != "band" and (gap + 2 * w if lay == "twin" else w) > width * 0.95:
+        raise ToolError(f"Stripes {w:.2f} m wide won't fit on '{top.name}' "
+                        f"({width:.2f} m across)")
+    x0, y0 = bsdf.location.x - 300, bsdf.location.y + 420
+    nodes = []
+
+    def node(kind, label, dx, dy, **props):
+        n = nt.nodes.new(kind)
+        n.name = f"{_STRIPE_TAG} {label}"
+        n.label = label
+        n.location = (x0 + dx, y0 + dy)
+        for k, v in props.items():
+            setattr(n, k, v)
+        nodes.append(n)
+        return n
+
+    def math(label, op, dx, dy, *ins):
+        n = node("ShaderNodeMath", label, dx, dy, operation=op)
+        for i, v in enumerate(ins):
+            if isinstance(v, (int, float)):
+                n.inputs[i].default_value = v
+            else:
+                nt.links.new(v, n.inputs[i])
+        return n.outputs[0]
+
+    tc = node("ShaderNodeTexCoord", "Stripe space", -1500, 0, object=frame)
+    sep = node("ShaderNodeSeparateXYZ", "Split", -1320, 0)
+    nt.links.new(tc.outputs["Object"], sep.inputs["Vector"])
+    wv = node("ShaderNodeValue", "Stripe width (m)", -1320, -200)
+    wv.outputs[0].default_value = w
+    gv = node("ShaderNodeValue", "Gap between stripes (m)", -1320, -320)
+    gv.outputs[0].default_value = gap
+    coord = sep.outputs["Y" if lay == "band" else "X"]
+    half = math("Half width", 'MULTIPLY', -1120, -220, wv.outputs[0], 0.5)
+    dist = math("Distance from centre line", 'ABSOLUTE', -1120, 0, coord)
+    if lay == "twin":
+        centre = math("Stripe centres", 'MULTIPLY_ADD', -940, -220, gv.outputs[0], 0.5, half)
+        dist = math("Distance from a stripe", 'ABSOLUTE', -760, 0,
+                    math("Offset", 'SUBTRACT', -940, 0, dist, centre))
+    edge = 0.002  # 2 mm soft edge: crisp, without jaggies
+    lo_ = math("Inner edge", 'SUBTRACT', -760, -220, half, edge)
+    hi_ = math("Outer edge", 'ADD', -760, -340, half, edge)
+    mr = node("ShaderNodeMapRange", "Stripe mask", -560, 0, interpolation_type='SMOOTHSTEP')
+    mr.clamp = True
+    nt.links.new(dist, mr.inputs["Value"])
+    nt.links.new(lo_, mr.inputs["From Min"])
+    nt.links.new(hi_, mr.inputs["From Max"])
+    mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = 1.0, 0.0
+    mix = node("ShaderNodeMix", "Mix", -300, 0, data_type='RGBA', blend_type='MIX')
+    mix.name = f"{_STRIPE_TAG} Mix"
+    sock = {s.identifier: s for s in mix.inputs}
+    nt.links.new(mr.outputs["Result"], sock["Factor_Float"])
+    base = bsdf.inputs["Base Color"]
+    if base.is_linked:  # keep the paint, textured or not, underneath
+        nt.links.new(base.links[0].from_socket, sock["A_Color"])
+    else:
+        sock["A_Color"].default_value = base.default_value
+    sock["B_Color"].default_value = (*a["color"], 1.0)
+    nt.links.new(mix.outputs["Result"], base)
+    fr = nt.nodes.new("NodeFrame")
+    fr.name = fr.label = f"{_STRIPE_TAG}: edit 'Stripe width' and 'Gap' here; move the " \
+                         f"'{frame.name}' empty to shift them"
+    for n in nodes:
+        n.parent = fr
+    words = {"twin": "twin racing stripes", "center": "a centre stripe", "band": "a band"}[lay]
+    mat["v12_stripes"] = json.dumps({"layout": lay, "color": _color_name(a["color"]),
+                                     "width": round(w, 3), "gap": round(gap, 3),
+                                     "frame": frame.name})
+    users = [o.name for o in meshes if mat.name in [m.name for m in o.data.materials if m]]
+    size = (f"each {w:.2f} m wide, {gap:.2f} m apart" if lay == "twin" else f"{w:.2f} m wide")
+    run = "across the middle" if lay == "band" else "front to back along the centre line"
+    return (f"Painted {_color_name(a['color'])} {words} ({size}) {run} onto '{mat.name}', the "
+            f"paint of {len(users)} part(s) of '{top.name}'; the paint underneath is kept. "
+            f"Move, rotate or scale the empty '{frame.name}' to adjust them"), top
+
+
+# --- images ------------------------------------------------------------------------------
+
+@tool("apply_image_texture", "texturing", "images",
+      "Put an image file (photo, texture, logo) on an object's surface, mapped with its UVs or "
+      "projected onto it from all sides (box projection, needs no UVs). Keeps the object's "
+      "finish; replaces only its base color.",
+      params={
+          "object": P_obj("object to put the image on"),
+          "image_path": P_str("full path of the image file on this computer (png, jpg, …)",
+                              ""),
+          "mapping": P_choice("how the image is placed", {
+              "uv": "Follow the object's UV map (unwrapped automatically if it has none): "
+                    "best for models made for textures, labels, characters.",
+              "box": "Project from the six sides, repeating by size: best for crates, walls, "
+                     "floors, rocks, anything boxy, or models without good UVs.",
+          }, "box"),
+          "scale": P_num("for box: how many times the image repeats per meter; for uv: how "
+                         "many times it repeats across the UV map", 1.0, 0.001, 1000),
+      })
+def t_apply_image(a, st):
     obj = a["object"]
     _require_mesh(obj)
+    path = bpy.path.abspath(a["image_path"].strip().strip('"'))
+    if not path or not os.path.isfile(path):
+        raise ToolError(f"Image file not found: '{a['image_path']}'. Give its full path, e.g. "
+                        "C:\\Users\\you\\Pictures\\bricks.jpg")
+    try:
+        img = bpy.data.images.load(path, check_existing=True)
+    except RuntimeError as e:
+        raise ToolError(f"Blender couldn't read that image ({e})")
+    mat = obj.active_material
+    if mat is None or mat.node_tree is None or not any(
+            n.type == 'BSDF_PRINCIPLED' for n in mat.node_tree.nodes):
+        mat, _ = _new_material(f"{obj.name}_image")
+        _apply_finish(next(n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'),
+                      "matte", (0.8, 0.8, 0.8))
+        _assign_material(obj, mat)
+    nt = mat.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    note = ""
+    if a["mapping"] == "uv" and not obj.data.uv_layers:
+        t_uv_unwrap({"object": obj, "method": "smart", "island_margin": 0,
+                     "keep_existing": True}, st)
+        note = "; it had no UVs, so it was unwrapped automatically first"
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.name = tex.label = "V12 Image"
+    tex.image = img
+    tex.location = (bsdf.location.x - 330, bsdf.location.y)
+    if a["mapping"] == "box":
+        tex.projection, tex.projection_blend = 'BOX', 0.15
+    mp = _mapping_chain(nt, tex.location.x, tex.location.y,
+                        "Object" if a["mapping"] == "box" else "UV", a["scale"])
+    nt.links.new(mp.outputs["Vector"], tex.inputs["Vector"])
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.nodes.active = tex
+    w, h = img.size
+    return (f"Image '{os.path.basename(path)}' ({w}×{h}) on '{obj.name}' "
+            f"({'box projection' if a['mapping'] == 'box' else 'UV mapped'}, repeating "
+            f"{a['scale']:g}×{' per meter' if a['mapping'] == 'box' else ''}){note}; adjust "
+            "placement with the Mapping node"), obj
+
+
+# --- UV unwrapping -----------------------------------------------------------------------
+
+UV_METHODS = {
+    "smart": "Automatic islands split at sharp angles: good for most models, props, "
+             "hard-surface objects.",
+    "cube": "Box projection from six sides: boxy objects, crates, buildings, walls, floors.",
+    "cylinder": "Wrapped around the object's up axis: bottles, cans, pipes, tree trunks, "
+                "columns.",
+    "sphere": "Wrapped like a globe: balls, planets, eyes, domes.",
+    "lightmap": "Every face its own spot with no overlaps: for baking lighting or textures.",
+}
+V12_UV_NAME = "V12 UVs"
+
+
+def _uv_stats(obj):
+    """Islands, share of the 0-1 texture space used, stretch and out-of-bounds faces."""
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    uv = bm.loops.layers.uv.active
+    if uv is None:
+        bm.free()
+        return None
+    bm.faces.ensure_lookup_table()
+    parent = list(range(len(bm.faces)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def same(l1, l2):
+        return (l1[uv].uv - l2[uv].uv).length_squared < 1e-10
+
+    for e in bm.edges:
+        lf = e.link_loops
+        if len(lf) != 2:
+            continue
+        a, b = lf
+        # loops on a shared edge run in opposite directions in the two faces
+        if same(a, b.link_loop_next) and same(a.link_loop_next, b):
+            ra, rb = find(a.face.index), find(b.face.index)
+            if ra != rb:
+                parent[ra] = rb
+    islands = len({find(i) for i in range(len(bm.faces))})
+    uv_area, ratios, outside = 0.0, [], 0
+    for f in bm.faces:
+        pts = [l[uv].uv for l in f.loops]
+        ar = 0.0
+        for i in range(1, len(pts) - 1):
+            ar += abs((pts[i] - pts[0]).cross(pts[i + 1] - pts[0])) / 2
+        uv_area += ar
+        if f.calc_area() > 1e-12:
+            ratios.append(ar / f.calc_area())
+        if any(p.x < -1e-4 or p.x > 1.0001 or p.y < -1e-4 or p.y > 1.0001 for p in pts):
+            outside += 1
+    bm.free()
+    stretch = "n/a"
+    if ratios:
+        import statistics
+        mean = statistics.fmean(ratios)
+        cv = statistics.pstdev(ratios) / mean if mean > 0 else 0.0
+        stretch = "low" if cv < 0.35 else "medium" if cv < 0.8 else "high"
+    return {"islands": islands, "used": min(1.0, uv_area), "stretch": stretch,
+            "outside": outside, "faces": len(ratios)}
+
+
+def _uv_summary(obj):
+    s = _uv_stats(obj)
+    if s is None:
+        return "no UVs"
+    out = (f"{s['islands']} island(s), {s['used']:.0%} of the texture space used, "
+           f"{s['stretch']} stretch")
+    if s["outside"]:
+        out += f", {s['outside']} face(s) outside the 0-1 square (they repeat the texture)"
+    return out
+
+
+@tool("uv_unwrap", "texturing", "uv",
+      "UV-unwrap a mesh (flatten it into texture coordinates) so image textures map onto it: "
+      "smart islands, cube, cylinder or sphere projection, or a lightmap layout for baking. "
+      "Keeps a model's existing UV map (its textures use it) by adding a new one.",
+      params={
+          "object": P_obj("mesh to unwrap"),
+          "method": P_choice("how to unwrap it", UV_METHODS, "smart"),
+          "island_margin": P_num("gap between UV islands (0-0.5; 0 = automatic, smaller "
+                                 "for dense meshes)", 0, 0.0, 0.5),
+          "keep_existing": P_bool("keep an existing UV map and add a new one (true), or "
+                                  "replace it (false)", True),
+      })
+def t_uv_unwrap(a, st):
+    obj = a["object"]
+    _require_mesh(obj)
+    me = obj.data
+    had = len(me.uv_layers)
+    note = ""
+    if had and a["keep_existing"]:
+        layer = me.uv_layers.get(V12_UV_NAME) or me.uv_layers.new(name=V12_UV_NAME)
+        if layer is None:
+            raise ToolError(f"'{obj.name}' already has the maximum number of UV maps")
+        me.uv_layers.active = layer  # unwrap into the new map; textures keep the old one
+        note = (f"; into a new UV map '{V12_UV_NAME}' — the model's own UV map stays the one "
+                "its textures use")
+    elif not had:
+        me.uv_layers.new(name="UVMap")
     _select_only(obj)
+    m = a["method"]
+    nf = len(me.polygons)
+    margin = a["island_margin"] or (0.02 if nf < 2000 else 0.005 if nf < 20000 else 0.001)
+    a = dict(a, island_margin=margin)
     with _override(active=obj, selected=[obj]):
         bpy.ops.object.mode_set(mode='EDIT')
         try:
             bpy.ops.mesh.select_all(action='SELECT')
-            bpy.ops.uv.smart_project(angle_limit=math.radians(a["angle_limit"]),
-                                     island_margin=a["island_margin"])
+            if m == "smart":
+                bpy.ops.uv.smart_project(angle_limit=math.radians(66),
+                                         island_margin=a["island_margin"])
+            elif m == "cube":
+                bpy.ops.uv.cube_project(scale_to_bounds=True)
+            elif m == "cylinder":
+                bpy.ops.uv.cylinder_project(direction='ALIGN_TO_OBJECT', align='POLAR_ZX',
+                                            scale_to_bounds=True)
+            elif m == "sphere":
+                bpy.ops.uv.sphere_project(direction='ALIGN_TO_OBJECT', align='POLAR_ZX',
+                                          scale_to_bounds=True)
+            else:
+                bpy.ops.uv.lightmap_pack(PREF_CONTEXT='ALL_FACES',
+                                         PREF_MARGIN_DIV=max(0.01, a["island_margin"] * 10))
+        except (RuntimeError, TypeError) as e:
+            raise ToolError(f"Blender couldn't {m}-unwrap '{obj.name}' ({e})")
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
-    return f"Smart UV unwrap on '{obj.name}'", obj
+    return (f"{m.capitalize()} UV unwrap of '{obj.name}': {_uv_summary(obj)}{note}"), obj
 
 
 # =============================================================================
@@ -4144,6 +4560,8 @@ over 4 seconds". Never write "wait" or "pause" steps: waiting is part of the tim
 - To clear, remove or reset animation and/or transforms, use ONE step per object: "Reset all \
 animation and transforms of Car Rig". For a rigged vehicle, its rig covers all its parts. To \
 delete every keyframe in the scene: "Delete all animation in the scene".
+- Stripes or markings on something that already has paint go ON the paint, in ONE step: "Add \
+black twin racing stripes to Car Rig". Don't replace its material with a pattern.
 - To position or aim several existing cameras around something, use ONE step: "Arrange all \
 cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
 lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
@@ -5006,17 +5424,43 @@ def _show_textures_in_solid_view(mat):
     return True
 
 
-def _material_desc(obj):
-    """e.g. 'glossy metallic light grey (metallic 1.00, roughness 0.08)'."""
+def _has_shader_pattern(mat):
+    """True if the material's look comes from shader nodes Workbench can't show."""
+    if mat is None or mat.node_tree is None:
+        return False
+    return mat.get("v12_stripes") is not None or any(
+        n.bl_idname.startswith("ShaderNodeTex") and n.bl_idname not in
+        ("ShaderNodeTexImage", "ShaderNodeTexEnvironment", "ShaderNodeTexCoord")
+        for n in mat.node_tree.nodes)
+
+
+def _material_desc(obj, short=False):
+    """e.g. 'glossy metallic light grey (metallic 1.00, roughness 0.08)'; short=True leaves
+    out the numbers (but keeps stripes and patterns)."""
     mats = [sl.material for sl in getattr(obj, "material_slots", []) if sl.material]
     if not mats:
         return "no material"
     m = mats[0]
     rgb, metal, rough = list(m.diffuse_color[:3]), m.metallic, m.roughness
     patterned, transm, emit = False, 0.0, 0.0
+    extra = ""
     try:
         bsdf = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
         base = bsdf.inputs["Base Color"]
+        stripes = m.get("v12_stripes")
+        mix = m.node_tree.nodes.get(f"{_STRIPE_TAG} Mix") if stripes else None
+        if mix is not None:  # describe the paint under the stripes, then the stripes
+            base = next(s_ for s_ in mix.inputs if s_.identifier == "A_Color")
+            info = json.loads(stripes)
+            kind = {"twin": "twin racing stripes", "center": "a centre stripe",
+                    "band": "a band across the middle"}.get(info["layout"], "stripes")
+            extra = (f", with {info['color']} {kind} "
+                     + (f"(each {info['width']:.2f} m wide, {info['gap']:.2f} m apart) "
+                        if info["layout"] == "twin" else f"({info['width']:.2f} m wide) ")
+                     + ("running front to back along the centre line" if info["layout"] !=
+                        "band" else "around the middle"))
+        elif m.get("v12_pattern"):
+            extra = f", a {m['v12_pattern']}"
         patterned = base.is_linked
         if not patterned:
             rgb = list(base.default_value[:3])
@@ -5053,7 +5497,9 @@ def _material_desc(obj):
         values += f", transmission {transm:.2f}"
     if emit > 0.01:
         values += f", emission {emit:.1f}"
-    return f"{' '.join(words)} ({values})"
+    if short:
+        return f"{' '.join(words)}{extra}"
+    return f"{' '.join(words)} ({values}){extra}"
 
 
 def _camera_view_of(cam, box):
@@ -5130,7 +5576,7 @@ def scene_facts(focus=()):
                     d = _world_bbox(x)[1] - _world_bbox(x)[0]
                     return max(d.x, 1e-4) * max(d.y, 1e-4) * max(d.z, 1e-4)
                 main = max(body, key=_volume)
-                kind += f", mostly {_material_desc(main).split(' (')[0]}"
+                kind += f", mostly {_material_desc(main, short=True)}"
         holder = next((x for x in [o, *o.children_recursive] if x.get("v12_asset")), None)
         if holder is not None:
             try:
@@ -5165,6 +5611,12 @@ def scene_facts(focus=()):
                     f"DETACHED: {near[1]:.2f} m from the nearest part ({near[0].name})"
                 lines.append(f"  - part {x.name} ({_material_desc(x)}): size {ps.x:.2f} x "
                              f"{ps.y:.2f} x {ps.z:.2f}, bottom z {b[0].z:.2f}; {link}.")
+    uvm = [o for o in focus if o.type == 'MESH' and o.data.uv_layers and
+           len(o.data.polygons) <= 60000][:6]
+    if uvm:
+        lines.append("UV maps of the changed meshes (the active map):")
+        for o in uvm:
+            lines.append(f"- {o.name}, map '{o.data.uv_layers.active.name}': {_uv_summary(o)}.")
     cams = [o for o in sc.objects if o.type == 'CAMERA']
     if cams:
         lines.append("Cameras (what each one sees):")
@@ -5263,6 +5715,8 @@ def capture_views(focus, cfg):
     focus = [o for o in focus if o is not None and _alive(o)]
     cams_touched = [o for o in focus if o.type == 'CAMERA']
     lights_touched = any(o.type == 'LIGHT' for o in focus)
+    shader_made = any(_has_shader_pattern(m) for f in focus for o in [f, *f.children_recursive]
+                      for m in getattr(getattr(o, "data", None), "materials", []) or [])
     roots = sorted({_top_level(o) for o in focus if _has_geometry(_top_level(o))},
                    key=lambda o: o.name)
     if not roots:
@@ -5319,8 +5773,11 @@ def capture_views(focus, cfg):
     aspect = (saved["ry"] * sc.render.pixel_aspect_y) / max(1, saved["rx"] *
                                                              sc.render.pixel_aspect_x)
     folder, out, temp_cam, saved_active = _views_dir(), [], None, []
+    temp_light, saved_world = None, None
     try:
-        if lights_touched:  # Workbench ignores scene lights, so lighting needs EEVEE
+        if lights_touched or shader_made:
+            # Workbench ignores scene lights and shader-built patterns (stripes, procedural
+            # textures): those need EEVEE to be seen
             for eng in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
                 try:
                     sc.render.engine = eng
@@ -5331,6 +5788,7 @@ def capture_views(focus, cfg):
                 sc.eevee.taa_render_samples = 16
             except Exception:
                 pass
+            temp_light, saved_world = _temp_lighting(sc)
         else:
             sc.render.engine = 'BLENDER_WORKBENCH'
             shading.light = 'STUDIO'
@@ -5412,7 +5870,65 @@ def capture_views(focus, cfg):
             data = temp_cam.data
             bpy.data.objects.remove(temp_cam, do_unlink=True)
             bpy.data.cameras.remove(data)
+        _undo_temp_lighting(sc, temp_light, saved_world)
     return out
+
+
+def _temp_lighting(sc):
+    """EEVEE shows only real lights: a scene with none (e.g. a library model whose lights
+    were left out) renders black. For the snapshot only, add a soft sun and lift a dark
+    world. Returns what _undo_temp_lighting needs."""
+    if any(o.type == 'LIGHT' and _renders(o) for o in sc.objects):
+        return None, None
+    ld = bpy.data.lights.new("V12 temporary sun", 'SUN')
+    ld.energy, ld.angle = 3.0, math.radians(30)
+    light = bpy.data.objects.new("V12 temporary sun", ld)
+    light.rotation_euler = (math.radians(45), 0, math.radians(-35))
+    sc.collection.objects.link(light)
+    saved = {"world": sc.world}
+    w = sc.world
+    bg = None
+    if w is not None and w.node_tree is not None:
+        bg = next((n for n in w.node_tree.nodes if n.type == 'BACKGROUND'), None)
+    if w is None or (bg is not None and not bg.inputs["Color"].is_linked and
+                     max(bg.inputs["Color"].default_value[:3]) *
+                     bg.inputs["Strength"].default_value < 0.25):
+        if w is None:
+            w = bpy.data.worlds.new("V12 temporary world")
+            sc.world = w
+            saved["created"] = w
+            bg = next((n for n in w.node_tree.nodes if n.type == 'BACKGROUND'), None) \
+                if w.node_tree else None
+        if bg is not None:
+            saved["bg"] = (bg, tuple(bg.inputs["Color"].default_value),
+                           bg.inputs["Strength"].default_value)
+            bg.inputs["Color"].default_value = (0.4, 0.4, 0.4, 1.0)
+            bg.inputs["Strength"].default_value = 1.0
+        else:
+            saved["color"] = tuple(w.color)
+            w.color = (0.4, 0.4, 0.4)
+    return light, saved
+
+
+def _undo_temp_lighting(sc, light, saved):
+    if light is not None:
+        data = light.data
+        bpy.data.objects.remove(light, do_unlink=True)
+        bpy.data.lights.remove(data)
+    if not saved:
+        return
+    if "bg" in saved:
+        bg, col, strength = saved["bg"]
+        try:
+            bg.inputs["Color"].default_value = col
+            bg.inputs["Strength"].default_value = strength
+        except ReferenceError:
+            pass
+    if "color" in saved and sc.world is not None:
+        sc.world.color = saved["color"]
+    sc.world = saved["world"]
+    if "created" in saved:
+        bpy.data.worlds.remove(saved["created"])
 
 
 CHECKS_SYSTEM = """You write acceptance checks for a Blender scene that an assistant just \
@@ -5541,13 +6057,16 @@ def write_checks(cfg, request, facts, usage):
         have = {c.lower() for c in checks}
         checks += [q for q in more if q.lower() not in have]
         rejected += rej2
+    # The user's own words are always checked, first: the planner's checks can be true but
+    # beside the point ('is the car on the ground?' after 'add race stripes').
+    parts = request_parts(request)
+    own = ([f"Has this part of the request been carried out: '{x}'?" for x in parts]
+           if 0 < len(parts) <= 2 else
+           [f"Has this request been carried out: '{' '.join(request.split())}'?"])
     if not checks:
-        # Fall back on the user's own words: they can't add details nobody asked for.
-        parts = request_parts(request) or [request.strip()]
-        checks = [f"Has this part of the request been carried out: '{x}'?" for x in parts]
         rejected.append(("(fallback)", "the planner's checks were all rejected, so each part "
                                        "of your request is checked in your own words"))
-    return checks[:6], rejected
+    return (own + [c for c in checks if c not in own])[:6], rejected
 
 
 def _check_state(request, facts, views, text_only):
