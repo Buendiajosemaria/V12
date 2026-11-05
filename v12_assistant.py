@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 12, 0),
+    "version": (0, 13, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -1005,12 +1005,29 @@ PIECE_MAX_FACES = 50000
 MAX_REGIONS = 24
 
 
+_PIECES_CACHE = {}
+
+
 def _loose_pieces(obj):
-    """The disconnected pieces of a mesh as face-index lists, sorted bottom-up. Vertices at
-    the same spot count as joined: exported models often split them at hard edges."""
+    """The disconnected pieces of a mesh as face-index lists, sorted bottom-up in the mesh's
+    own coordinates (so the numbering survives moving the object). Vertices at the same spot
+    count as joined: exported models often split them at hard edges."""
     me = obj.data
     if not len(me.polygons) or len(me.polygons) > PIECE_MAX_FACES:
         return []
+    v0, v1 = me.vertices[0].co, me.vertices[-1].co
+    fp = (me.as_pointer(), len(me.vertices), len(me.polygons),
+          tuple(round(x, 6) for x in (*v0, *v1)))
+    if fp in _PIECES_CACHE:
+        return [list(p) for p in _PIECES_CACHE[fp]]
+    pieces = _loose_pieces_uncached(me)
+    if len(_PIECES_CACHE) > 64:
+        _PIECES_CACHE.clear()
+    _PIECES_CACHE[fp] = [tuple(p) for p in pieces]
+    return pieces
+
+
+def _loose_pieces_uncached(me):
     parent = list(range(len(me.vertices)))
 
     def find(i):
@@ -1037,10 +1054,9 @@ def _loose_pieces(obj):
     groups = {}
     for p in me.polygons:
         groups.setdefault(find(p.vertices[0]), []).append(p.index)
-    mw = obj.matrix_world
 
     def key(faces):
-        c = sum((mw @ me.polygons[f].center for f in faces), Vector()) / len(faces)
+        c = sum((me.polygons[f].center for f in faces), Vector()) / len(faces)
         return (round(c.z, 4), round(c.x, 4), round(c.y, 4))
     return sorted(groups.values(), key=key)
 
@@ -1122,27 +1138,325 @@ def _part_regions(top):
         if r is biggest:
             facts.append("the biggest part")
         look = _material_desc(r["obj"], short=True, mat=r["mat"]) if r["mat"] else "no material"
-        r["desc"] = (f"{' '.join(w for w in where if w)} {r['what']}"
-                     f"{'' if r['what'] != 'piece' else ' of ' + repr(r['obj'].name)} "
+        faces = None if "#" not in r["id"] else (
+            [p.index for p in r["obj"].data.polygons if p.material_index ==
+             int(r["id"].split("#slot")[1])] if "#slot" in r["id"] else None)
+        if "#piece" in r["id"]:
+            faces = _loose_pieces(r["obj"])[int(r["id"].split("#piece")[1])]
+        r["where"] = " ".join(w for w in where if w)
+        r["shape"] = _shape_words(size, _is_open(r["obj"], faces))
+        r["look"] = look
+        r["size"] = size
+        r["desc"] = (f"{r['where']} {r['shape']}"
+                     f"{' ' + repr(r['obj'].name) if r['what'] != 'piece' and '#' not in r['id'] else ''}"
+                     f"{' of ' + repr(r['obj'].name) if '#' in r['id'] else ''} "
                      f"({', '.join(facts)}); currently {look}")
     return regions
 
 
-def resolve_part(cfg, request, step, words, regions, usage):
-    """Jev decides which region the user's words ('the bottle cap') mean. Returns
-    (region id, or '' for the whole object; confidence; top options)."""
-    keyed = {f"p{i + 1}": r for i, r in enumerate(regions)}
-    crit = {k: r["desc"] for k, r in keyed.items()}
-    crit["whole"] = "The whole object: the words mean all of it, not one part."
-    q = {"part": {"type": "choice", "criteria": crit, "instructions":
-                  f"Which part of the object is '{words}' in the user's request? Each part is "
-                  "described by where it is, its size and how it looks now."}}
-    ans = jev_ask(cfg, {"user_request": request, "this_step": step, "the_part": words}, q,
-                  usage)
-    choice, conf, top = _choice_result(ans.get("part", {}))
-    r = keyed.get(choice)
-    return (r["id"] if r else ""), conf, [(keyed[k]["id"] if k in keyed else k, p)
-                                          for k, p in top]
+def _shape_words(size, open_shell=False):
+    """'upright thin rod', 'flat horizontal panel', 'open hollow shell', 'solid piece'."""
+    (a, ax_a), (b, ax_b), (c, ax_c) = sorted([(size.x, "x"), (size.y, "y"), (size.z, "z")])
+    if c > 3.5 * max(b, 1e-6):
+        return ("upright" if ax_c == "z" else "lying") + " thin rod"
+    if a < 0.18 * max(b, 1e-6):
+        return ("flat horizontal" if ax_a == "z" else "flat upright") + " panel"
+    return "open hollow shell" if open_shell else "solid piece"
+
+
+def _is_open(obj, faces=None):
+    """Has the surface a rim (edges used by one face only)? Vertices at the same spot count as
+    one, since exported models often split them."""
+    me = obj.data
+    if len(me.polygons) > PIECE_MAX_FACES:
+        return False
+    key = {v.index: (round(v.co.x, 5), round(v.co.y, 5), round(v.co.z, 5)) for v in me.vertices}
+    count = {}
+    polys = me.polygons if faces is None else [me.polygons[f] for f in faces]
+    for p in polys:
+        for a, b in p.edge_keys:
+            k = tuple(sorted((key[a], key[b])))
+            count[k] = count.get(k, 0) + 1
+    rim = sum(1 for n in count.values() if n == 1)
+    return bool(count) and rim > 0.02 * len(count)
+
+
+MARK_COLORS = [("red", (0.9, 0.05, 0.05)), ("blue", (0.08, 0.25, 0.95)),
+               ("green", (0.05, 0.7, 0.1)), ("yellow", (0.98, 0.85, 0.02)),
+               ("purple", (0.55, 0.1, 0.85)), ("orange", (1.0, 0.42, 0.0)),
+               ("cyan", (0.0, 0.85, 0.9)), ("pink", (1.0, 0.45, 0.75)),
+               ("brown", (0.4, 0.2, 0.05)), ("lime", (0.6, 1.0, 0.1)),
+               ("navy", (0.03, 0.03, 0.35)), ("teal", (0.0, 0.42, 0.42))]
+
+
+def _part_candidates(top):
+    """What Jev chooses from: the parts of `top`, with matching repeats (4 legs, 2 wheels)
+    merged into one candidate, at most one per marking colour. Each: {ids, desc, color}."""
+    regions = _part_regions(top)
+    if not regions:
+        return []
+    groups = []
+    for r in regions:
+        dims = sorted(r["size"])
+        sig = (r["mat"].name if r["mat"] else None, r["shape"])
+        for g in groups:
+            if g["sig"] == sig and all(abs(x - y) <= max(0.06 * max(x, y), 0.002)
+                                       for x, y in zip(dims, g["dims"])):
+                g["members"].append(r)
+                break
+        else:
+            groups.append({"sig": sig, "dims": dims, "members": [r]})
+
+    def vol(g):
+        return sum(max(m["size"].x, 1e-4) * max(m["size"].y, 1e-4) * max(m["size"].z, 1e-4)
+                   for m in g["members"])
+    groups = sorted(groups, key=vol, reverse=True)[:len(MARK_COLORS)]
+    cands = []
+    for i, g in enumerate(groups):
+        ms = g["members"]
+        if len(ms) == 1:
+            desc = ms[0]["desc"]
+        else:
+            s_ = ms[0]["size"]
+            desc = (f"{len(ms)} matching {ms[0]['shape']}s, {s_.x:.2f} x {s_.y:.2f} x "
+                    f"{s_.z:.2f} m each, at: " + "; ".join(m["where"] or "centre" for m in ms) +
+                    f"; currently {ms[0]['look']}")
+        cands.append({"ids": [m["id"] for m in ms], "desc": desc, "color": MARK_COLORS[i][0]})
+    return cands if len(cands) >= 2 else []
+
+
+def render_part_marks(top, cands, res=512):
+    """Main thread. Pictures for Jev: the model alone in a throwaway scene, every candidate part
+    painted one flat colour (cands[i]['color']), everything else light grey, seen from the
+    front-left and back-right. The user's scene and data are not touched."""
+    import bmesh
+    color = {rid: dict(MARK_COLORS)[c["color"]] for c in cands for rid in c["ids"]}
+    meshes = [o for o in [top, *top.children_recursive] if o.type == 'MESH' and
+              not o.get("v12_base_piece") and len(o.data.polygons)]
+    if not meshes:
+        return []
+    tmp = bpy.data.scenes.new("V12 Part Marks")
+    made_o, made_m = [], []
+    world = cam_data = None
+    out = []
+    try:
+        for o in meshes:
+            me = o.data
+            buckets = {}  # colour -> face indices (None = all faces)
+            if o.name in color:
+                buckets[color[o.name]] = None
+            else:
+                for rid, col in color.items():
+                    name, _, rest = rid.partition("#")
+                    if name != o.name or not rest:
+                        continue
+                    if rest.startswith("slot"):
+                        f = [p.index for p in me.polygons if p.material_index == int(rest[4:])]
+                    else:
+                        pcs = _loose_pieces(o)
+                        k = int(rest[5:])
+                        f = pcs[k] if k < len(pcs) else []
+                    buckets.setdefault(col, []).extend(f)
+                used = {f for v in buckets.values() if v for f in v}
+                rest_f = [p.index for p in me.polygons if p.index not in used]
+                if rest_f:
+                    buckets[(0.72, 0.72, 0.72)] = rest_f
+            for col, faces in buckets.items():
+                bm = bmesh.new()
+                bm.from_mesh(me)
+                if faces is not None:
+                    keep = set(faces)
+                    bm.faces.ensure_lookup_table()
+                    bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.index not in keep],
+                                     context='FACES')
+                bm.transform(o.matrix_world)
+                m = bpy.data.meshes.new("V12 mark")
+                bm.to_mesh(m)
+                bm.free()
+                ob = bpy.data.objects.new("V12 mark", m)
+                ob.color = (*col, 1.0)
+                tmp.collection.objects.link(ob)
+                made_o.append(ob)
+                made_m.append(m)
+        pts = [ob.matrix_world @ Vector(c) for ob in made_o for c in ob.bound_box]
+        lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+        hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+        center, radius = (lo + hi) / 2, max((hi - lo).length / 2, 0.01)
+        world = bpy.data.worlds.new("V12 Part Marks")
+        world.color = (0.18, 0.18, 0.2)
+        tmp.world = world
+        tmp.render.engine = 'BLENDER_WORKBENCH'
+        sh = tmp.display.shading
+        sh.light, sh.color_type = 'STUDIO', 'OBJECT'
+        sh.show_object_outline, sh.show_cavity = True, False
+        tmp.render.resolution_x = tmp.render.resolution_y = int(res)
+        tmp.render.resolution_percentage = 100
+        tmp.render.film_transparent = False
+        tmp.render.image_settings.file_format = 'PNG'
+        tmp.render.image_settings.color_mode = 'RGB'
+        cam_data = bpy.data.cameras.new("V12 Part Marks")
+        cam = bpy.data.objects.new("V12 Part Marks", cam_data)
+        tmp.collection.objects.link(cam)
+        made_o.append(cam)
+        tmp.camera = cam
+        cam_data.lens = 50
+        dist = radius / math.sin(0.85 * math.atan(cam_data.sensor_width / (2 * cam_data.lens)))
+        cam_data.clip_start = max(0.001, (dist - radius * 1.5) * 0.5)
+        cam_data.clip_end = dist + radius * 4
+        folder = os.path.join(_views_dir(), "parts")
+        os.makedirs(folder, exist_ok=True)
+        for i, (az, el, label) in enumerate([
+                (-40, 30, "from the front-left, above"), (140, 30, "from the back-right, above")]):
+            _place_and_aim(cam, center + _dir_vector(az, el) * dist, center)
+            path = os.path.join(folder, f"{_safe_name(top.name)}_{i + 1}.png")
+            tmp.render.filepath = path
+            with _override():
+                bpy.ops.render.render(write_still=True, scene=tmp.name)
+            with open(path, "rb") as f:
+                out.append({"label": f"The object {label}; each candidate part is painted one "
+                                     "flat colour, everything else is light grey",
+                            "path": path, "b64": base64.b64encode(f.read()).decode("ascii")})
+    finally:
+        for ob in made_o:
+            bpy.data.objects.remove(ob, do_unlink=True)
+        for m in made_m:
+            bpy.data.meshes.remove(m)
+        if cam_data is not None:
+            bpy.data.cameras.remove(cam_data)
+        bpy.data.scenes.remove(tmp)
+        if world is not None:
+            bpy.data.worlds.remove(world)
+    return out
+
+
+_MAIN_CALLS = queue.Queue()
+
+
+def _call_on_main(fn, *args, timeout=180):
+    """Run fn on Blender's main thread (rendering must) and wait for it. From the main thread
+    itself (tests, timers) it simply calls fn."""
+    if threading.current_thread() is threading.main_thread():
+        return fn(*args)
+    box, ev = {}, threading.Event()
+    _MAIN_CALLS.put((fn, args, box, ev))
+    if not ev.wait(timeout):
+        raise ServiceError("Blender's main thread didn't answer in time")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _drain_main_calls():
+    while True:
+        try:
+            fn, args, box, ev = _MAIN_CALLS.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            box["value"] = fn(*args)
+        except Exception as e:  # handed back to the waiting thread
+            box["error"] = e
+        finally:
+            ev.set()
+
+
+def resolve_part(cfg, request, step, words, cands, usage, images=None):
+    """Jev decides which candidate(s) the user's words mean ('the bottle cap', 'the legs').
+    With pictures, each candidate is named by its marking colour. One choice question plus a
+    yes/no per candidate, so plural words can select several parts. Returns
+    (region ids — [] means the whole object; confidence; top options; 'pictures'/'text';
+    unsure: bool)."""
+    keyed = {f"p{i + 1}": c for i, c in enumerate(cands)}
+
+    def build(with_pics):
+        name = (lambda c: f"the {c['color'].upper()} part") if with_pics else \
+            (lambda c: "this part")
+        crit = {k: (f"{name(c)} in the pictures: " if with_pics else "") + c["desc"]
+                for k, c in keyed.items()}
+        crit["whole"] = "The whole object: the words mean all of it, not one part."
+        qs = [("part", {"type": "choice", "criteria": crit, "instructions":
+                        f"Which part of the object do the words '{words}' mean? Judge by "
+                        + ("the pictures (each candidate has its own colour) and " if with_pics
+                           else "") + "where each part is, its shape and size."})]
+        for k, c in keyed.items():
+            qs.append((f"in_{k}", {"type": "noul", "instructions":
+                                   f"Is {name(c) if with_pics else k} ({c['desc'][:90]}) one of "
+                                   f"the things the user calls '{words}'?"}))
+        head = (f"User request: {request}\nThis step: {step}\nThe words to match: '{words}'\n"
+                "Candidate parts:\n" + "\n".join(f"{k}: {crit[k]}" for k in keyed))
+        state = head
+        if with_pics:
+            state = [head + "\nTwo pictures follow."]
+            for v in images:
+                state += [v["label"], {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64," + v["b64"]}}]
+        return state, qs
+
+    with_pics = bool(images)
+    answers = {}
+    while True:
+        state, qs = build(with_pics)
+        try:
+            for i in range(0, len(qs), 8):
+                answers.update(jev_ask(cfg, state, dict(qs[i:i + 8]), usage))
+            break
+        except ServiceError as e:
+            if not with_pics or getattr(e, "code", None) not in (400, 413, 415, 422):
+                raise
+            with_pics, answers = False, {}  # Jev refused the pictures: decide from the text
+    choice, conf, top = _choice_result(answers.get("part", {}))
+    member = [k for k in keyed if float(answers.get(f"in_{k}", {}).get("noul", 0)) >= 0.5]
+    unsure = any(0.3 < float(answers.get(f"in_{k}", {}).get("noul", 0)) < 0.7 for k in keyed)
+    if choice == "whole" or (len(keyed) > 1 and len(member) == len(keyed)):
+        ids = []
+    elif len(member) >= 2 and choice in member:
+        ids = [i for k in member for i in keyed[k]["ids"]]
+    elif choice in keyed:
+        ids = list(keyed[choice]["ids"])
+        unsure = unsure or bool(member and choice not in member)
+    else:
+        ids = []
+    named = [(("+".join(keyed[k]["ids"]) if k in keyed else k), p) for k, p in top]
+    return ids, conf, named, ("pictures" if with_pics else "text"), unsure
+
+
+def _region_string(ids):
+    return "" if not ids else ids[0] if len(ids) == 1 else json.dumps(ids)
+
+
+def _region_ids(region):
+    region = (region or "").strip()
+    if not region:
+        return []
+    if region.startswith("["):
+        try:
+            return [str(x) for x in json.loads(region)]
+        except ValueError:
+            return []
+    return [region]
+
+
+def _marks_for(cfg, top_name, cands, cache=None):
+    """Pictures of the candidates (rendered on the main thread), or [] if pictures are off or
+    can't be made — then Jev decides from the text alone."""
+    if not cfg.get("part_views", True):
+        return []
+    key = (top_name, tuple(tuple(c["ids"]) for c in cands))
+    if cache is not None and key in cache:
+        return cache[key]
+    res = int(min(640, max(320, cfg.get("view_res", 768))))
+
+    def render():
+        top = bpy.data.objects.get(top_name)
+        return render_part_marks(top, cands, res) if top is not None else []
+    try:
+        views = _call_on_main(render)
+    except Exception as e:
+        log(f"PART PICTURES failed: {e}")
+        views = []
+    if cache is not None:
+        cache[key] = views
+    return views
 
 
 def _set_all_slots(o, mat):
@@ -1155,24 +1469,29 @@ def _set_all_slots(o, mat):
 
 def _region_for(obj, a):
     """The region a texturing step targets: decided while planning, or (if the object only
-    appeared during this run) asked of Jev now."""
+    appeared during this run) asked of Jev now, with pictures."""
     region = (a.get("region") or "").strip()
     words = (a.get("part") or "").strip()
     if region or not words:
         return region
-    regions = _part_regions(_top_level(obj))
-    if not regions:
+    top = _top_level(obj)
+    cands = _part_candidates(top)
+    if not cands:
         return ""
+    cfg = cfg_from_prefs()
     u = {"jev_calls": 0, "jev_tokens": 0}
     try:
-        rid, conf, _ = resolve_part(cfg_from_prefs(), words, "", words, regions, u)
+        ids, *_ = resolve_part(cfg, words, "", words, cands, u, _marks_for(cfg, top.name, cands))
     except ServiceError as e:
         raise ToolError(f"Couldn't ask Jev which part is '{words}' ({e})")
-    return rid
+    return _region_string(ids)
 
 
 def _region_material(obj, region):
     """The material that region shows now (to copy its finish)."""
+    ids = _region_ids(region)
+    if len(ids) > 1:
+        region = ids[0]
     if not region:
         o = obj if obj.type == 'MESH' else next(
             (x for x in obj.children_recursive if x.type == 'MESH'), None)
@@ -1195,10 +1514,19 @@ def _region_material(obj, region):
 
 def _region_objects(obj, region):
     if region:
-        o = bpy.data.objects.get(region.partition("#")[0])
-        return [o] if o is not None else []
+        objs = [bpy.data.objects.get(r.partition("#")[0]) for r in _region_ids(region)]
+        return list(dict.fromkeys(o for o in objs if o is not None))
     return [obj] if obj.type == 'MESH' else [
         o for o in obj.children_recursive if o.type == 'MESH' and not o.get("v12_base_piece")]
+
+
+def _part_label(obj, region, a):
+    """A readable base name for a new material: 'Chair legs', 'node-0 piece1', 'Lamp'."""
+    words = (a.get("part") or "").strip()
+    if words:
+        return f"{obj.name} {words}"[:50]
+    ids = _region_ids(region)
+    return (ids[0].replace("#", " ") if ids else obj.name)[:50]
 
 
 def _assign_part(obj, a, region, mat):
@@ -1210,6 +1538,40 @@ def _assign_part(obj, a, region, mat):
 
 def _assign_region(obj, region, mat):
     """Put mat on the region; returns words for the message. Only that region changes."""
+    ids = _region_ids(region)
+    if len(ids) > 1:  # several parts: pieces of one mesh share one new material slot
+        whole = [r for r in ids if "#" not in r]
+        done = [_assign_region(obj, r, mat) for r in whole]
+        by_obj = {}
+        for r in ids:
+            if "#" in r:
+                by_obj.setdefault(r.partition("#")[0], []).append(r)
+        for name, rs in by_obj.items():
+            o = bpy.data.objects.get(name)
+            if o is None or o.type != 'MESH':
+                raise ToolError(f"The part '{name}' isn't in the scene any more; plan it again")
+            me = o.data
+            faces = set()
+            for r in rs:
+                rest = r.partition("#")[2]
+                if rest.startswith("slot"):
+                    faces |= {p.index for p in me.polygons if p.material_index == int(rest[4:])}
+                else:
+                    pcs = _loose_pieces(o)
+                    k = int(rest[5:])
+                    if k >= len(pcs):
+                        raise ToolError(f"'{o.name}' has changed since planning; plan it again")
+                    faces |= set(pcs[k])
+            if not len(me.materials):
+                me.materials.append(None)
+            me.materials.append(mat)
+            si = len(me.materials) - 1
+            for p in me.polygons:
+                if p.index in faces:
+                    p.material_index = si
+            me.update()
+            done.append(f"{len(rs)} pieces of '{o.name}'")
+        return f"{len(ids)} parts (" + ", ".join(done) + ")"
     if not region:
         if obj.type == 'MESH':
             _assign_material(obj, mat)
@@ -1302,7 +1664,7 @@ def _glass_settings(mat):
 def t_set_material(a, st):
     obj = a["object"]
     region = _region_for(obj, a)
-    mat, bsdf = _new_material(f"{(region.replace('#', '_') or obj.name)}_{a['finish']}")
+    mat, bsdf = _new_material(f"{_part_label(obj, region, a)}_{a['finish']}")
     _apply_finish(bsdf, a["finish"], a["color"])
     _set_viewport_color(mat, a["color"], a["finish"])
     extra = _glass_settings(mat) if a["finish"] == "glass" else ""
@@ -1370,7 +1732,7 @@ def t_procedural(a, st):
     region = _region_for(obj, a)
     targets = _region_objects(obj, region)
     pat = a["pattern"]
-    mat, bsdf = _new_material(f"{(region.replace('#', '_') or obj.name)}_{pat}")
+    mat, bsdf = _new_material(f"{_part_label(obj, region, a)}_{pat}")
     _apply_finish(bsdf, a["finish"], a["color_a"])
     nt = mat.node_tree
     node_type, out_name = _PATTERN_NODES[pat]
@@ -1672,7 +2034,7 @@ def t_apply_image(a, st):
         mat = old.copy()  # keep its finish; the original stays untouched for other parts
         mat.name = f"{old.name}_image"
     else:
-        mat, b = _new_material(f"{(region.replace('#', '_') or obj.name)}_image")
+        mat, b = _new_material(f"{_part_label(obj, region, a)}_image")
         _apply_finish(b, "matte", (0.8, 0.8, 0.8))
     nt = mat.node_tree
     bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
@@ -5383,11 +5745,12 @@ def scene_snapshot():
         top_of[o.name.lower()] = t.name.lower()
     for t in [o for o in allo if o.parent is None][:40]:
         try:
-            regs = _part_regions(t)
+            cands = _part_candidates(t)
         except Exception:
-            regs = []
-        if regs:
-            parts[t.name.lower()] = [{"id": r["id"], "desc": r["desc"]} for r in regs]
+            traceback.print_exc()
+            cands = []
+        if cands:
+            parts[t.name.lower()] = {"name": t.name, "cands": cands}
     out = {"active_object": active.name if active else None, "selected": selected,
            "object_count": len(allo), "objects": objs,
            "frame_range": [sc.frame_start, sc.frame_end], "fps": round(_fps(), 3),
@@ -5697,9 +6060,9 @@ def build_plan(cfg, prompt, scene, report):
 
 
 def _resolve_parts(cfg, prompt, instr, tdef, args, scene, usage, step, report, i):
-    """Part words ('the bottle cap') -> a real region of the model, decided by Jev now so the
-    plan shows which piece will change. Objects made earlier in this plan are resolved when
-    the step runs instead."""
+    """Part words ('the bottle cap', 'the legs') -> real regions of the model, decided by Jev
+    now, from colour-coded pictures of the candidates, so the plan shows what will change.
+    Objects made earlier in this plan are resolved when the step runs instead."""
     notes = []
     for k, spec in tdef["params"].items():
         words = (args.get(k) or "").strip() if spec.get("part_of") else ""
@@ -5707,22 +6070,29 @@ def _resolve_parts(cfg, prompt, instr, tdef, args, scene, usage, step, report, i
             continue
         ref = (args.get(spec["part_of"]) or "").strip().lower()
         top = scene.get("_top_of", {}).get(ref, ref)
-        regions = scene.get("_parts", {}).get(top)
-        if not regions:
+        entry = scene.get("_parts", {}).get(top)
+        if not entry:
             if ref in scene.get("_top_of", {}):
                 notes.append(f"'{args.get(spec['part_of'])}' is a single piece, so '{words}' "
                              "means all of it")
             else:
                 notes.append(f"which part is '{words}' will be decided when it runs")
             continue
+        cands = entry["cands"]
+        report(f"Rendering the parts of '{entry['name']}' for Jev (step {i + 1})…")
+        views = _marks_for(cfg, entry["name"], cands, scene.setdefault("_marks", {}))
         report(f"Jev: which part is '{words}' (step {i + 1})…")
-        rid, conf, top3 = resolve_part(cfg, prompt, instr, words, regions, usage)
-        args["region"] = rid
-        desc = next((r["desc"] for r in regions if r["id"] == rid), "the whole object")
-        step["route"].append(f"part '{words}': {rid or 'whole'} {conf:.0%}  "
-                             f"[{_fmt_top(top3)}]")
-        notes.append(f"'{words}' = {desc.split(';')[0]} (Jev {conf:.0%})")
-        if conf < cfg["auto"]:
+        ids, conf, top3, how, unsure = resolve_part(cfg, prompt, instr, words, cands, usage,
+                                                    views)
+        args["region"] = _region_string(ids)
+        picked = [c for c in cands if set(c["ids"]) & set(ids)]
+        desc = "; ".join(f"{c['color']}: {c['desc'].split('; currently')[0]}"
+                         if how == "pictures" else c["desc"].split("; currently")[0]
+                         for c in picked) or "the whole object"
+        step["route"].append(f"part '{words}' ({how}): {args['region'] or 'whole'} {conf:.0%}"
+                             f"  [{_fmt_top(top3)}]")
+        notes.append(f"'{words}' = {desc} (Jev {conf:.0%}, from {how})")
+        if conf < cfg["auto"] or unsure:
             notes.append(f"Jev unsure which part is '{words}'")
     return notes
 
@@ -7037,6 +7407,11 @@ class V12Preferences(bpy.types.AddonPreferences):
     use_polyhaven: bpy.props.BoolProperty(
         name="Search Poly Haven", default=True,
         description="Free CC0 models, no account needed (mostly props, furniture, plants)")
+    part_views: bpy.props.BoolProperty(
+        name="Show Jev the parts", default=True,
+        description="When a step names a part ('the cap', 'the legs'), render the model with "
+                    "each candidate part in its own colour and let Jev look at it. Off: Jev "
+                    "decides from the text descriptions only (faster, cheaper)")
     texture_res: bpy.props.EnumProperty(
         name="Texture resolution", default="2k",
         items=[("1k", "1K", "Fast downloads (~2-5 MB a texture); fine for small or distant "
@@ -7131,6 +7506,7 @@ class V12Preferences(bpy.types.AddonPreferences):
         row = box.row()
         row.prop(self, "use_polyhaven")
         row.prop(self, "texture_res")
+        box.prop(self, "part_views")
         row.prop(self, "keep_imported_cameras")
         row = box.row()
         row.prop(self, "use_icosa")
@@ -7178,6 +7554,7 @@ class _Defaults:
     vision_planner = True
     use_polyhaven = True
     texture_res = "2k"
+    part_views = True
     use_icosa = True
     icosa_paintings = False
     sketchfab_token = ""
@@ -7252,7 +7629,7 @@ def cfg_from_prefs():
         "jev_url_overridden": overridden,
         "auto": p.auto_threshold, "reject": p.reject_threshold, "autorun": p.autorun,
         "use_polyhaven": p.use_polyhaven, "sketchfab_token": p.sketchfab_token.strip(),
-        "texture_res": p.texture_res,
+        "texture_res": p.texture_res, "part_views": p.part_views,
         "polypizza_key": p.polypizza_key.strip(),
         "use_icosa": p.use_icosa, "icosa_paintings": p.icosa_paintings,
         "allow_sa": p.allow_sa, "allow_nc": p.allow_nc,
@@ -7347,6 +7724,7 @@ def _start_job(target, args, on_done, on_error=None):
 
 
 def _poll_queue(key, q, on_done, on_error=None):
+    _drain_main_calls()  # renders the planner asked for (pictures of parts)
     st = bpy.context.window_manager.v12
     finished = False
     while True:
@@ -7781,6 +8159,342 @@ class V12_OT_open_views(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# =============================================================================
+# 12d. Part benchmark: how well does Jev find the part a user means?
+# =============================================================================
+# Ten small models built three different ways (separate objects; one mesh made of separate
+# pieces; one mesh with several materials), every name meaningless, with questions whose
+# answers are known. Each question is asked twice — text descriptions only, and with the
+# colour-coded pictures — so the report shows what the pictures add.
+
+def _bench_build(coll):
+    """Make the models in `coll`. Returns [{model, top, questions: [(words, ids)]}]."""
+    import bmesh
+    n = [0]
+
+    def new_mesh(build, mats=()):
+        n[0] += 1
+        bm = bmesh.new()
+        build(bm)
+        me = bpy.data.meshes.new(f"Mesh.{n[0]:03d}")
+        bm.to_mesh(me)
+        bm.free()
+        for m in mats:
+            me.materials.append(bpy.data.materials.new(m))
+        o = bpy.data.objects.new(f"Mesh.{n[0]:03d}", me)
+        coll.objects.link(o)
+        return o
+
+    def group(parts):
+        n[0] += 1
+        e = bpy.data.objects.new(f"Empty.{n[0]:03d}", None)
+        coll.objects.link(e)
+        for p in parts:
+            p.parent = e
+        return e
+
+    def box(bm, sx, sy, sz, x, y, z):
+        bmesh.ops.create_cube(bm, size=1, matrix=Matrix.Translation((x, y, z)) @
+                              Matrix.Diagonal((sx, sy, sz, 1)))
+
+    def cyl(bm, r, h, x, y, z, axis="z", r2=None, seg=16, caps=True):
+        rot = Matrix.Identity(4) if axis == "z" else \
+            Matrix.Rotation(math.radians(90), 4, "Y" if axis == "x" else "X")
+        bmesh.ops.create_cone(bm, cap_ends=caps, segments=seg, radius1=r,
+                              radius2=r if r2 is None else r2, depth=h,
+                              matrix=Matrix.Translation((x, y, z)) @ rot)
+
+    def ball(bm, r, x, y, z):
+        bmesh.ops.create_uvsphere(bm, u_segments=16, v_segments=8, radius=r,
+                                  matrix=Matrix.Translation((x, y, z)))
+
+    def ring(bm, big, small, x, y, z, axis="x", seg=24, half=False):
+        """A torus (a wheel or a handle) built vertex by vertex."""
+        k = seg // 2 + 1 if half else seg
+        rows = []
+        for i in range(k):
+            a = (math.pi if half else 2 * math.pi) * i / (seg // 2 if half else seg) - \
+                (math.pi / 2 if half else 0)
+            row = []
+            for j in range(8):
+                b = 2 * math.pi * j / 8
+                d = big + small * math.cos(b)
+                p = (d * math.cos(a), d * math.sin(a), small * math.sin(b))
+                p = {"x": (p[2], p[0], p[1]), "y": (p[0], p[2], p[1]),
+                     "z": p}[axis]
+                row.append(bm.verts.new((x + p[0], y + p[1], z + p[2])))
+            rows.append(row)
+        for i in range(k if not half else k - 1):
+            r1, r2 = rows[i], rows[(i + 1) % k]
+            for j in range(8):
+                bm.faces.new((r1[j], r1[(j + 1) % 8], r2[(j + 1) % 8], r2[j]))
+
+    def piece_at(o, point):
+        pcs = _loose_pieces(o)
+        me = o.data
+        best = min(range(len(pcs)), key=lambda k: (
+            sum((me.polygons[f].center for f in pcs[k]), Vector()) / len(pcs[k]) -
+            Vector(point)).length)
+        return f"{o.name}#piece{best}"
+
+    models = []
+    # 1. chair: separate objects
+    seat = new_mesh(lambda b: box(b, .45, .45, .05, 0, 0, .45))
+    back = new_mesh(lambda b: box(b, .45, .05, .5, 0, .2, .72))
+    legs = [new_mesh(lambda b, x=x, y=y: box(b, .04, .04, .43, x, y, .215))
+            for x, y in ((-.2, -.2), (.2, -.2), (-.2, .2), (.2, .2))]
+    models.append({"model": "chair (separate objects)", "top": group([seat, back, *legs]),
+                   "questions": [("the seat", [seat.name]), ("the backrest", [back.name]),
+                                 ("the legs", [x.name for x in legs])]})
+    # 2. table: one mesh, separate pieces, one material
+    def table(b):
+        box(b, 1.2, .7, .04, 0, 0, .74)
+        for x, y in ((-.55, -.3), (.55, -.3), (-.55, .3), (.55, .3)):
+            box(b, .05, .05, .72, x, y, .36)
+    t = new_mesh(table, ["Material.010"])
+    models.append({"model": "table (one mesh, separate pieces)", "top": t, "questions": [
+        ("the tabletop", [piece_at(t, (0, 0, .74))]),
+        ("the table legs", [piece_at(t, (x, y, .36)) for x, y in
+                            ((-.55, -.3), (.55, -.3), (-.55, .3), (.55, .3))])]})
+    # 3. mug: one mesh, open cup + ring handle
+    def mug(b):
+        cyl(b, .04, .1, 0, 0, .05)
+        top = max(b.faces, key=lambda f: f.calc_center_median().z)
+        bmesh.ops.delete(b, geom=[top], context='FACES')
+        ring(b, .028, .007, .043, 0, .05, axis="y", half=True)
+    m = new_mesh(mug, ["Material.011"])
+    models.append({"model": "mug (one mesh, separate pieces)", "top": m, "questions": [
+        ("the handle", [piece_at(m, (.06, 0, .05))]), ("the cup", [piece_at(m, (0, 0, .05))])]})
+    # 4. lamp: separate objects
+    base = new_mesh(lambda b: cyl(b, .12, .03, 0, 0, .015))
+    pole = new_mesh(lambda b: cyl(b, .012, .5, 0, 0, .28))
+    shade = new_mesh(lambda b: cyl(b, .18, .2, 0, 0, .58, r2=.08, seg=24, caps=False))
+    models.append({"model": "lamp (separate objects)", "top": group([base, pole, shade]),
+                   "questions": [("the lampshade", [shade.name]), ("the pole", [pole.name]),
+                                 ("the base", [base.name])]})
+    # 5. perfume bottle: one mesh, body + cap
+    def bottle(b):
+        cyl(b, .03, .1, 0, 0, .05, seg=8)
+        box(b, .04, .04, .03, 0, 0, .115)
+    pb = new_mesh(bottle, ["Material.012"])
+    models.append({"model": "perfume bottle (one mesh, separate pieces)", "top": pb,
+                   "questions": [("the cap", [piece_at(pb, (0, 0, .115))]),
+                                 ("the body of the bottle", [piece_at(pb, (0, 0, .05))])]})
+    # 6. toy car: separate objects
+    body = new_mesh(lambda b: box(b, 1.8, 4.0, .6, 0, 0, .55))
+    cabin = new_mesh(lambda b: box(b, 1.5, 2.0, .5, 0, .3, 1.1))
+    wheels = [new_mesh(lambda b, x=x, y=y: cyl(b, .35, .25, x, y, .35, axis="x"))
+              for x, y in ((-.95, -1.3), (.95, -1.3), (-.95, 1.3), (.95, 1.3))]
+    lights = [new_mesh(lambda b, x=x: ball(b, .1, x, -2.0, .6)) for x in (-.6, .6)]
+    models.append({"model": "toy car (separate objects)",
+                   "top": group([body, cabin, *wheels, *lights]), "questions": [
+                       ("the wheels", [w.name for w in wheels]),
+                       ("the headlights", [x.name for x in lights]),
+                       ("the cabin", [cabin.name]), ("the car body", [body.name])]})
+    # 7. bookshelf: one mesh, three materials
+    def shelf(b):
+        for x in (-.4, .4):
+            box(b, .03, .3, 1.6, x, 0, .8)
+        for z in (.015, 1.585):
+            box(b, .83, .3, .03, 0, 0, z)
+        for z in (.42, .8, 1.18):
+            box(b, .77, .28, .025, 0, -.01, z)
+        box(b, .83, .01, 1.6, 0, .155, .8)
+    bs = new_mesh(shelf, ["Material.013", "Material.014", "Material.015"])
+    for p in bs.data.polygons:
+        c = p.center
+        p.material_index = 2 if c.y > .148 and abs(c.x) < .39 and .03 < c.z < 1.57 else \
+            1 if abs(c.x) < .39 and any(abs(c.z - z) < .02 for z in (.42, .8, 1.18)) else 0
+    models.append({"model": "bookshelf (one mesh, three materials)", "top": bs, "questions": [
+        ("the shelves", [f"{bs.name}#slot1"]), ("the back panel", [f"{bs.name}#slot2"]),
+        ("the frame", [f"{bs.name}#slot0"])]})
+    # 8. snowman: one mesh, separate pieces
+    def snowman(b):
+        ball(b, .5, 0, 0, .5)
+        ball(b, .35, 0, 0, 1.25)
+        ball(b, .25, 0, 0, 1.8)
+        cyl(b, .18, .25, 0, 0, 2.15)
+        cyl(b, .04, .2, 0, -.33, 1.82, axis="y", r2=.0, seg=8)
+    sm = new_mesh(snowman, ["Material.016"])
+    models.append({"model": "snowman (one mesh, separate pieces)", "top": sm, "questions": [
+        ("the head", [piece_at(sm, (0, 0, 1.8))]), ("the hat", [piece_at(sm, (0, 0, 2.15))]),
+        ("the carrot nose", [piece_at(sm, (0, -.33, 1.82))]),
+        ("the bottom snowball", [piece_at(sm, (0, 0, .5))])]})
+    # 9. bicycle: separate objects
+    bw = [new_mesh(lambda b, y=y: ring(b, .33, .025, 0, y, .36, axis="x")) for y in (-.55, .55)]
+    def frame(b):
+        box(b, .03, 1.1, .03, 0, 0, .55)
+        box(b, .03, .03, .5, 0, .2, .65)
+        box(b, .03, .03, .55, 0, -.5, .65)
+    fr = new_mesh(frame)
+    saddle = new_mesh(lambda b: box(b, .12, .25, .04, 0, .22, .92))
+    bar = new_mesh(lambda b: box(b, .55, .03, .03, 0, -.5, .95))
+    models.append({"model": "bicycle (separate objects)",
+                   "top": group([*bw, fr, saddle, bar]), "questions": [
+                       ("the wheels", [w.name for w in bw]), ("the saddle", [saddle.name]),
+                       ("the handlebars", [bar.name]), ("the frame", [fr.name])]})
+    # 10. house: separate objects
+    walls = new_mesh(lambda b: box(b, 4, 3, 2.5, 0, 0, 1.25))
+    def roof(b):
+        v = [b.verts.new(p) for p in ((-2.2, -1.7, 2.5), (2.2, -1.7, 2.5), (0, -1.7, 3.8),
+                                      (-2.2, 1.7, 2.5), (2.2, 1.7, 2.5), (0, 1.7, 3.8))]
+        for f in ((0, 1, 2), (3, 5, 4), (0, 3, 4, 1), (1, 4, 5, 2), (2, 5, 3, 0)):
+            b.faces.new([v[i] for i in f])
+    rf = new_mesh(roof)
+    door = new_mesh(lambda b: box(b, .9, .05, 1.9, 0, -1.52, .95))
+    wins = [new_mesh(lambda b, x=x: box(b, .7, .05, .7, x, -1.52, 1.5)) for x in (-1.3, 1.3)]
+    chim = new_mesh(lambda b: box(b, .4, .4, 1.0, 1.2, .5, 3.4))
+    models.append({"model": "house (separate objects)",
+                   "top": group([walls, rf, door, *wins, chim]), "questions": [
+                       ("the roof", [rf.name]), ("the door", [door.name]),
+                       ("the windows", [w.name for w in wins]), ("the chimney", [chim.name])]})
+    return models
+
+
+def _bench_prepare(cfg):
+    """Main thread: build the models in a throwaway scene, list the candidates, render the
+    pictures, then delete everything again. Returns plain data for the background job."""
+    sc = bpy.data.scenes.new("V12 Part Benchmark")
+    before_mats = set(bpy.data.materials)
+    items = []
+    try:
+        for m in _bench_build(sc.collection):
+            cands = _part_candidates(m["top"])
+            views = render_part_marks(m["top"], cands, 512)
+            items.append({"model": m["model"], "cands": cands, "views": views,
+                          "questions": m["questions"]})
+    finally:
+        for o in list(sc.collection.objects):
+            data = o.data
+            bpy.data.objects.remove(o, do_unlink=True)
+            if data is not None and data.users == 0:
+                bpy.data.meshes.remove(data)
+        for mat in set(bpy.data.materials) - before_mats:
+            bpy.data.materials.remove(mat)
+        bpy.data.scenes.remove(sc)
+    return items
+
+
+def run_part_benchmark(cfg, items, report):
+    """Background: ask Jev every question twice (text only / with pictures) and score it."""
+    usage = {"jev_calls": 0, "jev_tokens": 0, "jev_cost": 0.0}
+    rows, total = [], sum(len(it["questions"]) for it in items)
+    k, errors = 0, 0
+    for it in items:
+        color_of = {i: c["color"] for c in it["cands"] for i in c["ids"]}
+        for words, expected in it["questions"]:
+            k += 1
+            row = {"model": it["model"], "words": words,
+                   "expected": sorted({color_of.get(i, i) for i in expected}),
+                   "expected_ids": expected}
+            for mode in ("text", "pictures"):
+                report(f"Part benchmark: question {k}/{total} ({mode})…")
+                try:
+                    ids, conf, _, how, unsure = resolve_part(
+                        cfg, f"Paint {words} of the object red", f"Paint {words} red", words,
+                        it["cands"], usage, it["views"] if mode == "pictures" else None)
+                except ServiceError as e:
+                    errors += 1
+                    row[mode] = {"score": "error", "note": str(e)[:120]}
+                    if errors > 4:
+                        raise ServiceError(f"Benchmark stopped after repeated Jev errors: {e}")
+                    continue
+                got = set(ids) if ids else {i for c in it["cands"] for i in c["ids"]}
+                want = set(expected)
+                score = "right" if got == want else "partly" if got & want else "wrong"
+                row[mode] = {"score": score, "conf": round(conf, 3), "how": how,
+                             "unsure": unsure, "answer": sorted({color_of.get(i, i)
+                                                                 for i in got})}
+            rows.append(row)
+    return {"rows": rows, "usage": usage, "models": len(items)}
+
+
+def _bench_report(result, cfg):
+    rows, u = result["rows"], result["usage"]
+    lines = [f"V12 part benchmark — {time.strftime('%Y-%m-%d %H:%M')}, Jev "
+             f"{cfg.get('jev_model', '')} via {cfg.get('jev_provider_name', '')}",
+             f"{len(rows)} questions on {result['models']} models built three ways (separate "
+             "objects / one mesh of separate pieces / one mesh with several materials); every "
+             "object name is meaningless, so names give nothing away.", ""]
+    summary = {}
+    for mode in ("text", "pictures"):
+        sc = [r[mode]["score"] for r in rows if mode in r]
+        summary[mode] = {s: sc.count(s) for s in ("right", "partly", "wrong", "error")}
+    n = max(1, len(rows))
+    lines.append(f"{'':16}{'text only':>16}{'with pictures':>18}")
+    for s in ("right", "partly", "wrong", "error"):
+        a, b = summary["text"][s], summary["pictures"][s]
+        if s == "error" and not (a or b):
+            continue
+        lines.append(f"{s:16}{f'{a}/{n} ({a / n:.0%})':>16}{f'{b}/{n} ({b / n:.0%})':>18}")
+    lines.append(f"Jev: {u['jev_calls']} calls, {u['jev_tokens']:,} tokens, "
+                 f"≈${u.get('jev_cost', 0.0):.4f}")
+    lines += ["", "Each answer is a marking colour from the pictures (expected → answer).", ""]
+    mark = {"right": "✓", "partly": "~", "wrong": "✗", "error": "!"}
+    last = None
+    for r in rows:
+        if r["model"] != last:
+            lines.append(r["model"])
+            last = r["model"]
+        cells = []
+        for mode in ("text", "pictures"):
+            x = r.get(mode, {})
+            if x.get("score") == "error":
+                cells.append(f"! error")
+            else:
+                cells.append(f"{mark[x['score']]} {'+'.join(x['answer'])} {x['conf']:.0%}"
+                             + (" (unsure)" if x.get("unsure") else ""))
+        lines.append(f"  {r['words']:<24} expected {'+'.join(r['expected']):<14} "
+                     f"text: {cells[0]:<26} pictures: {cells[1]}")
+    return "\n".join(lines), summary
+
+
+BENCH_TEXT = "V12 Part Benchmark"
+
+
+class V12_OT_part_benchmark(bpy.types.Operator):
+    bl_idname = "v12.part_benchmark"
+    bl_label = "Run part benchmark"
+    bl_description = ("Measure how well Jev finds the part a request means: 31 questions on 10 "
+                      "test models, each asked with and without the colour-coded pictures. "
+                      "About 60-70 Jev calls (a few cents). Your scene isn't touched; the "
+                      "report goes to the Text Editor ('V12 Part Benchmark')")
+
+    @classmethod
+    def poll(cls, context):
+        return not context.window_manager.v12.busy
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        cfg = cfg_from_prefs()
+        if not cfg.get("jev_key"):
+            self.report({'WARNING'}, "Add your Jev / OpenRouter key in the preferences first")
+            return {'CANCELLED'}
+        st.status = "Part benchmark: building the test models and their pictures…"
+        items = _bench_prepare(cfg)
+        st.views_dir = os.path.join(_views_dir(), "parts")
+
+        def done(result):
+            text, summ = _bench_report(result, cfg)
+            txt = bpy.data.texts.get(BENCH_TEXT) or bpy.data.texts.new(BENCH_TEXT)
+            txt.clear()
+            txt.write(text)
+            try:
+                with open(os.path.join(_views_dir(), "part_benchmark.json"), "w",
+                          encoding="utf-8") as f:
+                    json.dump(result, f, indent=1)
+            except OSError:
+                pass
+            n = max(1, len(result["rows"]))
+            st.status = (f"Part benchmark: {summ['text']['right']}/{n} right from text alone, "
+                         f"{summ['pictures']['right']}/{n} with pictures. Full report: Text "
+                         f"Editor › '{BENCH_TEXT}'; pictures: the folder button.")
+            log("BENCHMARK " + st.status)
+        _start_job(run_part_benchmark, (cfg, items), done,
+                   on_error=lambda m: f"Part benchmark failed: {m}")
+        return {'FINISHED'}
+
+
 class V12_OT_update_vehicle(bpy.types.Operator):
     bl_idname = "v12.update_vehicle"
     bl_label = "Update vehicle path"
@@ -7996,7 +8710,9 @@ class V12_PT_panel(bpy.types.Panel):
             ab.operator("v12.update_vehicle", icon='FILE_REFRESH')
 
         tb = layout.box()
-        tb.operator("v12.test", icon='LINKED')
+        row = tb.row(align=True)
+        row.operator("v12.test", icon='LINKED')
+        row.operator("v12.part_benchmark", text="Part benchmark", icon='EXPERIMENTAL')
         if st.test_result:
             for kind, msg in json.loads(st.test_result):
                 _wrap(tb, msg, width - 20, icon={"OK": 'CHECKMARK', "INFO": 'INFO'}.get(
@@ -8009,7 +8725,7 @@ class V12_PT_panel(bpy.types.Panel):
 
 classes = (V12Preferences, V12Step, V12Check, V12State, V12_OT_plan, V12_OT_run,
            V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_fix, V12_OT_pick_asset,
-           V12_OT_open_views, V12_OT_update_vehicle,
+           V12_OT_open_views, V12_OT_update_vehicle, V12_OT_part_benchmark,
            V12_OT_test,
            V12_PT_panel)
 
