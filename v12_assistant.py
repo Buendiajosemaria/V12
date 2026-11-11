@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 15, 0),
+    "version": (0, 16, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -31,6 +31,7 @@ bl_info = {
 import base64
 import colorsys
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -126,12 +127,14 @@ SUBSYSTEMS = {
                 "subdivision, mirror, array, thickness, boolean cuts) and smooth or flat "
                 "shading. Not colors or materials, and never cameras or lights — even moving "
                 "or arranging cameras and lights belongs to rendering.",
-    "texturing": "Surface appearance: materials, colors, metal/glass/plastic finishes, procedural "
-                 "patterns (wood, stone, bricks, checker) and UV unwrapping. Not lights.",
+    "texturing": "Surface appearance: materials, colors, paint, metal/glass/plastic/rubber "
+                 "finishes, procedural patterns (wood, stone, bricks, checker), photo textures, "
+                 "stripes, UV unwrapping, and undoing those changes (restoring an object's "
+                 "original materials or textures). Not lights.",
     "rigging": "Skeletons and rigs: creating armatures/bones, binding a mesh to bones with "
                "automatic weights, and rigging vehicles so their wheels spin and steer.",
     "animation": "Motion over time: keyframes on position, rotation or scale at a frame, "
-                 "removing or resetting animation and transforms, "
+                 "removing or resetting animation and transforms (not materials), "
                  "animating a rigged vehicle (steering its wheels, driving it), and the scene's "
                  "start/end frame and frame rate. Not physics simulations.",
     "simulation": "Physics: objects that fall and collide (rigid body), cloth, collision objects, "
@@ -168,13 +171,17 @@ CATEGORIES = {
     },
     "texturing": {
         "materials": "Giving an object or one of its parts a NEW material made in Blender: a "
-                     "solid color with a finish (metal, glass, plastic, rubber, glowing), or a "
-                     "procedural pattern from shader nodes (wood grain, stone, cells, bricks, "
-                     "checker).",
+                     "solid color with a finish (paint, car paint, metal, chrome, glass, "
+                     "plastic, rubber such as tyres, glowing), or a procedural pattern from "
+                     "shader nodes (wood grain, stone, cells, bricks, checker).",
         "surfaces": "Covering an object or one of its parts with a realistic photo-scanned "
-                    "texture of a real material, downloaded from a free texture library: "
-                    "wood with real grain, stone, brick, concrete, metal, fabric, leather, "
-                    "marble, tiles, ground.",
+                    "texture of a natural or built surface, downloaded from a free texture "
+                    "library: wood with real grain, stone, brick, concrete, rusty or worn "
+                    "metal, fabric, leather, marble, tiles, ground. NOT for paint, car paint, "
+                    "glass, chrome, plastic or rubber tyres: those are 'materials'.",
+        "restore": "UNDOING material and texture changes: putting back the ORIGINAL materials "
+                   "and textures an object had before V12 changed them (reset / revert / "
+                   "restore the materials, textures, paint or look).",
         "markings": "Painting stripes or bands ONTO an object's existing paint, keeping the "
                     "paint underneath: racing stripes, a centre stripe, a band around it, or "
                     "removing such stripes.",
@@ -927,11 +934,12 @@ def t_boolean(a, st):
 
 FINISHES = {
     "matte": "Non-shiny, diffuse surface: chalk, unpolished paint, clay, paper, concrete.",
-    "glossy": "Shiny non-metal: glossy plastic, lacquer, ceramic glaze, car paint clear coat.",
+    "glossy": "Shiny non-metal: glossy plastic, lacquer, ceramic glaze, new car paint, painted "
+              "wheel rims.",
     "polished_metal": "Mirror-like metal: chrome, polished steel, gold or silver jewelry.",
     "brushed_metal": "Satin/brushed or worn metal: brushed aluminium, steel, iron, copper.",
     "glass": "Transparent and refractive: glass, water, ice, clear plastic.",
-    "rubber": "Very rough soft surface: rubber, felt, foam, fabric.",
+    "rubber": "Very rough soft surface: rubber, tyres, felt, foam, fabric.",
     "emissive": "Glows and emits light: neon tube, lamp shade, screen, lava.",
 }
 
@@ -956,6 +964,7 @@ def _set_input(node, names, value):
 
 def _new_material(name):
     mat = bpy.data.materials.new(name)
+    mat["v12_made"] = True  # so 'restore original materials' can clean up after itself
     try:
         if not mat.use_nodes:
             mat.use_nodes = True
@@ -1533,11 +1542,61 @@ def _part_label(obj, region, a):
     return (ids[0].replace("#", " ") if ids else obj.name)[:50]
 
 
+ORIG_KEY, ORIG_ATTR = "v12_orig_mats", "v12_orig_slot"
+
+
+def _remember_materials(meshes):
+    """Before V12 first changes a mesh's materials, note what it had: the material in every
+    slot (kept alive with a fake user) and which slot each face used. That record is what
+    'restore original materials' puts back. Stored in the .blend, on the object and mesh."""
+    for o in meshes:
+        if o is None or o.type != 'MESH' or ORIG_KEY in o.keys():
+            continue
+        me = o.data
+        mats = list(me.materials)
+        o[ORIG_KEY] = json.dumps({"mats": [m.name if m else None for m in mats],
+                                  "fake": [bool(m.use_fake_user) if m else False for m in mats]})
+        for m in mats:
+            if m is not None:
+                m.use_fake_user = True
+        if len(me.polygons) and ORIG_ATTR not in me.attributes:
+            try:
+                attr = me.attributes.new(ORIG_ATTR, 'INT', 'FACE')
+                idx = [0] * len(me.polygons)
+                me.polygons.foreach_get("material_index", idx)
+                attr.data.foreach_set("value", idx)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+
+
+def _region_materials(obj, region):
+    """Every material the region shows now (the ones an assignment would replace)."""
+    ids = _region_ids(region)
+    if ids:
+        mats = [_region_material(obj, r) for r in ids]
+    elif obj.type == 'MESH':
+        mats = list(obj.data.materials[:1])
+    else:
+        mats = [m for o in _region_objects(obj, "") for m in o.data.materials]
+    return list(dict.fromkeys(m for m in mats if m is not None))
+
+
 def _assign_part(obj, a, region, mat):
-    """_assign_region, worded with the user's own name for the part."""
+    """_assign_region, worded with the user's own name for the part. Remembers the original
+    materials first, and keeps V12 stripes that were on the paint being replaced."""
+    spec = next((sp for sp in (_stripe_spec(m) for m in _region_materials(obj, region)
+                               if m is not mat) if sp), None)
+    _remember_materials(_region_objects(obj, region))
     where = _assign_region(obj, region, mat)
     words = (a.get("part") or "").strip()
-    return f"the {words} ({where})" if words and region else where
+    if words:
+        mat["v12_part"] = words[:60]
+    out = f"the {words} ({where})" if words and region else where
+    if spec and not _see_through(mat):
+        _build_stripes(mat, spec["frame"], spec["layout"], spec["color"], spec["width"],
+                       spec["gap"])
+        out += f"; the {_color_name(spec['color'])} stripes were kept on top"
+    return out
 
 
 def _assign_region(obj, region, mat):
@@ -1653,8 +1712,9 @@ def _glass_settings(mat):
 
 
 @tool("set_material", "texturing", "materials",
-      "Give an object, or one part of it, a single solid color with a surface finish (metal, "
-      "glass, plastic, rubber, glowing). Not a pattern or texture.",
+      "Give an object, or one part of it, a single solid color with a surface finish: paint "
+      "or car paint, metal, chrome, glass (windows), plastic, rubber (tyres), glowing. Not a "
+      "pattern or texture.",
       params={
           "object": P_obj("object to color (for one part, name the whole object here and the "
                           "part below)"),
@@ -1869,6 +1929,16 @@ def _stripe_frame(top, meshes, name):
     return emp, width, length
 
 
+def _drop_stripe_frames(top):
+    """Delete the stripes' guide empties of this object (V12 made them)."""
+    n = 0
+    for o in list(bpy.data.objects):
+        if o.get("v12_stripe_frame") and (o.parent == top or o.name == f"{top.name} Stripes"):
+            bpy.data.objects.remove(o, do_unlink=True)
+            n += 1
+    return n
+
+
 def _remove_stripes(mat):
     nt = mat.node_tree
     mix = nt.nodes.get(f"{_STRIPE_TAG} Mix")
@@ -1912,10 +1982,9 @@ def t_add_stripes(a, st):
         n = sum(_remove_stripes(m) for m in mats)
         if not n:
             raise ToolError(f"There are no V12 stripes on '{top.name}' to remove")
+        _drop_stripe_frames(top)
         return f"Removed the stripes from {n} material(s) of '{top.name}'", top
-    nt = mat.node_tree
-    bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
-    _remove_stripes(mat)  # re-running replaces the earlier stripes
+    _remember_materials(meshes)
     frame, width, length = _stripe_frame(top, meshes, f"{top.name} Stripes")
     lay = a["layout"]
     w = a["width"] or (0.11 * width if lay == "twin" else 0.2 * width if lay == "center"
@@ -1924,6 +1993,27 @@ def t_add_stripes(a, st):
     if lay != "band" and (gap + 2 * w if lay == "twin" else w) > width * 0.95:
         raise ToolError(f"Stripes {w:.2f} m wide won't fit on '{top.name}' "
                         f"({width:.2f} m across)")
+    _build_stripes(mat, frame, lay, a["color"], w, gap)
+    c = _color_name(a["color"])
+    words = {"twin": f"{c} twin racing stripes", "center": f"a {c} centre stripe",
+             "band": f"a {c} band"}[lay]
+    users = [o.name for o in meshes if mat.name in [m.name for m in o.data.materials if m]]
+    size = (f"each {w:.2f} m wide, {gap:.2f} m apart" if lay == "twin" else f"{w:.2f} m wide")
+    run = "across the middle" if lay == "band" else "front to back along the centre line"
+    return (f"Painted {words} ({size}) {run} onto '{mat.name}', the "
+            f"paint of {len(users)} part(s) of '{top.name}'; the paint underneath is kept, and "
+            f"the stripes stay if you repaint it. Move, rotate or scale the empty "
+            f"'{frame.name}' to adjust them"), top
+
+
+def _build_stripes(mat, frame, lay, color, w, gap):
+    """The stripe node group on one material: a mask measured in the frame empty's space,
+    mixed over whatever feeds Base Color. Replaces earlier V12 stripes on that material."""
+    nt = mat.node_tree
+    bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    if bsdf is None:
+        raise ToolError(f"The material '{mat.name}' has no Principled BSDF to put stripes on")
+    _remove_stripes(mat)
     x0, y0 = bsdf.location.x - 300, bsdf.location.y + 420
     nodes = []
 
@@ -1978,23 +2068,133 @@ def t_add_stripes(a, st):
         nt.links.new(base.links[0].from_socket, sock["A_Color"])
     else:
         sock["A_Color"].default_value = base.default_value
-    sock["B_Color"].default_value = (*a["color"], 1.0)
+    sock["B_Color"].default_value = (*color, 1.0)
     nt.links.new(mix.outputs["Result"], base)
     fr = nt.nodes.new("NodeFrame")
     fr.name = fr.label = f"{_STRIPE_TAG}: edit 'Stripe width' and 'Gap' here; move the " \
                          f"'{frame.name}' empty to shift them"
     for n in nodes:
         n.parent = fr
-    words = {"twin": "twin racing stripes", "center": "a centre stripe", "band": "a band"}[lay]
-    mat["v12_stripes"] = json.dumps({"layout": lay, "color": _color_name(a["color"]),
+    mat["v12_stripes"] = json.dumps({"layout": lay, "color": _color_name(color),
                                      "width": round(w, 3), "gap": round(gap, 3),
                                      "frame": frame.name})
-    users = [o.name for o in meshes if mat.name in [m.name for m in o.data.materials if m]]
-    size = (f"each {w:.2f} m wide, {gap:.2f} m apart" if lay == "twin" else f"{w:.2f} m wide")
-    run = "across the middle" if lay == "band" else "front to back along the centre line"
-    return (f"Painted {_color_name(a['color'])} {words} ({size}) {run} onto '{mat.name}', the "
-            f"paint of {len(users)} part(s) of '{top.name}'; the paint underneath is kept. "
-            f"Move, rotate or scale the empty '{frame.name}' to adjust them"), top
+
+
+def _stripe_spec(mat):
+    """The stripes on a material as they are NOW (the user may have edited the nodes), or
+    None: what's needed to paint the same stripes on another material."""
+    if mat is None or mat.node_tree is None or not mat.get("v12_stripes"):
+        return None
+    nt = mat.node_tree
+    mix = nt.nodes.get(f"{_STRIPE_TAG} Mix")
+    if mix is None:
+        return None
+    try:
+        info = json.loads(mat["v12_stripes"])
+        frame = bpy.data.objects.get(info["frame"])
+        if frame is None:
+            return None
+        rgb = list(next(s for s in mix.inputs if s.identifier == "B_Color").default_value[:3])
+        wv = nt.nodes.get(f"{_STRIPE_TAG} Stripe width (m)")
+        gv = nt.nodes.get(f"{_STRIPE_TAG} Gap between stripes (m)")
+        return {"layout": info["layout"], "color": rgb, "frame": frame,
+                "width": wv.outputs[0].default_value if wv else info["width"],
+                "gap": gv.outputs[0].default_value if gv else info["gap"]}
+    except (ValueError, KeyError, StopIteration, TypeError):
+        return None
+
+
+def _see_through(mat):
+    b = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) \
+        if mat is not None and mat.node_tree else None
+    return b is not None and any(n in b.inputs and b.inputs[n].default_value > 0.5
+                                 for n in ("Transmission Weight", "Transmission"))
+
+
+# --- putting the original look back --------------------------------------------------------
+
+@tool("restore_materials", "texturing", "restore",
+      "UNDO V12's material and texture changes: put back the ORIGINAL materials and textures "
+      "an object (or every object) had before V12 recolored, textured or striped it, and "
+      "remove V12's stripes. For 'reset / revert / restore the materials (or textures, paint, "
+      "look)'. Does not touch position or animation.",
+      params={
+          "object": P_obj("the object or vehicle to restore (empty = every object V12 changed)",
+                          optional=True),
+      },
+      confirm="Puts back the materials from before V12 changed them; the materials V12 made "
+              "for this object are removed")
+def t_restore_materials(a, st):
+    obj = a["object"]
+    ensure_object_mode()
+    if obj is None:
+        top, group = None, list(_scene().objects)
+    else:
+        try:
+            top = _vehicle_rig(obj)
+        except ToolError:
+            top = _top_level(obj)
+        group = [top, *top.children_recursive]
+    meshes = [o for o in group if o.type == 'MESH']
+    restored, missing = 0, []
+    for o in meshes:
+        if ORIG_KEY not in o.keys():
+            continue
+        try:
+            rec = json.loads(o[ORIG_KEY])
+        except (ValueError, TypeError):
+            rec = {"mats": [], "fake": []}
+        me = o.data
+        me.materials.clear()
+        for name, fake in zip(rec.get("mats", []), rec.get("fake", [])):
+            m = bpy.data.materials.get(name) if name else None
+            if name and m is None:
+                missing.append(name)
+            me.materials.append(m)
+            if m is not None and not fake:
+                m.use_fake_user = False
+        attr = me.attributes.get(ORIG_ATTR)
+        if attr is not None:
+            if len(attr.data) == len(me.polygons):
+                idx = [0] * len(me.polygons)
+                attr.data.foreach_get("value", idx)
+                me.polygons.foreach_set("material_index", idx)
+            me.attributes.remove(attr)
+        me.update()
+        del o[ORIG_KEY]
+        restored += 1
+    stripes = 0
+    for m in {m for o in meshes for m in o.data.materials if m is not None}:
+        if m.node_tree is not None:
+            stripes += bool(_remove_stripes(m))
+    frames = sum(_drop_stripe_frames(t) for t in ([top] if top is not None else
+                                                  [o for o in group if o.parent is None]))
+    name = f"'{top.name}'" if top is not None else "the scene"
+    if not restored and not stripes and not frames:
+        raise ToolError(
+            f"V12 has no record of the original materials of {name}. It notes them the first "
+            "time it changes an object, from version 0.16 on — for changes made before that, "
+            "use Edit › Undo History (each Run is one undo step) or import the model again")
+    gone = 0
+    for m in list(bpy.data.materials):
+        if m.get("v12_made") and m.users == 0:
+            bpy.data.materials.remove(m)
+            gone += 1
+    bits = []
+    if restored:
+        bits.append(f"put back the original materials of {restored} part(s)")
+    if stripes or frames:
+        bits.append("removed the stripes")
+    if not restored:
+        bits.append("the materials themselves were left as they are, because V12 has no "
+                    "record of the originals (it notes them from version 0.16 on; for older "
+                    "changes use Edit › Undo History or import the model again)")
+    if gone:
+        bits.append(f"deleted {gone} unused V12 material(s)")
+    if missing:
+        bits.append("could NOT find " + ", ".join(sorted(set(missing))[:4]) +
+                    " (deleted from the file since), so those slots are empty")
+    return f"Restored {name}: " + "; ".join(bits), top or (meshes[0] if meshes else None)
 
 
 # --- images ------------------------------------------------------------------------------
@@ -2038,6 +2238,7 @@ def t_apply_image(a, st):
             n.type == 'BSDF_PRINCIPLED' for n in old.node_tree.nodes):
         mat = old.copy()  # keep its finish; the original stays untouched for other parts
         mat.name = f"{old.name}_image"
+        mat["v12_made"] = True
     else:
         mat, b = _new_material(f"{_part_label(obj, region, a)}_image")
         _apply_finish(b, "matte", (0.8, 0.8, 0.8))
@@ -2082,9 +2283,11 @@ def prepare_image_texture(cfg, request, step, args, usage, report):
 
 @tool("apply_library_texture", "texturing", "surfaces",
       "Cover an object, or one part of it, with a realistic photo-scanned surface from a free "
-      "texture library (Poly Haven, CC0): wood with real grain, stone, brick, concrete, metal, "
-      "fabric, leather, marble, plaster, tiles, ground. Color, roughness and bumps at "
-      "real-world scale; needs no image file and no UVs.",
+      "texture library (Poly Haven, CC0): wood with real grain, stone, brick, concrete, rusty "
+      "or worn metal, fabric, leather, marble, plaster, tiles, ground. Color, roughness and "
+      "bumps at real-world scale; needs no image file and no UVs. Not for paint, glass, "
+      "chrome, plastic or tyres (the library's 'rubber' is floor tiles): those are plain "
+      "materials.",
       params={
           "object": P_obj("object to texture (for one part, name the whole object here and the "
                           "part below)"),
@@ -4323,6 +4526,110 @@ def _ladder_text():
     return "; ".join(f"{m['need']:g}+ GB: {m['tag']}" for m in LOCAL_LADDER)
 
 
+class _Stalled(Exception):
+    """The local model produced nothing for too long ('first' token or mid-answer 'idle')."""
+
+    def __init__(self, phase, seconds):
+        super().__init__(f"{phase} {seconds}")
+        self.phase, self.seconds = phase, seconds
+
+
+class _ThinkLimit(Exception):
+    """The model was still thinking when the thinking limit ran out."""
+
+    def __init__(self, tokens, seconds):
+        super().__init__(f"thinking {seconds:.0f} s")
+        self.tokens, self.seconds = tokens, seconds
+
+
+_TLS = threading.local()  # per-job hooks: .note(text) shows live progress under the status
+
+
+def _note(text):
+    fn = getattr(_TLS, "note", None)
+    if fn:
+        try:
+            fn(text)
+        except Exception:
+            pass
+
+
+def _ollama_stream(url, body, idle, think_limit=0, label="The model", first=None):
+    """POST to Ollama and read its answer as it is written (one JSON object per line).
+
+    Reading the stream is what makes slow models usable: the timeout only fires when nothing
+    arrives for `idle` seconds (the first token gets longer — the model may be loading), the
+    status line shows the thinking as it happens, and thinking that runs past `think_limit`
+    seconds can be cut off by closing the connection (Ollama stops generating when the
+    client goes away). Returns Ollama's final object, with the whole message put together."""
+    u = urllib.parse.urlsplit(url)
+    secure = u.scheme.lower() == "https"
+    first = first or max(idle, 600)
+    try:
+        if secure:
+            conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=15,
+                                               context=_ssl_context())
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=15)
+        conn.request("POST", u.path or "/", json.dumps(dict(body, stream=True)).encode("utf-8"),
+                     {"Content-Type": "application/json", "User-Agent": ASSET_UA})
+    except (OSError, http.client.HTTPException) as e:
+        raise _ConnFail(str(e) or type(e).__name__)
+    try:
+        conn.sock.settimeout(first)
+        try:
+            resp = conn.getresponse()
+        except (socket.timeout, TimeoutError):
+            raise _Stalled("first", first)
+        except (OSError, http.client.HTTPException) as e:
+            raise _ConnFail(str(e) or type(e).__name__)
+        if resp.status >= 400:
+            raise _HTTPFail(resp.status, resp.read().decode("utf-8", "replace")[:600])
+        conn.sock.settimeout(idle)
+        content, thinking, final = [], [], {}
+        t0, t_note = time.time(), 0.0  # the first piece of text is announced straight away
+        while True:
+            try:
+                line = resp.readline()
+            except (socket.timeout, TimeoutError):
+                raise _Stalled("idle", idle)
+            except (OSError, http.client.HTTPException) as e:
+                raise _ConnFail(str(e) or type(e).__name__)
+            if not line:
+                break
+            try:
+                part = json.loads(line)
+            except ValueError:
+                continue
+            if part.get("error"):
+                raise _HTTPFail(500, str(part["error"])[:600])
+            m = part.get("message") or {}
+            if m.get("thinking"):
+                thinking.append(m["thinking"])
+            if m.get("content"):
+                content.append(m["content"])
+            now = time.time()
+            if now - t_note >= 1.0:
+                t_note = now
+                _note(f"{label} is " + (f"writing its answer ({len(content)} tokens)"
+                                         if content else
+                                         f"thinking ({now - t0:.0f} s, {len(thinking)} tokens)"))
+            if thinking and not content and think_limit and now - t0 > think_limit:
+                raise _ThinkLimit(len(thinking), now - t0)
+            if part.get("done"):
+                final = part
+                break
+        final = dict(final)
+        final["message"] = {"role": "assistant", "content": "".join(content),
+                            "thinking": "".join(thinking)}
+        final.setdefault("eval_count", len(content) + len(thinking))
+        final.setdefault("eval_duration", int((time.time() - t0) * 1e9))
+        return final
+    finally:
+        _note("")
+        conn.close()
+
+
 def ollama_json(cfg, system, user, schema, images=None, usage=None, hard=False):
     """One structured-output call to the local model. Returns parsed JSON.
     images: list of base64 PNG strings (no data: prefix), for vision models.
@@ -4355,25 +4662,62 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None, hard=False):
     if usage is not None and think:
         usage["llm_thought"] = usage.get("llm_thought", 0) + 1
 
+    model = cfg["ollama_model"]
+    timeout = cfg["llm_timeout"]
+
+    def post():
+        if cfg.get("ollama_stream"):
+            return _ollama_stream(url, body, timeout,
+                                  int(cfg.get("think_limit") or 0) if body.get("think") else 0,
+                                  label=model)
+        return _http_json("POST", url, body, timeout=timeout)
+
     def call():
         try:
             try:
-                return _http_json("POST", url, body, timeout=cfg["llm_timeout"])
+                return post()
             except _HTTPFail as e:
                 if e.code == 400 and "think" in e.detail.lower() and "think" in body:
                     body.pop("think")  # model doesn't support the think switch
-                    _NO_THINK_SWITCH.add(cfg["ollama_model"])
-                    return _http_json("POST", url, body, timeout=cfg["llm_timeout"])
+                    _NO_THINK_SWITCH.add(model)
+                    return post()
                 if images and e.code in (400, 500) and e.code != 404 and "images" in msg:
                     msg.pop("images", None)  # model can't take images: continue text-only
-                    return _http_json("POST", url, body, timeout=cfg["llm_timeout"])
+                    return post()
                 raise
+            except _ThinkLimit as e:
+                # Still thinking when the limit ran out: ask again for the answer itself.
+                body["think"] = False
+                if usage is not None:
+                    usage["llm_out_tokens"] = usage.get("llm_out_tokens", 0) + e.tokens
+                    usage["llm_gen_s"] = usage.get("llm_gen_s", 0.0) + e.seconds
+                    usage["llm_fallbacks"] = sorted(set(usage.get("llm_fallbacks", [])) |
+                                                    {"thinking cut short"})
+                return post()
         except _HTTPFail as e:
             if e.code == 404:
-                raise ServiceError(f"Ollama doesn't have the model '{cfg['ollama_model']}'. "
-                                   f"In PowerShell run:  ollama pull {cfg['ollama_model']}")
+                raise ServiceError(f"Ollama doesn't have the model '{model}'. "
+                                   f"In PowerShell run:  ollama pull {model}")
             raise ServiceError(f"Ollama error {e.code}: {e.detail}")
+        except _Stalled as e:
+            slow = ("Test connections shows how much of the model is on the GPU; if part of it "
+                    "is on the CPU, a smaller model or a smaller context window will be much "
+                    "faster.")
+            if e.phase == "first":
+                raise ServiceError(f"'{model}' didn't start answering within {e.seconds} s. "
+                                   f"It may not fit this computer's memory. {slow}")
+            raise ServiceError(f"'{model}' stopped producing text for {e.seconds} s in the "
+                               f"middle of an answer. {slow}")
+        except _ThinkLimit:
+            raise ServiceError(f"'{model}' kept thinking past the thinking limit twice. Set "
+                               "Thinking to 'Off' for this model.")
         except _ConnFail as e:
+            if str(e) == "timed out":  # only without streaming: the whole answer has a deadline
+                raise ServiceError(
+                    f"'{model}' was still working when the planner timeout ({timeout} s) ran "
+                    "out — Ollama is running, the model is just slow here. Turn on 'Stream "
+                    "answers' in the add-on preferences (then only a stalled model times "
+                    "out), or raise 'Planner timeout'.")
             raise ServiceError(f"Can't reach Ollama at {cfg['ollama_url']} ({e}). "
                                "Is Ollama running? Start it from the Start menu.")
 
@@ -5312,7 +5656,7 @@ def fetch_thumbnails(cfg, cands, report):
 
 
 def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None,
-               noun="model"):
+               noun="model", where=""):
     """Jev chooses among the candidates (with up to 4 thumbnails) or answers 'none'.
     Returns (pick or None, confidence, top, thumbnails seen, {candidate index: probability})."""
     keyed = {f"m{i + 1}": c for i, c in enumerate(cands)}
@@ -5322,6 +5666,7 @@ def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None,
         jev_images = fetch_thumbnails(cfg, cands, report)
     thumbs = [(f"m{i + 1}", img) for i, img in sorted(jev_images.items())][:4]
     head = (f"User request: {request}\nThis step: {step}\nSearched for: {query}\n"
+            + (f"The {noun} will cover: {where}\n" if where else "") +
             f"Candidate {noun}s:\n" + "\n".join(f"{k}: {v}" for k, v in crit.items()
                                              if k != "none"))
     state = [head + ("\nThumbnails follow, each after its label." if thumbs else "")]
@@ -5332,7 +5677,9 @@ def pick_asset(cfg, request, step, query, cands, usage, report, jev_images=None,
                   f"Which candidate {noun} best matches what the user asked for? Use the "
                   "thumbnails to check color and "
                   f"{'pattern' if noun == 'texture' else 'shape'}. Choose none if nothing "
-                  "fits."}}
+                  "fits." + (" A texture only fits if it is the same kind of surface in real "
+                             "life as the thing it will cover: floor tiles are not a tyre, a "
+                             "brick wall is not car paint." if noun == "texture" else "")}}
     report(f"Jev: choosing a {noun}…")
     try:
         ans = jev_ask(cfg, state if thumbs else state[0], q, usage)
@@ -5767,11 +6114,17 @@ def prepare_library_texture(cfg, request, step, args, usage, report):
                           "; try other words (e.g. 'oak', 'walnut', 'pine'), or ask for a "
                           "procedural pattern.")
     jev_images = fetch_thumbnails(cfg, cands, report)
-    pick, conf, top, n_thumbs, per = pick_asset(cfg, request, step, args.get("query") or step,
-                                                cands, usage, report, jev_images,
-                                                noun="texture")
+    part, target = (args.get("part") or "").strip(), str(args.get("object") or "").strip()
+    pick, conf, top, n_thumbs, per = pick_asset(
+        cfg, request, step, args.get("query") or step, cands, usage, report, jev_images,
+        noun="texture", where=(f"the {part} of {target}" if part else target))
     args["candidates"] = json.dumps([_candidate_record(c, per.get(i))
                                      for i, c in enumerate(cands)])
+    if pick is None and conf >= cfg["reject"]:
+        # Jev is fairly sure none of them is the right kind of surface (rubber floor tiles for
+        # a tyre): this step wants a plain material, not a photo texture. Route it again.
+        raise _NoFit(f"none of the {len(cands)} library textures found for "
+                     f"'{args.get('query') or step}' is the right kind of surface")
     if pick is None or conf < cfg["reject"]:
         args["asset"] = ""
         raise StepBlocked(f"Jev doesn't think any of the {len(cands)} textures found fits "
@@ -5895,6 +6248,15 @@ black twin racing stripes to Car Rig". Don't replace its material with a pattern
 - To texture or color one PART of an object, name the object and the part in the user's \
 words, one step per part: "Give the cap of Perfume Bottle a wood texture", "Make the body of \
 Perfume Bottle clear glass". Don't invent part names; V12 works out which piece is meant.
+- Paint, car paint, glass, chrome, plastic and rubber are plain materials: "Paint the body \
+of Car glossy white", "Give the tyres of Car black rubber", "Make the windows of Car clear \
+glass". Photo textures are only for natural or built surfaces (wood, stone, brick, fabric).
+- A paint job with a stripe is TWO steps, the paint and then the stripe in its own color: \
+"white and black paint with a racing stripe" -> "Paint the body of Car glossy white", "Add a \
+black centre racing stripe to Car".
+- To undo material, texture or stripe changes, use ONE step per object: "Restore the original \
+materials of Car". Never rebuild the old look with new materials, and never delete helper \
+objects to do it.
 - To position or aim several existing cameras around something, use ONE step: "Arrange all \
 cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
 lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
@@ -6984,9 +7346,11 @@ def _material_desc(obj, short=False, mat=None):
         if mix is not None:  # describe the paint under the stripes, then the stripes
             base = next(s_ for s_ in mix.inputs if s_.identifier == "A_Color")
             info = json.loads(stripes)
-            kind = {"twin": "twin racing stripes", "center": "a centre stripe",
-                    "band": "a band across the middle"}.get(info["layout"], "stripes")
-            extra = (f", with {info['color']} {kind} "
+            c = info["color"]
+            kind = {"twin": f"{c} twin racing stripes", "center": f"a {c} centre stripe",
+                    "band": f"a {c} band across the middle"}.get(info["layout"],
+                                                                  f"{c} stripes")
+            extra = (f", with {kind} "
                      + (f"(each {info['width']:.2f} m wide, {info['gap']:.2f} m apart) "
                         if info["layout"] == "twin" else f"({info['width']:.2f} m wide) ")
                      + ("running front to back along the centre line" if info["layout"] !=
@@ -7022,10 +7386,15 @@ def _material_desc(obj, short=False, mat=None):
     except Exception:
         pass
     finish = "glossy" if rough < 0.25 else "satin" if rough < 0.6 else "matte"
+    color = _color_name(rgb)
+    if transm > 0.5:  # say what it is, not only how it measures: 'clear glass'
+        color = "clear glass" if min(rgb) >= 0.85 else f"{color}-tinted glass"
     words = [finish] + (["see-through"] if transm > 0.5 else []) + \
         (["glowing"] if emit > 0.5 else []) + (["metallic"] if metal > 0.5 else []) + \
         ([patterned if isinstance(patterned, str) else "patterned"] if patterned else []) + \
-        [_color_name(rgb)]
+        [color]
+    if m.get("v12_part"):  # the user's own word for this part, from the step that painted it
+        extra += f"; this is the '{m['v12_part']}'"
     values = f"metallic {metal:.2f}, roughness {rough:.2f}"
     if transm > 0.01:
         values += f", transmission {transm:.2f}"
@@ -7602,13 +7971,21 @@ def write_checks(cfg, request, facts, usage):
     # The user's own words are always checked, first: the planner's checks can be true but
     # beside the point ('is the car on the ground?' after 'add race stripes').
     parts = request_parts(request)
-    own = ([f"Has this part of the request been carried out: '{x}'?" for x in parts]
-           if 0 < len(parts) <= 2 else
-           [f"Has this request been carried out: '{' '.join(request.split())}'?"])
+    sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", " ".join(request.split()))
+                 if len(x.strip()) > 3]
+    if 0 < len(parts) <= 2:
+        own = [f"Has this part of the request been carried out: '{x}'?" for x in parts]
+    elif 2 <= len(sentences) <= 5:
+        # A long request: one check per sentence, so a failure says WHICH part went wrong
+        # (one check for the lot only says 'something did', and the fix has to guess).
+        own = [f"Has this part of the request been carried out: '{x.rstrip('.!?')}'?"
+               for x in sentences]
+    else:
+        own = [f"Has this request been carried out: '{' '.join(request.split())}'?"]
     if not checks:
         rejected.append(("(fallback)", "the planner's checks were all rejected, so each part "
                                        "of your request is checked in your own words"))
-    return (own + [c for c in checks if c not in own])[:6], rejected
+    return (own + [c for c in checks if c not in own])[:6 if len(own) <= 2 else 8], rejected
 
 
 def _check_state(request, facts, views, text_only):
@@ -7646,11 +8023,15 @@ def judge_checks(cfg, request, facts, views, checks, usage):
             for i, q in enumerate(checks)], text_only
 
 
-def plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report, usage):
+def plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report, usage,
+             passed=None):
     user = (f"User request: {request}\n\nSteps already carried out:\n" +
             ("\n".join(f"- {x}" for x in prev_steps) or "(none)") +
             "\n\nChecks that FAILED (Jev's probability that the answer is yes):\n" +
             "\n".join(f"- {q} ({p:.0%})" for q, p in failed) +
+            ("\n\nChecks that PASSED — these already work, so write NO step that redoes or "
+             "changes what they cover:\n" + "\n".join(f"- {q} ({p:.0%})" for q, p in passed)
+             if passed else "") +
             f"\n\nThe scene now (exact measurements):\n{facts}")
     if views and cfg.get("vision_planner", True):
         user += "\n\nAttached images, in order: " + "; ".join(
@@ -7681,12 +8062,14 @@ def verify_job(cfg, request, checks, facts, views, round_no, report):
             "round": round_no}
 
 
-def fix_job(cfg, request, facts, views, failed, prev_steps, scene, report):
+def fix_job(cfg, request, facts, views, failed, prev_steps, scene, passed=None, report=None):
     """Background: plan steps for the failed checks the user chose. Returns a plan to review."""
     usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0, "llm_cost": 0.0}
     t0 = time.time()
+    report = report or (lambda m: None)
     report("Planner: working out fixes…")
-    plan = plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report, usage)
+    plan = plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report, usage,
+                    passed=passed)
     usage["seconds"] = round(time.time() - t0, 1)
     return {"plan": plan, "usage": usage, "failed": failed}
 
@@ -7848,7 +8231,20 @@ class V12Preferences(bpy.types.AddonPreferences):
                     "slow or runs out of memory, raise it for very large scenes")
     llm_timeout: bpy.props.IntProperty(
         name="Planner timeout (s)", default=180, min=10, max=1800,
-        description="First request also loads the model into VRAM, which can take a while")
+        description="How long the planner may go without producing anything before V12 gives "
+                    "up. With 'Stream answers' on, a slow model that is still writing or "
+                    "thinking never times out; only a stalled one does")
+    ollama_stream: bpy.props.BoolProperty(
+        name="Stream answers", default=True,
+        description="Read the local model's answer as it is written: slow models no longer "
+                    "time out mid-answer, the status line shows the model thinking, and the "
+                    "thinking limit works. Turn off only if your Ollama sits behind a proxy "
+                    "that can't stream")
+    think_limit: bpy.props.IntProperty(
+        name="Thinking limit (s)", default=120, min=0, max=3600,
+        description="If the local model is still thinking after this long, stop it and ask for "
+                    "the answer directly. Keeps slow models from thinking for minutes. 0 = no "
+                    "limit. Needs 'Stream answers'")
     jev_provider: bpy.props.EnumProperty(
         name="Jev provider",
         items=[("AUTO", "Auto (from key)", "OpenRouter if the key starts with 'sk-or-', "
@@ -7973,6 +8369,10 @@ class V12Preferences(bpy.types.AddonPreferences):
             for p in ("ollama_url", "ollama_model", "ollama_ctx", "keep_alive"):
                 box.prop(self, p)
             box.prop(self, "local_think", expand=True)
+            row = box.row()
+            row.enabled = self.local_think != "OFF" and self.ollama_stream
+            row.prop(self, "think_limit")
+            box.prop(self, "ollama_stream")
             box.prop(self, "llm_timeout")
             box.label(text="Test connections names the strongest model your GPU fits; the "
                            "Planner benchmark compares models", icon='INFO')
@@ -8039,6 +8439,8 @@ class _Defaults:
     planner_or_model = ""
     planner_effort = "LOW"
     local_think = "HARD"
+    ollama_stream = False  # scripts and tests without preferences: plain one-shot calls
+    think_limit = 120
     planner_or_key = ""
     jev_provider = "AUTO"
     jev_api_key = ""
@@ -8129,6 +8531,8 @@ def cfg_from_prefs():
         "planner": p.planner, "planner_model": _cloud_model(p),
         "planner_effort": getattr(p, "planner_effort", "LOW"), "planner_key": planner_key,
         "local_think": getattr(p, "local_think", "HARD"),
+        "ollama_stream": bool(getattr(p, "ollama_stream", False)),
+        "think_limit": int(getattr(p, "think_limit", 120)),
         "ollama_url": p.ollama_url.rstrip("/"), "ollama_model": p.ollama_model.strip(),
         "keep_alive": p.keep_alive.strip() or "5m", "no_think": p.no_think,
         "llm_timeout": p.llm_timeout, "ollama_ctx": p.ollama_ctx,
@@ -8211,6 +8615,7 @@ def _start_job(target, args, on_done, on_error=None):
     q = queue.Queue()
 
     def run():
+        _TLS.note = lambda m: q.put(("note", m))  # live progress from a slow local model
         try:
             q.put(("done", target(*args, report=lambda m: q.put(("status", m)))))
         except ServiceError as e:
@@ -8240,7 +8645,12 @@ def _poll_queue(key, q, on_done, on_error=None):
         except queue.Empty:
             break
         if kind == "status":
+            _JOB_STATUS[key] = payload
             st.status = payload
+        elif kind == "note":
+            base = _JOB_STATUS.get(key, st.status)
+            _JOB_STATUS.setdefault(key, base)
+            st.status = f"{base}  [{payload}]" if payload else base
         elif kind == "error":
             st.status = on_error(payload) if on_error else payload
             log(f"ERROR {payload}")
@@ -8256,11 +8666,15 @@ def _poll_queue(key, q, on_done, on_error=None):
                 st.status = f"Unexpected error: {e}"
     if finished:
         _JOBS.pop(key, None)
+        _JOB_STATUS.pop(key, None)
         st.busy = bool(_JOBS)
         _redraw()
         return None
     _redraw()
     return 0.1
+
+
+_JOB_STATUS = {}  # job key -> its last status line, so live notes can be appended to it
 
 
 def _poll_job():
@@ -8517,8 +8931,10 @@ def start_fix(st, cfg=None):
         return json.dumps(a)[:220]
     prev = [f"{s.instruction} -> {s.tool or 'no tool'} {used(s)} ({s.status})"
             for s in st.steps]
+    passed = [(c.question, c.prob) for c in st.checks if c.passed]
     _start_job(fix_job, (cfg, _LAST_CAPTURE["request"], _LAST_CAPTURE["facts"],
-                         _LAST_CAPTURE["views"], failed, prev, scene_snapshot()), _on_fix_done)
+                         _LAST_CAPTURE["views"], failed, prev, scene_snapshot(), passed),
+               _on_fix_done)
     return True
 
 
@@ -9141,6 +9557,34 @@ PB_SPLIT_CASES = [
                 ("no tint invented for the glass",
                  lambda s: not any(_GLASS(x) and _COLOR_WORDS.search(x) for x in s)),
                 ("2-4 steps", _count(2, 4))]},
+    {"id": "glass, paint + stripe, wheels", "scene": "car",
+     "prompt": "Change the windows' materials so that they're intact, high-quality glass. Give "
+               "the car's paint a white and black, glossy, high-end finish with a racing stripe "
+               "running down the middle of the chassis. Restore the car's wheels so that "
+               "they're new, with white rims and high-end rubber.",
+     "checks": [("the windows get glass", _any(lambda x: _GLASS(x) and
+                                               _rx(r"window|windshield")(x))),
+                ("white paint in a step of its own",
+                 _any(lambda x: _rx(r"white")(x) and not _rx(r"stripe|rim|wheel|tyre|tire")(x))),
+                ("a black stripe in a step of its own",
+                 _any(lambda x: _rx(r"stripe")(x) and _rx(r"black")(x)
+                      and not _rx(r"rim|tyre|tire|glass")(x))),
+                ("white rims", _any(lambda x: _rx(r"\brims?\b")(x) and _rx(r"white")(x))),
+                ("rubber tyres", _any(_rx(r"rubber|tyre|tire"))),
+                ("rims and tyres are separate steps",
+                 _separate(_rx(r"\brims?\b"), _rx(r"rubber|tyres?\b|tires?\b"))),
+                ("no photo texture for paint, glass or rubber",
+                 lambda s: not any(_rx(r"textur")(x) for x in s)),
+                ("5-7 steps", _count(5, 7))]},
+    {"id": "undo the material changes", "scene": "car",
+     "prompt": "Reset all material and texturing changes.",
+     "checks": [("exactly 1 step", _count(1, 1)),
+                ("restores the original materials",
+                 _any(lambda x: _rx(r"restor|original|revert|reset")(x) and
+                      _rx(r"material|textur")(x))),
+                ("deletes nothing", lambda s: not any(_rx(r"delet")(x) for x in s)),
+                ("doesn't repaint with new materials",
+                 lambda s: not any(_rx(r"plain|solid|plastic|gr[ae]y")(x) for x in s))]},
     {"id": "race stripes", "scene": "car_mesh",
      "prompt": "Add black race stripes running down the middle of the car",
      "checks": [("mentions stripes", _any(_rx(r"stripe"))), ("keeps them black",
@@ -9200,11 +9644,19 @@ def _legs(parts):
 
 PB_FILL_CASES = [
     {"id": "clear glass on the body", "scene": "bottle", "tool": "set_material",
-     "prompt": PB_SPLIT_CASES[1]["prompt"],
+     "prompt": "Give the bottle cap a wooden texture with detailed grain, and the body of the "
+               "bottle a high-quality glass material.",
      "step": "Give the body of the Perfume Bottle a high-quality glass material",
      "checks": [("object: Perfume Bottle", lambda a: a.get("object") == "Perfume Bottle"),
                 ("part: the body", lambda a: _rx(r"body")(a.get("part"))),
                 ("no tint invented", lambda a: min(a.get("color") or [0]) >= 0.85)]},
+    {"id": "black rubber tyres", "scene": "car_mesh", "tool": "set_material",
+     "prompt": "Restore the car's wheels so that they're new, with white rims and high-end "
+               "rubber.",
+     "step": "Give the tyres of Car black rubber",
+     "checks": [("object: Car", lambda a: a.get("object") == "Car"),
+                ("part: the tyres", lambda a: _rx(r"tyre|tire")(a.get("part"))),
+                ("black", lambda a: max(a.get("color") or [1]) <= 0.2)]},
     {"id": "cube size and height", "scene": "empty", "tool": "add_primitive",
      "prompt": "Add a red cube 3 metres wide, 4 metres above the ground",
      "step": "Add a cube 3 metres wide, 4 metres above the ground",
@@ -9424,7 +9876,7 @@ def _installed_ladder_models(cfg):
 class V12_OT_planner_benchmark(bpy.types.Operator):
     bl_idname = "v12.planner_benchmark"
     bl_label = "Planner benchmark"
-    bl_description = ("Compare local planner models on this computer: 14 fixed planning jobs "
+    bl_description = ("Compare local planner models on this computer: 17 fixed planning jobs "
                       "taken from earlier V12 failures, scored by rules, with speed and how much "
                       "of each model fits on the GPU. Free (no Jev calls); takes a few minutes "
                       "per model. Report: Text Editor › 'V12 Planner Benchmark'")
