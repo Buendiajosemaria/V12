@@ -21,7 +21,7 @@ reviewable code that produces normal, editable Blender data.
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "V12 project",
-    "version": (0, 13, 1),
+    "version": (0, 15, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -40,6 +40,9 @@ import re
 import socket
 import ssl
 import shutil
+import struct
+import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -49,6 +52,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 import bmesh
 import bpy
@@ -4261,14 +4265,76 @@ def _http_json(method, url, body=None, headers=None, timeout=30):
 OLLAMA_CTX_MAX = 65536
 
 
-def ollama_json(cfg, system, user, schema, images=None, usage=None):
+_NO_THINK_SWITCH = set()  # local models that refuse the think on/off switch
+
+# Local planners worth running, strongest first. Tags and download sizes as listed on
+# ollama.com (Nov 2026); 'need' = GB of graphics memory to hold the model plus a 16k-token
+# context and a little for Blender's own viewport. Every one of them can see images.
+LOCAL_LADDER = [
+    {"tag": "qwen3.8:27b", "gb": 18, "need": 22,
+     "note": "the strongest local planner; can think"},
+    {"tag": "gemma4:26b", "gb": 18, "need": 21,
+     "note": "mixture-of-experts (about 4B active), so quick for its size"},
+    {"tag": "gemma4:12b", "gb": 7.7, "need": 11,
+     "note": "the usual pick for 12-16 GB cards"},
+    {"tag": "qwen3.5:9b", "gb": 6.6, "need": 8.5, "note": "can think"},
+    {"tag": "qwen3.5:4b", "gb": 3.4, "need": 5, "note": "for 6-8 GB cards; can think"},
+]
+
+
+def _gpu_memory():
+    """The graphics memory the local model can use: {'name', 'gb'} for the biggest NVIDIA card
+    (via nvidia-smi) or a share of a Mac's unified memory; None if it can't be read."""
+    flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW: no console flash
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                             timeout=6, creationflags=flags).stdout
+        best = None
+        for line in out.splitlines():
+            name, _, mb = line.rpartition(",")
+            if name.strip() and mb.strip().replace(".", "", 1).isdigit():
+                gb = float(mb) / 1024
+                if best is None or gb > best["gb"]:
+                    best = {"name": name.strip(), "gb": gb}
+        if best:
+            return best
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    if sys.platform == "darwin":
+        try:
+            total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
+                                       text=True, timeout=6).stdout.strip()) / 2 ** 30
+            return {"name": f"Apple unified memory ({total:.0f} GB)", "gb": total * 0.65}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _recommend_local(gb):
+    """The strongest ladder model that fits this much graphics memory."""
+    for m in LOCAL_LADDER:
+        if m["need"] <= gb + 0.3:
+            return m
+    return LOCAL_LADDER[-1]
+
+
+def _ladder_text():
+    return "; ".join(f"{m['need']:g}+ GB: {m['tag']}" for m in LOCAL_LADDER)
+
+
+def ollama_json(cfg, system, user, schema, images=None, usage=None, hard=False):
     """One structured-output call to the local model. Returns parsed JSON.
     images: list of base64 PNG strings (no data: prefix), for vision models.
 
     The context window is set explicitly: Ollama's default is small (often 4096 tokens), and
     when a prompt doesn't fit it silently cuts off the START of the prompt (the instructions)
     or stops the answer midway. Both are detected from Ollama's own counts and retried once
-    with a bigger window."""
+    with a bigger window.
+
+    hard=True marks the calls that need real reasoning (splitting the request into steps,
+    planning fixes, building an object from parts): with Thinking on 'Planning and fixes' the
+    model thinks first on those, and answers straight away on the small ones."""
     url = cfg["ollama_url"] + "/api/chat"
     msg = {"role": "user", "content": user}
     if images:
@@ -4282,8 +4348,12 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None):
         "options": {"temperature": 0, "num_ctx": ctx},
         "keep_alive": cfg["keep_alive"],
     }
-    if cfg["no_think"]:
-        body["think"] = False
+    mode = cfg.get("local_think", "HARD")
+    think = mode == "ALL" or (mode == "HARD" and hard)
+    if cfg["ollama_model"] not in _NO_THINK_SWITCH:
+        body["think"] = think
+    if usage is not None and think:
+        usage["llm_thought"] = usage.get("llm_thought", 0) + 1
 
     def call():
         try:
@@ -4292,6 +4362,7 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None):
             except _HTTPFail as e:
                 if e.code == 400 and "think" in e.detail.lower() and "think" in body:
                     body.pop("think")  # model doesn't support the think switch
+                    _NO_THINK_SWITCH.add(cfg["ollama_model"])
                     return _http_json("POST", url, body, timeout=cfg["llm_timeout"])
                 if images and e.code in (400, 500) and e.code != 404 and "images" in msg:
                     msg.pop("images", None)  # model can't take images: continue text-only
@@ -4306,7 +4377,8 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None):
             raise ServiceError(f"Can't reach Ollama at {cfg['ollama_url']} ({e}). "
                                "Is Ollama running? Start it from the Start menu.")
 
-    for attempt in range(2):
+    retried_ctx = False
+    for attempt in range(3):
         r = call()
         n_in, n_out = int(r.get("prompt_eval_count") or 0), int(r.get("eval_count") or 0)
         stopped = r.get("done_reason") or ""
@@ -4316,6 +4388,11 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None):
         if usage is not None:
             usage["llm_prompt_max"] = max(usage.get("llm_prompt_max", 0), n_in)
             usage["llm_ctx"] = body["options"]["num_ctx"]
+            usage["llm_out_tokens"] = usage.get("llm_out_tokens", 0) + n_out
+            usage["llm_gen_s"] = usage.get("llm_gen_s", 0.0) + \
+                float(r.get("eval_duration") or 0) / 1e9
+            usage["llm_load_s"] = usage.get("llm_load_s", 0.0) + \
+                float(r.get("load_duration") or 0) / 1e9
         cut_input = n_in >= body["options"]["num_ctx"] - 8
         cut_output = stopped == "length"
         try:
@@ -4324,10 +4401,17 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None):
             data = None
         if data is not None and not cut_input:
             return data
-        if (cut_input or cut_output) and attempt == 0 and \
+        if (cut_input or cut_output) and not retried_ctx and \
                 body["options"]["num_ctx"] < OLLAMA_CTX_MAX:
             body["options"]["num_ctx"] = min(OLLAMA_CTX_MAX, body["options"]["num_ctx"] * 2)
+            retried_ctx = True
             continue  # one retry with twice the room (Ollama reloads the model for this)
+        if data is None and not (cut_input or cut_output) and body.get("think"):
+            body["think"] = False  # thought, then answered in prose: ask again without thinking
+            if usage is not None:
+                usage["llm_fallbacks"] = sorted(set(usage.get("llm_fallbacks", [])) |
+                                                {"no thinking"})
+            continue
         if cut_input or cut_output:
             raise ServiceError(
                 f"The local model ran out of room: its context window "
@@ -4335,110 +4419,359 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None):
                 f"and {n_out:,} tokens of answer, so "
                 + ("the start of V12's instructions was cut off" if cut_input else
                    "its answer was cut off midway") +
-                ". Raise 'Context window' in the add-on preferences (if your GPU has room), "
-                "or switch the planner to OpenRouter.")
+                ". Raise 'Context window' in the add-on preferences (if your GPU has room)"
+                + (", or set Thinking to 'Off' — the thinking used up the room"
+                   if body.get("think") else "") + ".")
         raise ServiceError(f"The local model returned something that isn't JSON "
                            f"({n_out} tokens, stopped: {stopped or 'unknown'}): {content[:200]}")
 
 
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+
+# Cloud planner presets: (OpenRouter model id, label, tooltip, $ per million tokens in / out).
+# Prices are the list prices when this version was written; Test connections reads the live
+# ones from OpenRouter, and every run logs what it actually cost.
+PLANNER_PRESETS = {
+    "SONNET": ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5 (recommended)",
+               "Strongest plans and fixes for the price; sees the check views. Roughly 5-10 US "
+               "cents per request ($2 / $10 per million tokens)", 2.0, 10.0),
+    "HAIKU": ("anthropic/claude-haiku-5.5", "Claude Haiku 5.5 (budget)",
+              "Much stronger than a small local model, for well under a cent per request; sees "
+              "the check views ($0.10 / $0.50 per million tokens)", 0.10, 0.50),
+    "GEMINI_FLASH": ("google/gemini-3.8-flash", "Gemini 3.8 Flash",
+                     "Fast, sees the check views. Roughly 2-4 cents per request ($0.75 / $3.75 "
+                     "per million tokens)", 0.75, 3.75),
+    "OPUS": ("anthropic/claude-opus-5.5", "Claude Opus 5.5 (maximum)",
+             "Most careful planner, for hard multi-part requests. Roughly 10-20 cents per "
+             "request ($4 / $20 per million tokens)", 4.0, 20.0),
+    "CUSTOM": ("", "Other OpenRouter model…",
+               "Type any OpenRouter model id below. It must support structured outputs; Test "
+               "connections checks this", 0.0, 0.0),
+}
+DEFAULT_CLOUD_PLANNER = PLANNER_PRESETS["SONNET"][0]
+
+# A typical request: the split into steps, arguments for ~3 steps, the checks and one fix
+# plan with 4 views. Used only for the estimate shown by Test connections.
+TYPICAL_TOKENS_IN, TYPICAL_TOKENS_OUT = 20_000, 3_000
+THINKING_TOKENS = {"OFF": 0, "LOW": 2_000, "MEDIUM": 6_000, "HIGH": 15_000}
+_MAX_TOKENS = {"OFF": 8_192, "LOW": 12_000, "MEDIUM": 20_000, "HIGH": 32_000}
+
+# Schema keywords that some providers refuse in strict structured-output mode (Anthropic
+# rejects length and range limits, for example). They're dropped for cloud models: every
+# answer is validated and clamped by V12's own code afterwards anyway (coerce_args, slicing).
+_UNPORTABLE = {"maxItems", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+               "minLength", "maxLength", "pattern", "format", "multipleOf", "minProperties",
+               "maxProperties", "uniqueItems"}
 
 
-def _strict_schema(schema):
-    """Strict JSON-schema mode wants every object closed (additionalProperties: false)."""
-    if isinstance(schema, dict):
-        out = {k: _strict_schema(v) for k, v in schema.items()}
-        if out.get("type") == "object":
-            out["additionalProperties"] = False
-        return out
+def _portable_schema(schema):
+    """A strict-mode schema every major provider accepts: objects closed and fully required,
+    no length/range keywords, minItems only as 0 or 1."""
     if isinstance(schema, list):
-        return [_strict_schema(v) for v in schema]
-    return schema
+        return [_portable_schema(v) for v in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for k, v in schema.items():
+        if k in _UNPORTABLE:
+            continue
+        if k == "minItems":
+            out[k] = min(v, 1) if isinstance(v, int) else v
+        elif k == "properties" and isinstance(v, dict):
+            out[k] = {name: _portable_schema(sub) for name, sub in v.items()}
+        elif k in ("enum", "required", "description", "type", "const"):
+            out[k] = v
+        else:
+            out[k] = _portable_schema(v)
+    if out.get("type") == "object":
+        out["additionalProperties"] = False
+        out.setdefault("properties", {})
+        out["required"] = list(out["properties"])
+    return out
+
+
+_strict_schema = _portable_schema  # older name, kept for tests and callers
+
+
+def _extract_json(text):
+    """The JSON object in a model's answer, even if it's wrapped in a code fence or a sentence
+    (only happens in the last-resort mode without a schema)."""
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`").split("\n", 1)[-1].strip()
+        if text.endswith("```"):
+            text = text[:-3].strip()
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except ValueError:
+        pass
+    start = text.find("{")
+    while start != -1:
+        depth, in_str, esc = 0, False, False
+        for i in range(start, len(text)):
+            c = text[i]
+            if in_str:
+                esc = (c == "\\") and not esc
+                if c == '"' and not esc:
+                    in_str = False
+                elif c != "\\":
+                    esc = False
+                continue
+            if c == '"':
+                in_str = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        data = json.loads(text[start:i + 1])
+                        if isinstance(data, dict):
+                            return data
+                    except ValueError:
+                        pass
+                    break
+        start = text.find("{", start + 1)
+    raise ValueError("no JSON object")
 
 
 def openrouter_json(cfg, system, user, schema, usage=None, images=None):
-    """One structured-output call to a cloud planner model on OpenRouter."""
+    """One structured-output call to a cloud planner model on OpenRouter.
+
+    Tries the strongest form first and steps down only when OpenRouter or the provider says
+    no: strict JSON schema -> non-strict schema -> plain JSON mode with the schema in the
+    instructions. Separately, the images are dropped if no provider for the model takes
+    them, and the thinking setting is dropped if the model won't accept it. An answer cut
+    off by the token limit is retried once with twice the room."""
     if not cfg["planner_key"]:
         raise ServiceError("The planner is set to OpenRouter but there's no OpenRouter key. "
                            "Paste one in the add-on preferences (an sk-or- key used for Jev "
                            "works too).")
-    def user_content(with_images):
-        if not with_images:
+    model = cfg["planner_model"]
+    effort = cfg.get("planner_effort", "LOW")
+    st_ = {"images": bool(images), "reasoning": True, "mode": "strict",
+           "max_tokens": _MAX_TOKENS.get(effort, 12_000)}
+
+    def user_content():
+        if not st_["images"]:
             return user
         return [{"type": "text", "text": user}] + [
             {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b}}
             for b in images]
-    body = {
-        "model": cfg["planner_model"],
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user_content(bool(images))}],
-        "temperature": 0,
-        "response_format": {"type": "json_schema", "json_schema": {
-            "name": "v12_plan", "strict": True, "schema": _strict_schema(schema)}},
-        "provider": {"require_parameters": True},
-        "usage": {"include": True},
-    }
-    if cfg["no_think"]:
-        body["reasoning"] = {"enabled": False}
-    headers = {"Authorization": f"Bearer {cfg['planner_key']}", "X-Title": "V12 Assistant"}
 
-    def post():
-        return _http_json("POST", OPENROUTER_CHAT_URL, body, headers=headers,
-                          timeout=cfg["llm_timeout"])
-    def drop_images():
-        body["messages"][1]["content"] = user_content(False)
-    try:
-        try:
-            r = post()
-        except _HTTPFail as e:
-            if images and e.code == 404:
-                drop_images()  # no provider takes images for this model: continue text-only
-                r = post()
-            elif e.code != 400:
-                raise
+    def build():
+        sys_text = system
+        body = {"model": model, "max_tokens": st_["max_tokens"],
+                "provider": {"require_parameters": True}, "usage": {"include": True}}
+        if st_["mode"] == "object":
+            sys_text += ("\n\nAnswer with ONE JSON object and nothing else. It must match this "
+                         "JSON schema exactly:\n" + json.dumps(schema))
+            body["response_format"] = {"type": "json_object"}
+        else:
+            body["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "v12_plan", "strict": st_["mode"] == "strict",
+                "schema": _portable_schema(schema)}}
+        body["messages"] = [{"role": "system", "content": sys_text},
+                            {"role": "user", "content": user_content()}]
+        if st_["reasoning"]:
+            if effort == "OFF":
+                body["reasoning"] = {"enabled": False}
+                body["temperature"] = 0
             else:
-                # Some providers reject strict schemas or the reasoning switch: relax, retry.
-                body["response_format"]["json_schema"]["strict"] = False
-                body.pop("reasoning", None)
-                try:
-                    r = post()
-                except _HTTPFail as e2:
-                    if not images or e2.code not in (400, 404):
-                        raise
-                    drop_images()
-                    r = post()
+                # Thinking models need their default temperature, so none is sent.
+                body["reasoning"] = {"effort": effort.lower(), "exclude": True}
+        return body
+
+    headers = {"Authorization": f"Bearer {cfg['planner_key']}", "X-Title": "V12 Assistant"}
+    tried = []
+    r = None
+    for _ in range(8):
+        body = build()
+        try:
+            r = _http_json("POST", OPENROUTER_CHAT_URL, body, headers=headers,
+                           timeout=cfg["llm_timeout"])
+        except _HTTPFail as e:
+            d = (e.detail or "").lower()
+            if e.code in (401, 403):
+                raise ServiceError(f"OpenRouter rejected the planner key (HTTP {e.code}).")
+            if e.code == 402:
+                raise ServiceError("OpenRouter says the account is out of credit (HTTP 402).")
+            if e.code == 429:
+                raise ServiceError("OpenRouter rate limit reached — wait a moment and try "
+                                   "again.")
+            if "not a valid model" in d or "model not found" in d or "unknown model" in d:
+                raise ServiceError(f"OpenRouter doesn't know the model '{model}'. Check the "
+                                   "id on openrouter.ai/models (it looks like "
+                                   "'anthropic/claude-sonnet-5.5').")
+            if e.code not in (400, 404, 422):
+                raise ServiceError(f"OpenRouter planner error {e.code}: {e.detail[:300]}")
+            if st_["images"] and ("image" in d or "vision" in d or "modalit" in d
+                                  or e.code == 404 and not tried):
+                st_["images"] = False  # no provider takes images: continue text-only
+                tried.append("text-only")
+                if usage is not None:
+                    usage["llm_images_dropped"] = True
+                continue
+            if st_["reasoning"] and any(w in d for w in ("reasoning", "thinking", "effort",
+                                                         "temperature")):
+                st_["reasoning"] = False  # model won't take this thinking setting
+                tried.append("default thinking")
+                continue
+            if st_["mode"] != "object":
+                st_["mode"] = "loose" if st_["mode"] == "strict" else "object"
+                tried.append(st_["mode"])
+                continue
+            if st_["reasoning"]:
+                st_["reasoning"] = False
+                tried.append("default thinking")
+                continue
+            if e.code == 404:
+                raise ServiceError(f"OpenRouter has no provider for '{model}' that supports "
+                                   f"the JSON output V12 needs (HTTP 404): {e.detail[:200]}. "
+                                   "Pick another cloud model in the add-on preferences.")
+            raise ServiceError(f"OpenRouter planner error {e.code}: {e.detail[:300]}")
+        except _ConnFail as e:
+            raise ServiceError(f"Can't reach OpenRouter ({e}).")
+        if usage is not None:
+            u = r.get("usage") or {}
+            usage["llm_cost"] = usage.get("llm_cost", 0.0) + float(u.get("cost") or 0.0)
+            usage["llm_tokens"] = usage.get("llm_tokens", 0) + int(u.get("total_tokens") or 0)
+            usage["llm_model"] = r.get("model") or model
+            if tried:
+                usage["llm_fallbacks"] = sorted(set(usage.get("llm_fallbacks", [])) | set(tried))
+        try:
+            choice = r["choices"][0]
+            content = (choice["message"].get("content") or "").strip()
+        except (KeyError, IndexError, TypeError):
+            raise ServiceError(f"Unexpected OpenRouter response: {str(r)[:200]}")
+        if (choice.get("finish_reason") or choice.get("native_finish_reason") or "") in \
+                ("length", "max_tokens") and st_["max_tokens"] < 64_000:
+            st_["max_tokens"] *= 2  # thinking or a long parts list used up the room
+            tried.append("more room")
+            continue
+        try:
+            return _extract_json(content)
+        except ValueError:
+            if st_["mode"] == "object" or not content:
+                raise ServiceError(f"The planner model returned something that isn't JSON: "
+                                   f"{content[:200] or '(empty answer)'}")
+            st_["mode"] = "object"
+            tried.append("object")
+    raise ServiceError(f"The cloud planner '{model}' kept refusing V12's requests "
+                       f"(tried: {', '.join(tried)}). Pick another cloud model.")
+
+
+def _openrouter_model_info(cfg, model):
+    """What OpenRouter says about a model: input kinds, structured-output support and the
+    cheapest price among the providers that support it. None if it can't be read."""
+    url = f"{OPENROUTER_MODELS_URL}/{urllib.parse.quote(model, safe='/:.-_')}/endpoints"
+    headers = {"Authorization": f"Bearer {cfg['planner_key']}"} if cfg.get("planner_key") else {}
+    try:
+        data = (_http_json("GET", url, headers=headers, timeout=15) or {}).get("data") or {}
     except _HTTPFail as e:
-        if e.code in (401, 403):
-            raise ServiceError(f"OpenRouter rejected the planner key (HTTP {e.code}).")
-        if e.code == 402:
-            raise ServiceError("OpenRouter says the account is out of credit (HTTP 402).")
         if e.code == 404:
-            raise ServiceError(f"OpenRouter has no provider for '{cfg['planner_model']}' that "
-                               f"supports structured output (HTTP 404): {e.detail[:200]}")
-        if e.code == 429:
-            raise ServiceError("OpenRouter rate limit reached — wait a moment and try again.")
-        raise ServiceError(f"OpenRouter planner error {e.code}: {e.detail[:300]}")
-    except _ConnFail as e:
-        raise ServiceError(f"Can't reach OpenRouter ({e}).")
-    if usage is not None:
-        u = r.get("usage") or {}
-        usage["llm_cost"] = usage.get("llm_cost", 0.0) + float(u.get("cost") or 0.0)
-    try:
-        content = (r["choices"][0]["message"].get("content") or "").strip()
-    except (KeyError, IndexError, TypeError):
-        raise ServiceError(f"Unexpected OpenRouter response: {str(r)[:200]}")
-    if content.startswith("```"):
-        content = content.strip("`").split("\n", 1)[-1]
-    try:
-        return json.loads(content)
-    except ValueError:
-        raise ServiceError(f"The planner model returned something that isn't JSON: "
-                           f"{content[:200]}")
+            return {"missing": True}
+        return None
+    except (_ConnFail, ValueError):
+        return None
+    eps = [e for e in data.get("endpoints") or [] if isinstance(e, dict)]
+    arch = data.get("architecture") or {}
+    mods = arch.get("input_modalities") or []
+    if not mods and isinstance(arch.get("modality"), str):
+        mods = arch["modality"].split("->")[0].split("+")
+    def params(e):
+        return set(e.get("supported_parameters") or [])
+    schema_eps = [e for e in eps if "structured_outputs" in params(e)]
+    json_eps = [e for e in eps if "response_format" in params(e)]
+    use = schema_eps or json_eps or eps
+    def price(e, k):
+        try:
+            return float((e.get("pricing") or {}).get(k)) * 1e6
+        except (TypeError, ValueError):
+            return None
+    prices = [(price(e, "prompt"), price(e, "completion")) for e in use]
+    prices = [p for p in prices if None not in p]
+    return {"missing": False, "name": data.get("name") or model, "images": "image" in mods,
+            "providers": len(eps), "schema_providers": len(schema_eps),
+            "json_providers": len(json_eps),
+            "reasoning": any("reasoning" in params(e) for e in eps),
+            "price": min(prices) if prices else None}
 
 
-def llm_json(cfg, system, user, schema, usage=None, images=None):
+def _tiny_png(rgb, n=64):
+    """A small solid-colour PNG, built without Blender: lets Test connections check that the
+    planner really sees images."""
+    raw = b"".join(b"\x00" + bytes(rgb) * n for _ in range(n))
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def _check_cloud_planner(cfg, report, lines):
+    model = cfg["planner_model"]
+    report(f"Checking the cloud planner ({model})…")
+    info = _openrouter_model_info(cfg, model)
+    if info and info.get("missing"):
+        lines.append(("ERROR", f"OpenRouter doesn't know the model '{model}'. Check the id on "
+                               "openrouter.ai/models, or pick a preset."))
+        return
+    if info:
+        bits = []
+        if info["schema_providers"]:
+            bits.append(f"structured outputs on {info['schema_providers']} of "
+                        f"{info['providers']} provider(s)")
+        elif info["json_providers"]:
+            bits.append("no strict structured outputs, only JSON mode (V12 will cope, but "
+                        "plans may need retries)")
+        else:
+            bits.append("no JSON output support listed (V12 will try anyway)")
+        bits.append("sees images" if info["images"] else "text only (won't see the views; Jev "
+                                                          "still will)")
+        if info["price"]:
+            pin, pout = info["price"]
+            think = THINKING_TOKENS.get(cfg.get("planner_effort", "LOW"), 0)
+            est = (pin * TYPICAL_TOKENS_IN + pout * (TYPICAL_TOKENS_OUT + think)) / 1e6
+            bits.append(f"${pin:.2f} / ${pout:.2f} per million tokens, so roughly "
+                        f"${est:.3f} per typical request")
+        lines.append(("OK" if info["schema_providers"] or info["json_providers"] else "ERROR",
+                      f"Cloud planner {info['name']}: " + "; ".join(bits)))
+    try:
+        u = {"llm_calls": 0}
+        if cfg.get("vision_planner", True) and (not info or info.get("images")):
+            r = openrouter_json(
+                cfg, "You look at pictures and answer in JSON.",
+                "What colour fills this picture?",
+                {"type": "object", "properties": {"colour": {
+                    "type": "string", "enum": ["red", "green", "blue", "other"]}},
+                 "required": ["colour"]}, u,
+                images=[base64.b64encode(_tiny_png((220, 30, 30))).decode("ascii")])
+            if u.get("llm_images_dropped"):
+                seen = "answered, but without the picture (no provider took the image)"
+            elif str(r.get("colour")).lower() == "red":
+                seen = "answered and saw the test picture correctly"
+            else:
+                seen = f"answered, but misread the test picture ({r.get('colour')})"
+        else:
+            r = openrouter_json(cfg, "Reply with JSON.", "Is a cube a 3D shape?",
+                                {"type": "object", "properties": {"answer": {"type": "boolean"}},
+                                 "required": ["answer"]}, u)
+            seen = f"answered {r.get('answer')}"
+        how = f" (after: {', '.join(u['llm_fallbacks'])})" if u.get("llm_fallbacks") else ""
+        lines.append(("OK", f"Planner: OpenRouter {u.get('llm_model', model)} {seen}{how} "
+                            f"(≈${u.get('llm_cost', 0):.5f})"))
+    except ServiceError as e:
+        lines.append(("ERROR", str(e)))
+
+
+def llm_json(cfg, system, user, schema, usage=None, images=None, hard=False):
     """The planner ("System Two"): local Ollama model or a cloud model on OpenRouter.
-    images: optional base64 PNGs, sent only if the 'planner sees the views' option is on."""
+    images: optional base64 PNGs, sent only if the 'planner sees the views' option is on.
+    hard: this call needs real reasoning (see ollama_json)."""
     if usage is not None:
         usage["llm_calls"] = usage.get("llm_calls", 0) + 1
     if images and not cfg.get("vision_planner", True):
@@ -4446,7 +4779,7 @@ def llm_json(cfg, system, user, schema, usage=None, images=None):
     extra = {"images": images} if images else {}
     if cfg.get("planner") == "OPENROUTER":
         return openrouter_json(cfg, system, user, schema, usage, **extra)
-    return ollama_json(cfg, system, user, schema, usage=usage, **extra)
+    return ollama_json(cfg, system, user, schema, usage=usage, hard=hard, **extra)
 
 
 def jev_ask(cfg, state, questions, usage):
@@ -5996,13 +6329,30 @@ _STEPS_SCHEMA = {"type": "object", "properties": {"steps": {
     "required": ["steps"]}
 
 
+def _decompose_user(scene, prompt):
+    return f"Scene: {json.dumps(_llm_scene(scene))}\n\nRequest: {prompt}"
+
+
+def _fill_user(tname, tdef, llm_params, scene, earlier, prompt, instr):
+    return (f"Tool: {tname} — {tdef['description']}\nArguments:\n" +
+            "\n".join(_param_doc(k, s) for k, s in llm_params.items()) +
+            f"\n\nScene: {json.dumps(_llm_scene(scene))}\nEarlier steps in this plan:\n" +
+            ("\n".join(earlier) or "(none)") +
+            f"\n\nFull request: {prompt}\nThis step: {instr}")
+
+
+def _fill_schema(llm_params):
+    return {"type": "object", "properties": {k: _schema_for(s) for k, s in llm_params.items()},
+            "required": list(llm_params)}
+
+
 def build_plan(cfg, prompt, scene, report):
     usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0, "llm_cost": 0.0}
     t0 = time.time()
 
     report("Planner: splitting request into steps…")
-    dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
-                   f"Scene: {json.dumps(_llm_scene(scene))}\n\nRequest: {prompt}", _STEPS_SCHEMA, usage)
+    dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(), _decompose_user(scene, prompt),
+                   _STEPS_SCHEMA, usage, hard=True)
     steps = [str(s).strip() for s in (dec.get("steps") or []) if str(s).strip()][:12]
     if not steps:
         raise ServiceError("The planner returned no steps — try rephrasing.")
@@ -6027,10 +6377,10 @@ def build_plan(cfg, prompt, scene, report):
                             "the request asks for.")
         report("Planner: fixing the steps…")
         dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
-                       f"Scene: {json.dumps(_llm_scene(scene))}\n\nRequest: {prompt}\n\n"
-                       "Your previous steps:\n" +
+                       _decompose_user(scene, prompt) + "\n\nYour previous steps:\n" +
                        "\n".join(f"{i + 1}. {x}" for i, x in enumerate(steps)) +
-                       "\n\nProblems to fix:\n- " + "\n- ".join(problems), _STEPS_SCHEMA, usage)
+                       "\n\nProblems to fix:\n- " + "\n- ".join(problems), _STEPS_SCHEMA,
+                       usage, hard=True)
         fixed = [str(x).strip() for x in (dec.get("steps") or []) if str(x).strip()][:12]
         if fixed:
             steps = fixed
@@ -6153,15 +6503,9 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
                     report(f"Planner: arguments for step {i + 1}…")
                     earlier = [f"{j + 1}. {p['instruction']} -> {p['tool'] or 'blocked'} "
                                f"{json.dumps(p['args'])}" for j, p in enumerate(plan[:-1])]
-                    user = (f"Tool: {tname} — {tdef['description']}\nArguments:\n" +
-                            "\n".join(_param_doc(k, s) for k, s in llm_params.items()) +
-                            f"\n\nScene: {json.dumps(_llm_scene(scene))}\nEarlier steps in this plan:\n" +
-                            ("\n".join(earlier) or "(none)") +
-                            f"\n\nFull request: {prompt}\nThis step: {instr}")
-                    schema = {"type": "object",
-                              "properties": {k: _schema_for(s) for k, s in llm_params.items()},
-                              "required": list(llm_params)}
-                    raw = llm_json(cfg, FILL_SYSTEM, user, schema, usage)
+                    user = _fill_user(tname, tdef, llm_params, scene, earlier, prompt, instr)
+                    raw = llm_json(cfg, FILL_SYSTEM, user, _fill_schema(llm_params), usage,
+                                   hard=any(s["kind"] == "parts" for s in llm_params.values()))
 
                 # Discrete options: Jev, all in one batched request
                 choice_params = {k: s for k, s in tdef["params"].items() if s["kind"] == "choice"}
@@ -6261,16 +6605,7 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
 def test_connections(cfg, report):
     lines = []
     if cfg.get("planner") == "OPENROUTER":
-        report("Checking the OpenRouter planner…")
-        try:
-            u = {"llm_calls": 0}
-            r = openrouter_json(cfg, "Reply with JSON.", "Is a cube a 3D shape?",
-                                {"type": "object", "properties": {"answer": {"type": "boolean"}},
-                                 "required": ["answer"]}, u)
-            lines.append(("OK", f"Planner: OpenRouter {cfg['planner_model']} answered "
-                                f"{r.get('answer')} (≈${u.get('llm_cost', 0):.5f})"))
-        except ServiceError as e:
-            lines.append(("ERROR", str(e)))
+        _check_cloud_planner(cfg, report, lines)
         return _check_jev(cfg, report, lines)
     report("Checking Ollama…")
     try:
@@ -6279,7 +6614,7 @@ def test_connections(cfg, report):
         names = [m.get("name", "") for m in tags.get("models", [])]
         want = cfg["ollama_model"]
         if want in names or f"{want}:latest" in names:
-            sight, room = "", ""
+            sight, room, caps = "", "", []
             try:
                 show = _http_json("POST", cfg["ollama_url"] + "/api/show", {"model": want},
                                   timeout=5)
@@ -6300,14 +6635,109 @@ def test_connections(cfg, report):
             except (_ConnFail, _HTTPFail, ValueError, TypeError):
                 pass
             lines.append(("OK", f"Ollama {ver}: model '{want}' is installed{sight}{room}"))
+            _check_local_planner(cfg, report, lines, caps)
         else:
             have = ", ".join(names) or "none"
             lines.append(("ERROR", f"Ollama {ver} is running, but '{want}' isn't downloaded "
                                    f"(you have: {have}). In PowerShell: ollama pull {want}"))
+        _suggest_local_model(cfg, lines, names)
     except (_ConnFail, _HTTPFail) as e:
         lines.append(("ERROR", f"Can't reach Ollama at {cfg['ollama_url']} ({e}). "
                                "Start Ollama from the Start menu."))
     return _check_jev(cfg, report, lines)
+
+
+def _ollama_fit(cfg, model):
+    """(GB the loaded model takes, share of it in graphics memory) from Ollama's /api/ps."""
+    try:
+        ps = _http_json("GET", cfg["ollama_url"] + "/api/ps", timeout=5) or {}
+    except (_ConnFail, _HTTPFail, ValueError):
+        return None
+    for m in ps.get("models") or []:
+        if model in (m.get("name"), m.get("model")) or \
+                f"{model}:latest" in (m.get("name"), m.get("model")):
+            size = float(m.get("size") or 0)
+            if size > 0:
+                return size / 2 ** 30, min(1.0, float(m.get("size_vram") or 0) / size)
+    return None
+
+
+def _check_local_planner(cfg, report, lines, caps):
+    """Load the local model once with a real (tiny) planner call: does it answer in JSON, see
+    a picture, think, and fit on the GPU — and how fast is it here."""
+    want = cfg["ollama_model"]
+    report(f"Loading {want} for a test answer (the first load can take a minute)…")
+    u = {"llm_calls": 0}
+    try:
+        if "vision" in caps and cfg.get("vision_planner", True):
+            r = ollama_json(cfg, "You look at pictures and answer in JSON.",
+                            "What colour fills this picture?",
+                            {"type": "object", "properties": {"colour": {
+                                "type": "string", "enum": ["red", "green", "blue", "other"]}},
+                             "required": ["colour"]},
+                            images=[base64.b64encode(_tiny_png((220, 30, 30))).decode("ascii")],
+                            usage=u)
+            seen = ("saw the test picture correctly" if str(r.get("colour")).lower() == "red"
+                    else f"misread the test picture ({r.get('colour')})")
+        else:
+            r = ollama_json(cfg, "Reply with JSON.", "Is a cube a 3D shape?",
+                            {"type": "object", "properties": {"answer": {"type": "boolean"}},
+                             "required": ["answer"]}, usage=u)
+            seen = f"answered {r.get('answer')}"
+    except ServiceError as e:
+        lines.append(("ERROR", str(e)))
+        return
+    bits = [seen]
+    if u.get("llm_gen_s"):
+        bits.append(f"{u['llm_out_tokens'] / u['llm_gen_s']:.0f} tokens/s")
+    if u.get("llm_load_s", 0) > 1:
+        bits.append(f"loaded in {u['llm_load_s']:.0f} s")
+    if "thinking" in caps:
+        bits.append({"OFF": "thinking off", "HARD": "thinks on planning and fixes",
+                     "ALL": "thinks on every call"}[cfg.get("local_think", "HARD")])
+    elif caps:
+        bits.append("can't think (the Thinking setting has no effect)")
+    fit = _ollama_fit(cfg, want)
+    ok = True
+    if fit:
+        gb, share = fit
+        if share >= 0.99:
+            bits.append(f"runs fully on the GPU ({gb:.1f} GB with its context)")
+        else:
+            ok = share >= 0.9
+            bits.append(f"only {share:.0%} of its {gb:.1f} GB fits on the GPU; the rest runs on "
+                        "the CPU, so plans will be slow. Lower the context window or pick a "
+                        "smaller model")
+    lines.append(("OK" if ok else "ERROR", f"Planner {want}: " + "; ".join(bits)))
+
+
+def _suggest_local_model(cfg, lines, installed):
+    want = cfg["ollama_model"]
+    have = {n.split(":latest")[0] for n in installed} | set(installed)
+    gpu = _gpu_memory()
+    if not gpu:
+        lines.append(("INFO", "Couldn't read your GPU's memory (needs an NVIDIA card or a Mac). "
+                              "Strongest local planner by graphics memory: " + _ladder_text()))
+        return
+    rec = _recommend_local(gpu["gb"])
+    head = f"GPU: {gpu['name']}, {gpu['gb']:.0f} GB usable. "
+    rank = {m["tag"]: i for i, m in enumerate(LOCAL_LADDER)}
+    if want == rec["tag"]:
+        lines.append(("INFO", head + f"'{want}' is the strongest planner in V12's list that "
+                                     "fits."))
+        return
+    if rank.get(want, 99) < rank[rec["tag"]]:
+        need = LOCAL_LADDER[rank[want]]["need"]
+        lines.append(("INFO", head + f"'{want}' wants about {need:g} GB, more than this card "
+                                     f"comfortably holds. If the planner line above says it isn't "
+                                     f"fully on the GPU, {rec['tag']} fits."))
+        return
+    how = ("it's installed: compare it with your current model using the Planner benchmark, "
+           "then set it as Local model" if rec["tag"] in have else
+           f"get it in PowerShell with  ollama pull {rec['tag']}  then compare it with your "
+           "current model using the Planner benchmark")
+    lines.append(("INFO", head + f"Strongest planner that fits: {rec['tag']} "
+                                 f"({rec['gb']:g} GB download; {rec['note']}) — {how}."))
 
 
 def _check_libraries(cfg, report, lines):
@@ -7229,7 +7659,7 @@ def plan_fix(cfg, request, facts, views, failed, prev_steps, scene, report, usag
                    {"type": "object", "properties": {"steps": {
                        "type": "array", "items": {"type": "string"},
                        "minItems": 0, "maxItems": 8}}, "required": ["steps"]}, usage,
-                   images=[v["b64"] for v in views] if views else None)
+                   images=[v["b64"] for v in views] if views else None, hard=True)
     steps = [str(x).strip() for x in (dec.get("steps") or []) if str(x).strip()][:8]
     if not steps:
         return []
@@ -7361,9 +7791,28 @@ class V12Preferences(bpy.types.AddonPreferences):
                ("OPENROUTER", "OpenRouter (cloud)", "Stronger models for fractions of a cent "
                                                     "per request, using your OpenRouter key")],
         default="OLLAMA")
+    planner_or_preset: bpy.props.EnumProperty(
+        name="Cloud model",
+        items=[(k, v[1], v[2]) for k, v in PLANNER_PRESETS.items()],
+        default="SONNET",
+        description="Which model plans on OpenRouter. Test connections shows its live price "
+                    "and checks it can see images")
     planner_or_model: bpy.props.StringProperty(
-        name="Cloud model", default="qwen/qwen3.8-27b",
-        description="OpenRouter model id. It must support structured outputs")
+        name="Model id", default="",
+        description="Any OpenRouter model id, e.g. 'anthropic/claude-sonnet-5.5'. It must "
+                    "support structured outputs (Test connections checks this)")
+    planner_effort: bpy.props.EnumProperty(
+        name="Thinking",
+        items=[("OFF", "Off", "Answer directly: fastest and cheapest, weakest on multi-part "
+                              "requests"),
+               ("LOW", "Low", "A short think before each answer. Good default: catches most "
+                              "left-out and merged steps for little extra cost"),
+               ("MEDIUM", "Medium", "Longer thinking: better on long requests and fix plans; "
+                                    "slower, about twice the cost"),
+               ("HIGH", "High", "Most thorough; slowest and most expensive")],
+        default="LOW",
+        description="How much the cloud planner thinks before answering. Thinking is billed as "
+                    "output tokens")
     planner_or_key: bpy.props.StringProperty(
         name="OpenRouter key (optional)", subtype='PASSWORD', default="",
         description="Leave empty to reuse the Jev key when it is an OpenRouter key (sk-or-...)")
@@ -7371,7 +7820,9 @@ class V12Preferences(bpy.types.AddonPreferences):
     ollama_url: bpy.props.StringProperty(name="Ollama URL", default="http://127.0.0.1:11434")
     ollama_model: bpy.props.StringProperty(
         name="Local model", default="qwen3.5:9b",
-        description="Exact Ollama model name, as shown by 'ollama list'")
+        description="Exact Ollama model name, as shown by 'ollama list'. Bigger plans better: "
+                    "qwen3.8:27b (an 18 GB download) needs a 24 GB GPU and sees images. With "
+                    "less VRAM, the cloud planner is the bigger upgrade")
     keep_alive: bpy.props.StringProperty(
         name="Keep model loaded for", default="5m",
         description="How long Ollama keeps the model in GPU memory after a request "
@@ -7379,6 +7830,16 @@ class V12Preferences(bpy.types.AddonPreferences):
     no_think: bpy.props.BoolProperty(
         name="Skip model 'thinking' (faster)", default=True,
         description="Ask thinking models to answer directly. The model's job here is small")
+    local_think: bpy.props.EnumProperty(
+        name="Thinking",
+        items=[("OFF", "Off", "Answer straight away: fastest, weakest on multi-part requests"),
+               ("HARD", "Planning and fixes", "Think before splitting the request into steps, "
+                "planning fixes and building objects from parts; answer the small calls "
+                "(arguments, checks) straight away. Free locally: it only costs time"),
+               ("ALL", "Every call", "Think before every answer: most careful, slowest")],
+        default="HARD",
+        description="Whether the local model thinks before answering. Models that can't think "
+                    "ignore this. The Planner benchmark shows what it buys on your GPU")
     ollama_ctx: bpy.props.IntProperty(
         name="Context window (tokens)", default=16384, min=4096, max=OLLAMA_CTX_MAX,
         description="How much text the local model reads at once. Ollama's default (often "
@@ -7386,7 +7847,7 @@ class V12Preferences(bpy.types.AddonPreferences):
                     "instructions. 16384 suits most 8-12 GB GPUs; lower it if the model gets "
                     "slow or runs out of memory, raise it for very large scenes")
     llm_timeout: bpy.props.IntProperty(
-        name="Local model timeout (s)", default=180, min=10, max=1800,
+        name="Planner timeout (s)", default=180, min=10, max=1800,
         description="First request also loads the model into VRAM, which can take a while")
     jev_provider: bpy.props.EnumProperty(
         name="Jev provider",
@@ -7498,12 +7959,23 @@ class V12Preferences(bpy.types.AddonPreferences):
         box.label(text="Planner — splits requests into steps, fills numbers", icon='CONSOLE')
         box.prop(self, "planner")
         if self.planner == "OPENROUTER":
-            for p in ("planner_or_model", "planner_or_key", "no_think", "llm_timeout"):
+            box.prop(self, "planner_or_preset")
+            if self.planner_or_preset == "CUSTOM":
+                box.prop(self, "planner_or_model")
+            else:
+                for j, ln in enumerate(textwrap.wrap(PLANNER_PRESETS[self.planner_or_preset][2],
+                                                     90)):
+                    box.label(text=ln, icon='INFO' if j == 0 else 'BLANK1')
+            box.prop(self, "planner_effort", expand=True)
+            for p in ("planner_or_key", "llm_timeout"):
                 box.prop(self, p)
         else:
-            for p in ("ollama_url", "ollama_model", "ollama_ctx", "keep_alive", "no_think",
-                      "llm_timeout"):
+            for p in ("ollama_url", "ollama_model", "ollama_ctx", "keep_alive"):
                 box.prop(self, p)
+            box.prop(self, "local_think", expand=True)
+            box.prop(self, "llm_timeout")
+            box.label(text="Test connections names the strongest model your GPU fits; the "
+                           "Planner benchmark compares models", icon='INFO')
         box = col.box()
         box.label(text="Jev — routes, picks options, gates", icon='CHECKMARK')
         for p in ("jev_provider", "jev_api_key", "jev_model_override", "jev_url_override"):
@@ -7563,7 +8035,10 @@ class _Defaults:
     llm_timeout = 180
     ollama_ctx = 16384
     planner = "OLLAMA"
-    planner_or_model = "qwen/qwen3.8-27b"
+    planner_or_preset = "SONNET"
+    planner_or_model = ""
+    planner_effort = "LOW"
+    local_think = "HARD"
     planner_or_key = ""
     jev_provider = "AUTO"
     jev_api_key = ""
@@ -7632,6 +8107,14 @@ def _asset_cache_dir(p):
     return d
 
 
+def _cloud_model(p):
+    """The OpenRouter model id the preferences point at."""
+    preset = getattr(p, "planner_or_preset", "SONNET")
+    if preset == "CUSTOM" or preset not in PLANNER_PRESETS:
+        return p.planner_or_model.strip() or DEFAULT_CLOUD_PLANNER
+    return PLANNER_PRESETS[preset][0]
+
+
 def cfg_from_prefs():
     p = get_prefs()
     key = p.jev_api_key.strip()
@@ -7643,8 +8126,9 @@ def cfg_from_prefs():
     planner_key = p.planner_or_key.strip() or (key if key.startswith("sk-or-") else "") or \
         os.environ.get("OPENROUTER_API_KEY", "").strip()
     return {
-        "planner": p.planner, "planner_model": p.planner_or_model.strip() or "qwen/qwen3.8-27b",
-        "planner_key": planner_key,
+        "planner": p.planner, "planner_model": _cloud_model(p),
+        "planner_effort": getattr(p, "planner_effort", "LOW"), "planner_key": planner_key,
+        "local_think": getattr(p, "local_think", "HARD"),
         "ollama_url": p.ollama_url.rstrip("/"), "ollama_model": p.ollama_model.strip(),
         "keep_alive": p.keep_alive.strip() or "5m", "no_think": p.no_think,
         "llm_timeout": p.llm_timeout, "ollama_ctx": p.ollama_ctx,
@@ -7803,7 +8287,14 @@ def _usage_summary(u):
     cost = u.get("jev_cost", 0.0)
     return (f"{u['jev_calls']} Jev calls, {u['jev_tokens']:,} tokens (≈${cost:.5f}), "
             f"{u['llm_calls']} planner calls"
-            f"{' (≈$%.4f)' % u['llm_cost'] if u.get('llm_cost') else ' (local)'}"
+            + (f" (≈${u['llm_cost']:.4f}, {u['llm_model'].split('/')[-1]})"
+               if u.get("llm_model") else
+               f" (≈${u['llm_cost']:.4f})" if u.get("llm_cost") else
+               f" (local, {u['llm_out_tokens'] / u['llm_gen_s']:.0f} tokens/s"
+               + (f", thought on {u['llm_thought']}" if u.get("llm_thought") else "") + ")"
+               if u.get("llm_gen_s") else " (local)")
+            + (f" [planner fell back to: {', '.join(u['llm_fallbacks'])}]"
+               if u.get("llm_fallbacks") else "")
             + (f", largest prompt {u['llm_prompt_max']:,} of {u['llm_ctx']:,} tokens"
                if u.get("llm_prompt_max") and u.get("llm_ctx") else "")
             + f", {u.get('seconds', 0)} s")
@@ -8068,7 +8559,8 @@ class V12_OT_plan(bpy.types.Operator):
             self.report({'WARNING'}, "Type a request first")
             return {'CANCELLED'}
         cfg = cfg_from_prefs()
-        planner = cfg["planner_model"] if cfg["planner"] == "OPENROUTER" else cfg["ollama_model"]
+        planner = (f"{cfg['planner_model']}, thinking {cfg['planner_effort'].lower()}"
+                   if cfg["planner"] == "OPENROUTER" else cfg["ollama_model"])
         log(f"REQUEST {prompt!r} (planner {planner}, Jev {cfg['jev_model']})")
         st.steps.clear()
         st.checks.clear()
@@ -8544,6 +9036,457 @@ class V12_OT_part_benchmark(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# -----------------------------------------------------------------------------
+# Planner benchmark: which local model plans best on THIS computer
+# -----------------------------------------------------------------------------
+# Fixed requests taken from real failures (a left-out rig step, steering and driving merged,
+# an invented glass tint, stripes, multi-part scenes), given to each model exactly as V12
+# gives them, and scored by fixed rules. Only the planner is asked — no Jev calls, no cost —
+# and the user's scene isn't touched (the scenes are written out as text).
+
+def _pb_scene(objs, rigs=None):
+    """A scene snapshot as the planner sees it. objs: (name, type, location, part names)."""
+    objects = []
+    for name, typ, loc, parts in objs:
+        e = {"name": name, "type": typ, "location": [float(x) for x in loc]}
+        if parts:
+            e["parts"], e["part_examples"] = len(parts), list(parts[:6])
+        objects.append(e)
+    sc = {"active_object": None, "selected": [], "objects": objects,
+          "object_count": len(objects) + sum(len(p or []) for *_, p in objs),
+          "frame_range": [1, 250], "fps": 24.0, "render_engine": "BLENDER_EEVEE",
+          "_all_names": [o[0] for o in objs] + [p for *_, ps in objs for p in (ps or [])],
+          "_parts": {}, "_top_of": {}}
+    if rigs:
+        sc["vehicle_rigs"] = rigs
+    return sc
+
+
+_PB_CAR_PARTS = ["Body", "Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR", "Windshield",
+                 "Headlight_L", "Headlight_R", "Bumper_F", "Bumper_R", "Mirror_L", "Mirror_R"]
+_PB_CAM_LIGHT = [("Camera", "camera", (7.4, -6.9, 5), None), ("Light", "light", (4, 1, 6), None)]
+_PB_SCENES = {
+    "car": _pb_scene([("Car", "empty", (0, 0, 0), _PB_CAR_PARTS)] + _PB_CAM_LIGHT),
+    "car_mesh": _pb_scene([("Car", "mesh", (3, -1, 0), None)] + _PB_CAM_LIGHT),
+    "car_rig": _pb_scene([("Car Rig", "armature", (0, 0, 0), None),
+                          ("Car", "empty", (0, 0, 0), _PB_CAR_PARTS)] + _PB_CAM_LIGHT,
+                         rigs=[{"rig": "Car Rig", "vehicle": "Car",
+                                "wheels": ["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"],
+                                "steering_bones": True, "animated": "not yet",
+                                "how_to_animate": "one step per motion, e.g. 'Animate Car Rig "
+                                                  "steering left, then right' or 'Drive Car "
+                                                  "Rig 10 m forward'"}]),
+    "bottle": _pb_scene([("Perfume Bottle", "mesh", (0, 0, 0), None)] + _PB_CAM_LIGHT),
+    "empty": _pb_scene(_PB_CAM_LIGHT),
+    "two": _pb_scene([("Cube", "mesh", (-2, 0, 1), None), ("Sphere", "mesh", (2, 0, 1), None)]
+                     + _PB_CAM_LIGHT),
+    "table": _pb_scene([("Table", "mesh", (0, 0, 0.4), None)] + _PB_CAM_LIGHT),
+}
+
+
+def _rx(pattern):
+    r = re.compile(pattern, re.IGNORECASE)
+    return lambda text: bool(r.search(text or ""))
+
+
+def _first(steps, test):
+    return next((i for i, x in enumerate(steps) if test(x)), None)
+
+
+def _any(test):
+    return lambda steps: _first(steps, test) is not None
+
+
+def _before(a, b):
+    def f(steps):
+        i, j = _first(steps, a), _first(steps, b)
+        return i is not None and j is not None and i < j
+    return f
+
+
+def _separate(*tests):
+    """No step does two of these things at once."""
+    return lambda steps: not any(sum(1 for t in tests if t(x)) > 1 for x in steps)
+
+
+def _count(lo, hi):
+    return lambda steps: lo <= len(steps) <= hi
+
+
+_RIG, _DRIVE = _rx(r"\brig"), _rx(r"\bdriv|\bforward")
+_STEER = _rx(r"steer|\bturn\w* (to the )?(left|right)")
+_WOOD, _GLASS = _rx(r"wood|grain"), _rx(r"glass")
+_CUBE, _BEVEL, _RENDER = _rx(r"\bcube"), _rx(r"bevel"), _rx(r"\brender")
+_TABLE, _VASE = _rx(r"\btable"), _rx(r"\bvase")
+_MOVE = _rx(r"\bmove|\braise|\blift|upward|translat")
+
+PB_SPLIT_CASES = [
+    {"id": "rig, then drive and steer", "scene": "car",
+     "prompt": "Rig the car, then drive it 10 metres forward while steering left and then right.",
+     "checks": [("has a rigging step", _any(_RIG)), ("has a driving step", _any(_DRIVE)),
+                ("has a steering step", _any(_STEER)),
+                ("steering and driving are separate steps",
+                 lambda s: not any(_DRIVE(x) and _STEER(x) for x in s)),
+                ("rigging is its own step", _any(lambda x: _RIG(x) and not _DRIVE(x)
+                                                 and not _STEER(x))),
+                ("rigging comes before driving", _before(_RIG, _DRIVE)),
+                ("2-5 steps", _count(2, 5))]},
+    {"id": "wood cap, glass body", "scene": "bottle",
+     "prompt": "Give the bottle cap a wooden texture with detailed grain, and the body of the "
+               "bottle a high-quality glass material.",
+     "checks": [("the cap gets the wood", _any(lambda x: _WOOD(x) and _rx(r"\bcap")(x))),
+                ("the body gets the glass", _any(lambda x: _GLASS(x) and _rx(r"\bbody")(x))),
+                ("wood and glass are separate steps",
+                 lambda s: not any(_WOOD(x) and _GLASS(x) for x in s)),
+                ("no tint invented for the glass",
+                 lambda s: not any(_GLASS(x) and _COLOR_WORDS.search(x) for x in s)),
+                ("2-4 steps", _count(2, 4))]},
+    {"id": "race stripes", "scene": "car_mesh",
+     "prompt": "Add black race stripes running down the middle of the car",
+     "checks": [("mentions stripes", _any(_rx(r"stripe"))), ("keeps them black",
+                                                             _any(_rx(r"black"))),
+                ("deletes nothing", lambda s: not any(_rx(r"delet|remov")(x) for x in s)),
+                ("1-2 steps", _count(1, 2))]},
+    {"id": "cube, bevel, render", "scene": "empty",
+     "prompt": "Add a red cube, bevel its edges, then render an image of it.",
+     "checks": [("adds a cube", _any(_CUBE)), ("makes it red", _any(_rx(r"\bred\b"))),
+                ("bevels", _any(_BEVEL)), ("renders", _any(_RENDER)),
+                ("cube, bevel and render are separate steps",
+                 _separate(_rx(r"\b(add|create|insert)\s+(?:(?!bevel)\w+\s+){0,3}cube\b"),
+                           _BEVEL, _RENDER)),
+                ("cube before bevel before render",
+                 lambda s: _before(_CUBE, _BEVEL)(s) and _before(_BEVEL, _RENDER)(s)),
+                ("3-4 steps", _count(3, 4))]},
+    {"id": "table scene, five parts", "scene": "empty",
+     "prompt": "Make a low wooden table with four legs, put a vase on top of it, give the vase "
+               "a blue ceramic material, then add a sun light and a camera that looks at the "
+               "table.",
+     "checks": [("makes the table", _any(_TABLE)), ("adds the vase", _any(_VASE)),
+                ("blue ceramic on the vase", _any(lambda x: _rx(r"blue")(x) and
+                                                  _rx(r"ceramic")(x))),
+                ("adds a sun light", _any(_rx(r"\bsun"))), ("adds a camera",
+                                                            _any(_rx(r"camera"))),
+                ("table, vase, light and camera are separate steps",
+                 _separate(_rx(r"table.*\bleg|\blegs?\b"), _rx(r"\bput\b.*\bvase|\bvase\b.*\bon\b"),
+                           _rx(r"\bsun"), _rx(r"camera"))),
+                ("table before vase", _before(_TABLE, _VASE)), ("4-8 steps", _count(4, 8))]},
+    {"id": "one object only", "scene": "two",
+     "prompt": "Make the sphere metallic gold.",
+     "checks": [("exactly 1 step", _count(1, 1)), ("names the sphere", _any(_rx(r"sphere"))),
+                ("gold", _any(_rx(r"gold"))),
+                ("leaves the cube alone", lambda s: not any(_CUBE(x) for x in s))]},
+    {"id": "clear keys, then move", "scene": "car",
+     "prompt": "Delete the car's keyframes and move it 2 metres up.",
+     "checks": [("clears the keyframes", _any(_rx(r"key ?frame|animation"))),
+                ("moves it up", _any(lambda x: _MOVE(x) or _rx(r"\bup\b")(x))),
+                ("keyframes first", _before(_rx(r"key ?frame|animation"), _MOVE)),
+                ("clearing and moving are separate steps",
+                 _separate(_rx(r"key ?frame|animation"), _MOVE)),
+                ("2-3 steps", _count(2, 3))]},
+]
+
+
+def _near(v, want, tol):
+    try:
+        return abs(float(v) - want) <= tol
+    except (TypeError, ValueError):
+        return False
+
+
+def _legs(parts):
+    n = {"none": 1, "left_right": 2, "front_back": 2, "four_corners": 4}
+    return sum(n.get(p.get("mirror"), 1) for p in parts if _rx(r"\bleg")(p.get("name")))
+
+
+PB_FILL_CASES = [
+    {"id": "clear glass on the body", "scene": "bottle", "tool": "set_material",
+     "prompt": PB_SPLIT_CASES[1]["prompt"],
+     "step": "Give the body of the Perfume Bottle a high-quality glass material",
+     "checks": [("object: Perfume Bottle", lambda a: a.get("object") == "Perfume Bottle"),
+                ("part: the body", lambda a: _rx(r"body")(a.get("part"))),
+                ("no tint invented", lambda a: min(a.get("color") or [0]) >= 0.85)]},
+    {"id": "cube size and height", "scene": "empty", "tool": "add_primitive",
+     "prompt": "Add a red cube 3 metres wide, 4 metres above the ground",
+     "step": "Add a cube 3 metres wide, 4 metres above the ground",
+     "checks": [("size 3 m", lambda a: _near(a.get("size"), 3, 0.05)),
+                ("4 m up (centre at 4-5.5 m)",
+                 lambda a: 3.95 <= float((a.get("location") or [0, 0, 0])[2]) <= 5.55)]},
+    {"id": "drive distance and time", "scene": "car_rig", "tool": "animate_drive",
+     "prompt": "Drive the car 25 m forward over 6 seconds",
+     "step": "Drive Car Rig 25 m forward over 6 seconds",
+     "checks": [("rig: Car Rig", lambda a: a.get("rig") == "Car Rig"),
+                ("25 m", lambda a: _near(a.get("distance"), 25, 0.01)),
+                ("6 s", lambda a: _near(a.get("seconds"), 6, 0.01))]},
+    {"id": "move up from where it is", "scene": "car_mesh", "tool": "move_object",
+     "prompt": "Move the car 2 metres up", "step": "Move the car 2 metres up",
+     "checks": [("object: Car", lambda a: a.get("object") == "Car"),
+                ("ends at (3, -1, 2)", lambda a: all(_near(x, w, 0.05) for x, w in zip(
+                    a.get("location") or [], [0, 0, 2] if a.get("relative") else [3, -1, 2])))]},
+    {"id": "black stripes", "scene": "car_mesh", "tool": "add_stripes",
+     "prompt": "Add black race stripes running down the middle of the car",
+     "step": "Add black race stripes running down the middle of the car",
+     "checks": [("object: Car", lambda a: a.get("object") == "Car"),
+                ("black", lambda a: max(a.get("color") or [1]) <= 0.15),
+                ("automatic or a plausible width",
+                 lambda a: float(a.get("width") or 0) == 0 or 0.05 <= float(a["width"]) <= 0.8)]},
+    {"id": "camera 5 m in front", "scene": "table", "tool": "add_camera",
+     "prompt": "Add a camera that looks at the table from the front, 5 metres away",
+     "step": "Add a camera that looks at the table from the front, 5 metres away",
+     "checks": [("target: Table", lambda a: a.get("target") == "Table"),
+                ("about 5 m away", lambda a: 3.5 <= math.dist(
+                    a.get("location") or [0, 0, 0], (0, 0, 0.4)) <= 6.5),
+                ("in front (negative Y)", lambda a: float((a.get("location") or [0, 0, 0])[1])
+                 < -1)]},
+    {"id": "low table from parts", "scene": "empty", "tool": "build_assembly",
+     "prompt": "Make a low wooden table with four legs",
+     "step": "Make a low wooden table with four legs",
+     "checks": [("a table top", lambda a: any(_rx(r"top|surface")(p["name"])
+                                              for p in a.get("parts") or [])),
+                ("exactly 4 legs (after mirroring)", lambda a: _legs(a.get("parts") or []) == 4),
+                ("low (legs at most 0.6 m)", lambda a: all(
+                    p["dimensions"][2] <= 0.6 for p in a.get("parts") or []
+                    if _rx(r"\bleg")(p["name"])) and _legs(a.get("parts") or []) > 0),
+                ("wood-coloured top", lambda a: any(
+                    _rx(r"top|surface")(p["name"]) and p["color"][0] > p["color"][1] >
+                    p["color"][2] for p in a.get("parts") or []))]},
+]
+
+
+def _pb_run_case(cfg, case, kind, usage):
+    scene = _PB_SCENES[case["scene"]]
+    if kind == "split":
+        dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
+                       _decompose_user(scene, case["prompt"]), _STEPS_SCHEMA, usage, hard=True)
+        out = [str(x).strip() for x in (dec.get("steps") or []) if str(x).strip()][:12]
+        return out, out
+    tdef = TOOLS[case["tool"]]
+    params = {k: s for k, s in tdef["params"].items() if s["kind"] not in ("choice", "internal")}
+    raw = llm_json(cfg, FILL_SYSTEM, _fill_user(case["tool"], tdef, params, scene, [],
+                                                case["prompt"], case["step"]),
+                   _fill_schema(params), usage,
+                   hard=any(s["kind"] == "parts" for s in params.values()))
+    args, _ = coerce_args(tdef, raw)
+    return args, {k: args.get(k) for k in params}
+
+
+def _ollama_caps(cfg, model):
+    try:
+        return _http_json("POST", cfg["ollama_url"] + "/api/show", {"model": model},
+                          timeout=10).get("capabilities") or []
+    except (_ConnFail, _HTTPFail, ValueError, AttributeError):
+        return []
+
+
+def _ollama_unload(cfg, model):
+    try:
+        _http_json("POST", cfg["ollama_url"] + "/api/generate",
+                   {"model": model, "keep_alive": 0}, timeout=30)
+    except (_ConnFail, _HTTPFail, ValueError):
+        pass
+
+
+def run_planner_benchmark(cfg, models, compare_thinking, report):
+    """Background: every case on every model (and thinking setting), scored by rules."""
+    cases = [("split", c) for c in PB_SPLIT_CASES] + [("fill", c) for c in PB_FILL_CASES]
+    runs = []
+    for model in models:
+        caps = _ollama_caps(cfg, model)
+        thinks = ["OFF", "HARD"] if compare_thinking and "thinking" in caps else \
+            [cfg.get("local_think", "HARD") if "thinking" in caps or not caps else "OFF"]
+        for think in thinks:
+            mcfg = dict(cfg, ollama_model=model, local_think=think, planner="OLLAMA")
+            run = {"model": model, "think": think, "can_think": "thinking" in caps,
+                   "vision": "vision" in caps, "cases": [], "missing": False}
+            runs.append(run)
+            for k, (kind, case) in enumerate(cases):
+                report(f"Planner benchmark: {model}, thinking {think.lower()}, case "
+                       f"{k + 1}/{len(cases)}…")
+                u = {"llm_calls": 0}
+                t0 = time.time()
+                row = {"kind": kind, "id": case["id"]}
+                try:
+                    out, shown = _pb_run_case(mcfg, case, kind, u)
+                    row["passed"] = [n for n, test in case["checks"] if _safe_check(test, out)]
+                    row["failed"] = [n for n, test in case["checks"] if n not in row["passed"]]
+                    row["output"] = shown
+                except ServiceError as e:
+                    if "doesn't have the model" in str(e):
+                        run["missing"] = True
+                        break
+                    row["error"] = str(e)[:200]
+                    row["passed"], row["failed"] = [], [n for n, _ in case["checks"]]
+                row["score"] = len(row["passed"]) / max(1, len(case["checks"]))
+                row["seconds"] = round(time.time() - t0 - u.get("llm_load_s", 0.0), 2)
+                row["load_s"] = round(u.get("llm_load_s", 0.0), 1)
+                row["tokens"], row["gen_s"] = u.get("llm_out_tokens", 0), u.get("llm_gen_s", 0)
+                run["cases"].append(row)
+            run["fit"] = _ollama_fit(mcfg, model)
+            if run["missing"]:
+                break
+        _ollama_unload(cfg, model)  # make room for the next model
+    return {"runs": runs, "gpu": _gpu_memory(), "when": time.strftime("%Y-%m-%d %H:%M")}
+
+
+def _safe_check(test, out):
+    try:
+        return bool(test(out))
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+        return False
+
+
+_THINK_LABEL = {"OFF": "off", "HARD": "plan+fix", "ALL": "every call"}
+
+
+def _pb_summary(run):
+    def avg(kind):
+        sc = [c["score"] for c in run["cases"] if c["kind"] == kind]
+        return sum(sc) / len(sc) if sc else 0.0
+    toks = sum(c["tokens"] for c in run["cases"])
+    gen = sum(c["gen_s"] for c in run["cases"])
+    secs = [c["seconds"] for c in run["cases"]]
+    return {"split": avg("split"), "fill": avg("fill"),
+            "overall": (avg("split") + avg("fill")) / 2,
+            "s_per_call": sum(secs) / len(secs) if secs else 0.0,
+            "tps": toks / gen if gen else 0.0,
+            "errors": sum(1 for c in run["cases"] if "error" in c)}
+
+
+def _pb_report(result):
+    runs = [r for r in result["runs"] if not r["missing"]]
+    gpu = result.get("gpu")
+    lines = [f"V12 planner benchmark — {result['when']}"
+             + (f" — GPU: {gpu['name']}, {gpu['gb']:.0f} GB" if gpu else ""),
+             f"{len(PB_SPLIT_CASES)} requests to split into steps and {len(PB_FILL_CASES)} steps "
+             "to fill arguments for, taken from earlier V12 failures and scored by fixed rules. "
+             "Only the planner is asked (no Jev calls); your scene isn't touched.", ""]
+    for r in result["runs"]:
+        if r["missing"]:
+            lines.append(f"(skipped {r['model']}: not downloaded — ollama pull {r['model']})")
+    head = f"{'model':<22}{'thinking':<11}{'steps':>7}{'args':>7}{'overall':>9}" \
+           f"{'s/call':>8}{'tok/s':>7}{'on GPU':>8}"
+    lines += [head, "-" * len(head)]
+    best = None
+    for r in runs:
+        s = _pb_summary(r)
+        fit = f"{r['fit'][1]:.0%}" if r.get("fit") else "?"
+        lines.append(f"{r['model'][:21]:<22}{_THINK_LABEL.get(r['think'], r['think']):<11}"
+                     f"{s['split']:>7.0%}{s['fill']:>7.0%}{s['overall']:>9.0%}"
+                     f"{s['s_per_call']:>8.1f}{s['tps']:>7.0f}{fit:>8}"
+                     + (f"  ({s['errors']} errors)" if s["errors"] else ""))
+        key = (round(s["overall"], 2), -s["s_per_call"])
+        if best is None or key > best[0]:
+            best = (key, r, s)
+    if best:
+        r, s = best[1], best[2]
+        lines += ["", f"Best here: {r['model']} with thinking {_THINK_LABEL[r['think']]} "
+                      f"({s['overall']:.0%}, {s['s_per_call']:.1f} s per call). To use it: "
+                      f"Local model = {r['model']}, Thinking = "
+                      + {"OFF": "Off", "HARD": "Planning and fixes",
+                         "ALL": "Every call"}[r["think"]] + "."]
+    lines += ["", "s/call excludes the time to load the model. 'on GPU' below 100% means part of "
+                  "the model runs on the CPU, which is much slower.", ""]
+    for r in runs:
+        lines.append(f"== {r['model']} — thinking {_THINK_LABEL.get(r['think'], r['think'])}")
+        for c in r["cases"]:
+            mark = "✓" if c["score"] == 1 else "~" if c["score"] > 0 else "✗"
+            lines.append(f"  {mark} {c['kind']:<5} {c['id']:<28} "
+                         f"{len(c['passed'])}/{len(c['passed']) + len(c['failed'])}  "
+                         f"{c['seconds']:.1f} s")
+            if "error" in c:
+                lines.append(f"        error: {c['error']}")
+            for f_ in c["failed"]:
+                lines.append(f"        missed: {f_}")
+            if "output" in c and c["score"] < 1:
+                o = c["output"]
+                lines.append("        got: " + (" | ".join(f"{i + 1}. {x}" for i, x in
+                                                         enumerate(o)) if isinstance(o, list)
+                                              else json.dumps(o)[:300]))
+        lines.append("")
+    return "\n".join(lines), best
+
+
+PLANNER_BENCH_TEXT = "V12 Planner Benchmark"
+
+
+def _installed_ladder_models(cfg):
+    """The configured local model plus every installed model from V12's list."""
+    try:
+        tags = _http_json("GET", cfg["ollama_url"] + "/api/tags", timeout=3)
+        names = [m.get("name", "") for m in tags.get("models", [])]
+    except (_ConnFail, _HTTPFail, ValueError, AttributeError):
+        names = []
+    have = {n[:-7] if n.endswith(":latest") else n for n in names}
+    out = [cfg["ollama_model"]]
+    out += [m["tag"] for m in LOCAL_LADDER if m["tag"] in have and m["tag"] not in out]
+    return out
+
+
+class V12_OT_planner_benchmark(bpy.types.Operator):
+    bl_idname = "v12.planner_benchmark"
+    bl_label = "Planner benchmark"
+    bl_description = ("Compare local planner models on this computer: 14 fixed planning jobs "
+                      "taken from earlier V12 failures, scored by rules, with speed and how much "
+                      "of each model fits on the GPU. Free (no Jev calls); takes a few minutes "
+                      "per model. Report: Text Editor › 'V12 Planner Benchmark'")
+
+    models: bpy.props.StringProperty(
+        name="Models", description="Ollama model names, separated by commas")
+    compare_thinking: bpy.props.BoolProperty(
+        name="Try with and without thinking", default=True,
+        description="Run each model that can think twice: thinking off, and thinking on "
+                    "planning and fixes. Doubles the time")
+
+    @classmethod
+    def poll(cls, context):
+        return not context.window_manager.v12.busy
+
+    def invoke(self, context, event):
+        cfg = cfg_from_prefs()
+        if not self.models:
+            self.models = ", ".join(_installed_ladder_models(cfg))
+        return context.window_manager.invoke_props_dialog(self, width=460)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "models")
+        col.prop(self, "compare_thinking")
+        _wrap(col, "Add any model you've pulled. The list starts with your current model and "
+                   "the installed models from V12's list (" + ", ".join(
+                       m["tag"] for m in LOCAL_LADDER) + ").", 440)
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        cfg = cfg_from_prefs()
+        models = [m.strip() for m in self.models.split(",") if m.strip()] or \
+            [cfg["ollama_model"]]
+        st.status = f"Planner benchmark: {len(models)} model(s)…"
+
+        def done(result):
+            text, best = _pb_report(result)
+            txt = bpy.data.texts.get(PLANNER_BENCH_TEXT) or bpy.data.texts.new(PLANNER_BENCH_TEXT)
+            txt.clear()
+            txt.write(text)
+            try:
+                with open(os.path.join(_views_dir(), "planner_benchmark.json"), "w",
+                          encoding="utf-8") as f:
+                    json.dump(result, f, indent=1, default=str)
+            except OSError:
+                pass
+            if best:
+                r, s = best[1], best[2]
+                st.status = (f"Planner benchmark: best here is {r['model']} with thinking "
+                             f"{_THINK_LABEL[r['think']]} ({s['overall']:.0%} of checks, "
+                             f"{s['s_per_call']:.1f} s per call). Full report: Text Editor › "
+                             f"'{PLANNER_BENCH_TEXT}'.")
+            else:
+                st.status = ("Planner benchmark: none of the models could run — see Text "
+                             f"Editor › '{PLANNER_BENCH_TEXT}'.")
+            log("BENCHMARK " + st.status)
+        _start_job(run_planner_benchmark, (cfg, models, self.compare_thinking), done,
+                   on_error=lambda m: f"Planner benchmark failed: {m}")
+        return {'FINISHED'}
+
+
 class V12_OT_update_vehicle(bpy.types.Operator):
     bl_idname = "v12.update_vehicle"
     bl_label = "Update vehicle path"
@@ -8761,7 +9704,9 @@ class V12_PT_panel(bpy.types.Panel):
         tb = layout.box()
         row = tb.row(align=True)
         row.operator("v12.test", icon='LINKED')
+        row = tb.row(align=True)
         row.operator("v12.part_benchmark", text="Part benchmark", icon='EXPERIMENTAL')
+        row.operator("v12.planner_benchmark", text="Planner benchmark", icon='TIME')
         if st.test_result:
             for kind, msg in json.loads(st.test_result):
                 _wrap(tb, msg, width - 20, icon={"OK": 'CHECKMARK', "INFO": 'INFO'}.get(
@@ -8775,6 +9720,7 @@ class V12_PT_panel(bpy.types.Panel):
 classes = (V12Preferences, V12Step, V12Check, V12State, V12_OT_plan, V12_OT_run,
            V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_fix, V12_OT_pick_asset,
            V12_OT_open_views, V12_OT_update_vehicle, V12_OT_part_benchmark,
+           V12_OT_planner_benchmark,
            V12_OT_test,
            V12_PT_panel)
 
