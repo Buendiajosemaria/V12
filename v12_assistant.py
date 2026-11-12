@@ -1,5 +1,6 @@
 """
 V12 Assistant — a Blender add-on for the V12 project.
+Author: José Ortega
 
     The LLM thinks. Jev decides. Blender executes. Nothing is generated that cannot be edited.
 
@@ -18,10 +19,12 @@ The model never writes Python that gets executed. Every tool below is ordinary,
 reviewable code that produces normal, editable Blender data.
 """
 
+__author__ = "José Ortega"
+
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
-    "author": "V12 project",
-    "version": (0, 16, 0),
+    "author": "José Ortega",
+    "version": (0, 16, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -4630,6 +4633,42 @@ def _ollama_stream(url, body, idle, think_limit=0, label="The model", first=None
         conn.close()
 
 
+def _runner_crashed(detail):
+    """Ollama says its model process died, for a reason a fresh process might not hit again."""
+    d = (detail or "").lower()
+    return ("process has terminated" in d or "runner process" in d) and \
+        "ecc" not in d and "out of memory" not in d
+
+
+def _gpu_fault(detail, model):
+    """A plain explanation when Ollama's error comes from the graphics card or its driver
+    rather than from the request; '' if it's some other error."""
+    d = (detail or "").lower()
+    if "cuda" not in d and "process has terminated" not in d and "out of memory" not in d \
+            and "vulkan" not in d and "metal" not in d:
+        return ""
+    raw = " ".join((detail or "").split())[:160]
+    if "out of memory" in d:
+        return (f"'{model}' doesn't fit in this computer's graphics memory right now (the "
+                "card ran out of memory while loading or running it). Close other programs "
+                "that use the GPU, lower 'Context window' in the add-on preferences, or use a "
+                f"smaller model — Test connections names one that fits. [{raw}]")
+    if "ecc" in d:
+        return (f"The graphics card reported a memory fault while running '{model}', and "
+                "Ollama's model process crashed (CUDA: uncorrectable ECC error). This comes "
+                "from the card or its driver, not from your request or from V12. What to do: "
+                "1) restart the computer — this error normally stays until the card is "
+                "reset; 2) if it comes back, remove any GPU overclock or undervolt, check the "
+                "card isn't overheating, and update the NVIDIA driver; 3) try a smaller model "
+                "(set Local model to qwen3.5:9b): if that runs and the big one doesn't, the "
+                "card's memory is the likely cause, and a memory test of the card (e.g. "
+                f"OCCT's VRAM test) will confirm it. [{raw}]")
+    return (f"Ollama's model process crashed while running '{model}', twice in a row. This "
+            "comes from Ollama, the graphics driver or the card, not from your request. "
+            "Restart Ollama (or the computer), update Ollama and the graphics driver, and if "
+            f"it keeps happening try a smaller model. [{raw}]")
+
+
 def ollama_json(cfg, system, user, schema, images=None, usage=None, hard=False):
     """One structured-output call to the local model. Returns parsed JSON.
     images: list of base64 PNG strings (no data: prefix), for vision models.
@@ -4681,6 +4720,13 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None, hard=False):
                     body.pop("think")  # model doesn't support the think switch
                     _NO_THINK_SWITCH.add(model)
                     return post()
+                if e.code == 500 and _runner_crashed(e.detail):
+                    # Ollama's model process died. It starts a fresh one on the next request,
+                    # so one more try often works — except after a GPU memory fault, which
+                    # stays until the card is reset (see _gpu_fault).
+                    _note(f"{model} crashed inside Ollama; trying once more")
+                    time.sleep(1.0)
+                    return post()
                 if images and e.code in (400, 500) and e.code != 404 and "images" in msg:
                     msg.pop("images", None)  # model can't take images: continue text-only
                     return post()
@@ -4698,6 +4744,9 @@ def ollama_json(cfg, system, user, schema, images=None, usage=None, hard=False):
             if e.code == 404:
                 raise ServiceError(f"Ollama doesn't have the model '{model}'. "
                                    f"In PowerShell run:  ollama pull {model}")
+            fault = _gpu_fault(e.detail, model)
+            if fault:
+                raise ServiceError(fault)
             raise ServiceError(f"Ollama error {e.code}: {e.detail}")
         except _Stalled as e:
             slow = ("Test connections shows how much of the model is on the GPU; if part of it "
@@ -8202,10 +8251,11 @@ class V12Preferences(bpy.types.AddonPreferences):
 
     ollama_url: bpy.props.StringProperty(name="Ollama URL", default="http://127.0.0.1:11434")
     ollama_model: bpy.props.StringProperty(
-        name="Local model", default="qwen3.5:9b",
-        description="Exact Ollama model name, as shown by 'ollama list'. Bigger plans better: "
-                    "qwen3.8:27b (an 18 GB download) needs a 24 GB GPU and sees images. With "
-                    "less VRAM, the cloud planner is the bigger upgrade")
+        name="Local model", default="qwen3.8:27b",
+        description="Exact Ollama model name, as shown by 'ollama list'. The default, "
+                    "qwen3.8:27b (an 18 GB download), is the strongest local planner and needs "
+                    "about 24 GB of graphics memory; Test connections says whether it fits and "
+                    "names a smaller model if it doesn't")
     keep_alive: bpy.props.StringProperty(
         name="Keep model loaded for", default="5m",
         description="How long Ollama keeps the model in GPU memory after a request "
@@ -8429,7 +8479,7 @@ class V12Preferences(bpy.types.AddonPreferences):
 class _Defaults:
     """Used when the script is run from the Text Editor instead of installed."""
     ollama_url = "http://127.0.0.1:11434"
-    ollama_model = "qwen3.5:9b"
+    ollama_model = "qwen3.8:27b"
     keep_alive = "5m"
     no_think = True
     llm_timeout = 180
