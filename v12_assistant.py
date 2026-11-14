@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 16, 1),
+    "version": (0, 18, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -107,9 +107,13 @@ def P_internal(desc):
     return {"kind": "internal", "desc": desc, "default": ""}
 
 
-def P_choice(desc, options, default):
-    """options: {label: description}. Decided by a Jev Choice question."""
-    return {"kind": "choice", "desc": desc, "options": options, "default": default}
+def P_choice(desc, options, default, when=None):
+    """options: {label: description}. Decided by a Jev Choice question. when=<regex>: only
+    asked if the step's own words match it; otherwise the default is used without asking."""
+    spec = {"kind": "choice", "desc": desc, "options": options, "default": default}
+    if when is not None:
+        spec["when"] = when
+    return spec
 
 
 # =============================================================================
@@ -299,7 +303,7 @@ def _select_only(*objs, active=None):
     for o in vl.objects:
         try:
             o.select_set(False)
-        except RuntimeError:
+        except (RuntimeError, AttributeError):  # an object removed a moment ago
             pass
     for o in objs:
         try:
@@ -1012,13 +1016,18 @@ def _assign_material(obj, mat):
 def P_part(desc):
     """Which part of the step's object, in the user's words ('cap', 'body'); Jev maps it to a
     real piece of the model while planning (see resolve_part)."""
-    return {"kind": "string", "desc": desc, "default": "", "part_of": "object"}
+    return {"kind": "string", "default": "", "part_of": "object",
+            "desc": desc + ". Keep every word that says WHICH one of several alike: "
+                           "'front-left leg', 'top shelf', 'rear wheels', not 'leg', 'shelf', "
+                           "'wheels'"}
 
 
 # --- parts: which piece of an object a texturing step means --------------------------------
 
-PIECE_MAX_FACES = 50000
-MAX_REGIONS = 24
+PIECE_MAX_FACES = 150000
+MAX_REGIONS = 24      # above this many parts, matching ones are kept as families
+MAX_FAMILIES = 16
+CREASE_ANGLE = math.radians(30)   # a surface folding inward more sharply than this is a seam
 
 
 _PIECES_CACHE = {}
@@ -1077,6 +1086,347 @@ def _loose_pieces_uncached(me):
     return sorted(groups.values(), key=key)
 
 
+# --- inside a mesh: slots, loose pieces, crease parts ----------------------------------------
+# A part of a model is a set of faces of one mesh. V12 finds such sets with three rules that
+# need no knowledge of what the model is, each applied inside the result of the one before:
+#   slotN    the faces that had material slot N (as the model came, before V12 changed it)
+#   pieceK   the K-th disconnected piece (points at the same spot count as joined)
+#   segK     the K-th part of a connected surface, cut where it folds INWARD: a handle meets
+#            a cup, a leg meets a table top and a neck meets a bottle's shoulder along concave
+#            creases, while the convex corners of a box don't split it
+# A region id is the mesh object's name, then '#', then such steps joined by dots:
+# 'Body', 'Body#slot1', 'Body#piece3', 'Body#slot1.piece0', 'Body#piece2.seg1'.
+_GEO_CACHE = {}
+
+
+def _mesh_fp(me):
+    n = len(me.vertices)
+    ends = (*me.vertices[0].co, *me.vertices[n - 1].co) if n else ()
+    return (me.as_pointer(), n, len(me.polygons), tuple(round(x, 6) for x in ends))
+
+
+def _geo_cached(me, key, make):
+    k = (_mesh_fp(me), key)
+    if k not in _GEO_CACHE:
+        if len(_GEO_CACHE) > 256:
+            _GEO_CACHE.clear()
+        _GEO_CACHE[k] = make()
+    return _GEO_CACHE[k]
+
+
+def _weld_ids(me):
+    """For every vertex, the number of the spot it sits at: vertices at the same place share
+    one (exported models split them at hard edges and UV seams). Tolerance follows the size."""
+    def make():
+        lo = [min((v.co[i] for v in me.vertices), default=0.0) for i in range(3)]
+        hi = [max((v.co[i] for v in me.vertices), default=0.0) for i in range(3)]
+        tol = max(1e-7, 1e-5 * max(hi[i] - lo[i] for i in range(3)))
+        spots, out = {}, []
+        for v in me.vertices:
+            k = (round(v.co.x / tol), round(v.co.y / tol), round(v.co.z / tol))
+            out.append(spots.setdefault(k, len(spots)))
+        return out
+    return _geo_cached(me, "weld", make)
+
+
+def _slot_of_faces(me):
+    """The material slot of every face as the model came: V12's own repainting moves faces to
+    new slots, and a part must stay the same part after that."""
+    n = len(me.polygons)
+    idx = [0] * n
+    attr = me.attributes.get(ORIG_ATTR)
+    if attr is not None and attr.domain == 'FACE' and len(attr.data) == n:
+        attr.data.foreach_get("value", idx)
+    else:
+        me.polygons.foreach_get("material_index", idx)
+    return idx
+
+
+def _sorted_bottom_up(me, groups):
+    def key(faces):
+        c = sum((me.polygons[f].center for f in faces), Vector()) / len(faces)
+        return (round(c.z, 4), round(c.x, 4), round(c.y, 4))
+    return sorted(groups, key=key)
+
+
+def _pieces_in(o, faces):
+    """The disconnected pieces among these faces of o, bottom-up (like _loose_pieces)."""
+    me = o.data
+
+    def make():
+        weld = _weld_ids(me)
+        parent = {}
+
+        def find(i):
+            while parent.setdefault(i, i) != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        for f in faces:
+            vs = me.polygons[f].vertices
+            r0 = find(weld[vs[0]])
+            for v in vs[1:]:
+                r = find(weld[v])
+                if r != r0:
+                    parent[r] = r0
+        groups = {}
+        for f in faces:
+            groups.setdefault(find(weld[me.polygons[f].vertices[0]]), []).append(f)
+        return [tuple(g) for g in _sorted_bottom_up(me, groups.values())]
+    return [list(g) for g in _geo_cached(me, ("pieces", hash(tuple(faces)), len(faces)), make)]
+
+
+def _crease_parts(o, faces=None):
+    """Parts of one connected surface, cut along its concave creases (see above). Face lists,
+    bottom-up; [] if the surface doesn't split into at least two parts worth naming."""
+    me = o.data
+    if len(me.polygons) > PIECE_MAX_FACES:
+        return []
+
+    def make():
+        weld = _weld_ids(me)
+        fs = list(range(len(me.polygons))) if faces is None else list(faces)
+        if len(fs) < 4:
+            return []
+        polys = me.polygons
+        area = {f: polys[f].area for f in fs}
+        total = sum(area.values())
+        if total <= 1e-12:
+            return []
+        # Which way is 'out'? Exported models sometimes have every normal pointing inward.
+        mid = sum((polys[f].center * area[f] for f in fs), Vector()) / total
+        out = 1.0 if sum((polys[f].center - mid).dot(polys[f].normal) * area[f]
+                         for f in fs) >= 0 else -1.0
+        edges = {}
+        for f in fs:
+            vs = polys[f].vertices
+            for i in range(len(vs)):
+                a, b = weld[vs[i]], weld[vs[i - 1]]
+                if a != b:
+                    edges.setdefault((a, b) if a < b else (b, a), []).append((f, vs[i], vs[i - 1]))
+        parent = {f: f for f in fs}
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        cos_cut = math.cos(CREASE_ANGLE)
+        border = {}  # (part a, part b) -> length of the crease between them, filled below
+        seams = []
+        for users in edges.values():
+            if len(users) != 2:
+                continue  # an open rim, or three surfaces meeting (parts glued together): a cut
+            (f1, va, vb), (f2, _, _) = users
+            if f1 == f2:
+                continue
+            n1, n2 = polys[f1].normal, polys[f2].normal
+            length = (me.vertices[va].co - me.vertices[vb].co).length
+            d = polys[f2].center - polys[f1].center
+            concave = out * n1.dot(d) > 1e-7 * max(1.0, d.length) or \
+                out * n2.dot(-d) > 1e-7 * max(1.0, d.length)
+            if n1.dot(n2) < cos_cut and concave:
+                seams.append((f1, f2, length))
+            else:
+                r1, r2 = find(f1), find(f2)
+                if r1 != r2:
+                    parent[r1] = r2
+        groups = {}
+        for f in fs:
+            groups.setdefault(find(f), []).append(f)
+        if len(groups) < 2:
+            return []
+        # Slivers (a bevel between two parts, a fillet) join the neighbour they touch most.
+        for _ in range(400):
+            sizes = {r: sum(area[f] for f in g) for r, g in groups.items()}
+            small = [r for r, a_ in sizes.items() if a_ < 0.015 * total]
+            if not small or len(groups) <= 2:
+                break
+            border = {}
+            for f1, f2, length in seams:
+                r1, r2 = find(f1), find(f2)
+                if r1 != r2:
+                    border[(r1, r2)] = border.get((r1, r2), 0.0) + length
+                    border[(r2, r1)] = border.get((r2, r1), 0.0) + length
+            moved = False
+            for r in sorted(small, key=lambda x: sizes[x]):
+                if r not in groups:
+                    continue
+                near = [(length, b) for (a_, b), length in border.items() if a_ == r and
+                        b in groups]
+                if not near:
+                    continue
+                into = max(near)[1]
+                parent[r] = into
+                groups[into] += groups.pop(r)
+                moved = True
+                break
+            if not moved:
+                break
+        parts = list(groups.values())
+        if len(parts) < 2 or max(sum(area[f] for f in g) for g in parts) > 0.97 * total:
+            return []
+        return [tuple(g) for g in _sorted_bottom_up(me, parts)]
+    key = ("crease", None if faces is None else (hash(tuple(faces)), len(faces)))
+    return [list(g) for g in _geo_cached(me, key, make)]
+
+
+def _group_parts(o, faces=None):
+    """{vertex group index: face indices}: each face goes to the group that weighs most on its
+    corners. Rigged models carry this (one group per bone), usually with meaningful names
+    ('Head', 'Arm.L') — the best clue there is on a connected skin that has no creases.
+    {} unless at least two groups each hold a real share of the faces."""
+    me = o.data
+    if not o.vertex_groups or len(me.polygons) > PIECE_MAX_FACES:
+        return {}
+
+    def make():
+        fs = range(len(me.polygons)) if faces is None else faces
+        weights = [{g.group: g.weight for g in v.groups if g.weight > 1e-4}
+                   for v in me.vertices]
+        out, n = {}, 0
+        for f in fs:
+            tally = {}
+            for vi in me.polygons[f].vertices:
+                for g, w in weights[vi].items():
+                    tally[g] = tally.get(g, 0.0) + w
+            n += 1
+            if tally:
+                out.setdefault(max(tally, key=tally.get), []).append(f)
+        covered = sum(len(v) for v in out.values())
+        real = {g: v for g, v in out.items() if len(v) >= max(1, 0.01 * n)}
+        if len(real) < 2 or covered < 0.6 * n:
+            return {}
+        return {g: tuple(v) for g, v in real.items()}
+    key = ("groups", None if faces is None else (hash(tuple(faces)), len(faces)),
+           tuple(g.name for g in o.vertex_groups))
+    return {g: list(v) for g, v in _geo_cached(me, key, make).items()}
+
+
+def _faces_of(o, rest):
+    """The face indices of region `rest` inside mesh object o; None means the whole mesh."""
+    if not rest:
+        return None
+    me = o.data
+    faces = None
+    for step in rest.split("."):
+        kind = step.rstrip("0123456789")
+        try:
+            k = int(step[len(kind):])
+        except ValueError:
+            raise ToolError(f"Unknown part '{o.name}#{rest}'")
+        if kind == "slot":
+            slot = _slot_of_faces(me)
+            faces = [f for f in (range(len(slot)) if faces is None else faces) if slot[f] == k]
+        elif kind == "piece":
+            got = _loose_pieces(o) if faces is None else _pieces_in(o, faces)
+            if k >= len(got):
+                raise ToolError(f"'{o.name}' has changed since planning; plan it again")
+            faces = list(got[k])
+        elif kind == "seg":
+            got = _crease_parts(o, faces)
+            if k >= len(got):
+                raise ToolError(f"'{o.name}' has changed since planning; plan it again")
+            faces = list(got[k])
+        elif kind == "group":
+            got = _group_parts(o, faces)
+            if k not in got:
+                raise ToolError(f"'{o.name}' has changed since planning; plan it again")
+            faces = list(got[k])
+        else:
+            raise ToolError(f"Unknown part '{o.name}#{rest}'")
+        if not faces:
+            raise ToolError(f"'{o.name}' has changed since planning; plan it again")
+    return faces
+
+
+def _split_region(rid):
+    """'Body#slot1.piece0' -> (mesh object or None, 'slot1.piece0')."""
+    name, _, rest = rid.partition("#")
+    o = bpy.data.objects.get(name)
+    return (o if o is not None and o.type == 'MESH' else None), rest
+
+
+def _child_steps(o, rest=""):
+    """How a region splits further, by the first rule that gives at least two parts: material
+    slots (whole meshes only), disconnected pieces, concave creases. [] = it is one part."""
+    me = o.data
+    if len(me.polygons) > PIECE_MAX_FACES:
+        return []
+    faces = _faces_of(o, rest)
+    done = {st_.rstrip("0123456789") for st_ in rest.split(".")} if rest else set()
+    if not rest:
+        slot = _slot_of_faces(me)
+        used = sorted(set(slot))
+        if len(used) > 1:
+            return [f"slot{n}" for n in used]
+    if "piece" not in done and "seg" not in done and "group" not in done:
+        n = len(_loose_pieces(o) if faces is None else _pieces_in(o, faces))
+        if n >= 2:
+            return [f"piece{k}" for k in range(n)]
+    if "group" not in done and "seg" not in done:
+        groups = _group_parts(o, faces)   # a rigged skin: the bones say what is what
+        if len(groups) >= 2:
+            return [f"group{g}" for g in sorted(groups)]
+    if "seg" not in done and "group" not in done:
+        n = len(_crease_parts(o, faces))
+        if n >= 2:
+            return [f"seg{k}" for k in range(n)]
+    return []
+
+
+def _majority_material(o, faces=None):
+    """The material most of these faces show now."""
+    me = o.data
+    if not len(me.materials):
+        return None
+    if faces is None:
+        if len(me.materials) == 1:
+            return me.materials[0]
+        faces = range(len(me.polygons))
+    count = {}
+    for f in faces:
+        p = me.polygons[f]
+        count[p.material_index] = count.get(p.material_index, 0.0) + p.area
+    if not count:
+        return o.active_material
+    si = max(count, key=count.get)
+    return me.materials[si] if si < len(me.materials) else None
+
+
+def _material_names(mat):
+    """The names a model's author left on a material: its own name and its colour image's.
+    Often the only words in a file that say what a part is ('Glass', 'tyre_diffuse.png')."""
+    if mat is None:
+        return ""
+    out = f", material named '{mat.name}'"
+    try:
+        b = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        sock = b.inputs["Base Color"] if b is not None else None
+        seen = 0
+        while sock is not None and sock.is_linked and seen < 6:
+            node = sock.links[0].from_node
+            if node.type == 'TEX_IMAGE' and node.image is not None:
+                return out + f", image '{node.image.name}'"
+            sock = next((i for i in node.inputs if i.is_linked), None)
+            seen += 1
+    except (AttributeError, KeyError, StopIteration):
+        pass
+    return out
+
+
+def _out_sign(o):
+    """+1 if the mesh's normals point outward on the whole, -1 if the model came inside-out."""
+    me = o.data
+
+    def make():
+        tot = sum(p.area for p in me.polygons) or 1.0
+        mid = sum((p.center * p.area for p in me.polygons), Vector()) / tot
+        return 1.0 if sum((p.center - mid).dot(p.normal) * p.area
+                          for p in me.polygons) >= 0 else -1.0
+    return _geo_cached(me, "outsign", make)
+
+
 def _faces_box(obj, faces):
     me, mw = obj.data, obj.matrix_world
     pts = [mw @ me.vertices[v].co for v in {v for f in faces for v in me.polygons[f].vertices}]
@@ -1084,34 +1434,50 @@ def _faces_box(obj, faces):
             Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts))))
 
 
-def _part_regions(top):
+def _region_record(o, rest, what):
+    faces = _faces_of(o, rest)
+    return {"id": f"{o.name}#{rest}" if rest else o.name, "obj": o, "faces": faces,
+            "box": _world_bbox(o) if faces is None else _faces_box(o, faces),
+            "what": what, "mat": _majority_material(o, faces)}
+
+
+def _region_area(r):
+    me = r["obj"].data
+    sx, sy, sz = r["obj"].matrix_world.to_scale()
+    k = abs(sx * sy * sz) ** (2 / 3)
+    return k * sum(me.polygons[f].area for f in
+                   (range(len(me.polygons)) if r["faces"] is None else r["faces"]))
+
+
+def _part_meshes(top):
+    return [o for o in [top, *top.children_recursive] if o.type == 'MESH' and
+            not o.get("v12_base_piece") and len(o.data.polygons)]
+
+
+def _part_regions(top, parent=""):
     """Every part a texturing step could mean, each with a plain description of where it is
-    and what it looks like: separate meshes; else the materials of a single mesh; else the
-    disconnected pieces of a single mesh (a bottle and its cap modelled as one object)."""
-    meshes = [o for o in [top, *top.children_recursive] if o.type == 'MESH' and
-              not o.get("v12_base_piece") and len(o.data.polygons)]
+    and what it looks like.
+
+    parent='' lists the object's first level: its separate meshes; or, for a single mesh, its
+    materials, else its disconnected pieces, else the parts its surface folds into.
+    parent=<region id> lists what THAT region splits into, the same way (see _child_steps), so
+    a part can be found inside a mesh that holds several things."""
+    meshes = _part_meshes(top)
     regions = []
-    if len(meshes) > 1:
-        regions = [{"id": o.name, "obj": o, "box": _world_bbox(o), "what": f"'{o.name}'",
-                    "mat": o.active_material} for o in meshes]
+    names = {"slot": "faces", "piece": "piece", "seg": "section", "group": "section"}
+    if parent:
+        o, rest = _split_region(parent)
+        if o is None or o not in meshes:
+            return []
+        steps = _child_steps(o, rest)
+        regions = [_region_record(o, f"{rest}.{st_}" if rest else st_,
+                                  names[st_.rstrip("0123456789")]) for st_ in steps]
+    elif len(meshes) > 1:
+        regions = [_region_record(o, "", f"'{o.name}'") for o in meshes]
     elif meshes:
         o = meshes[0]
-        me = o.data
-        used = sorted({p.material_index for p in me.polygons})
-        if len(used) > 1 and len(me.materials) > 1:
-            for si in used:
-                faces = [p.index for p in me.polygons if p.material_index == si]
-                m = me.materials[si] if si < len(me.materials) else None
-                regions.append({"id": f"{o.name}#slot{si}", "obj": o,
-                                "box": _faces_box(o, faces), "what": "faces",
-                                "mat": m})
-        else:
-            pieces = _loose_pieces(o)
-            if 2 <= len(pieces) <= 16:
-                for k, faces in enumerate(pieces):
-                    regions.append({"id": f"{o.name}#piece{k}", "obj": o,
-                                    "box": _faces_box(o, faces), "what": "piece",
-                                    "mat": o.active_material})
+        regions = [_region_record(o, st_, names[st_.rstrip("0123456789")])
+                   for st_ in _child_steps(o)]
     if len(regions) < 2:
         return []
 
@@ -1119,14 +1485,40 @@ def _part_regions(top):
         d = r["box"][1] - r["box"][0]
         return max(d.x, 1e-4) * max(d.y, 1e-4) * max(d.z, 1e-4)
     if len(regions) > MAX_REGIONS:
-        regions = sorted(regions, key=vol, reverse=True)[:MAX_REGIONS]
-    lo = Vector((min(r["box"][0].x for r in regions), min(r["box"][0].y for r in regions),
-                 min(r["box"][0].z for r in regions)))
-    hi = Vector((max(r["box"][1].x for r in regions), max(r["box"][1].y for r in regions),
-                 max(r["box"][1].z for r in regions)))
+        # Too many to describe one by one. Keep whole families of matching pieces (40 bolts
+        # are one thing to choose, like 4 tyres), the families with the most surface first:
+        # a window pane is big but has almost no volume, so surface is the measure.
+        fam = {}
+        for r in regions:
+            d = sorted(max(x, 1e-5) for x in (r["box"][1] - r["box"][0]))
+            key = (r["mat"].name if r["mat"] else None,
+                   tuple(round(math.log(x) / math.log(1.12)) for x in d))
+            fam.setdefault(key, []).append(r)
+        area = {id(r): _region_area(r) for r in regions}
+        keep = []
+        for members in sorted(fam.values(),
+                              key=lambda ms: -sum(area[id(m)] for m in ms))[:MAX_FAMILIES]:
+            members = sorted(members, key=lambda m: -area[id(m)])[:40]
+            for m in members:
+                m["repeat"] = len(members) > 1  # one of many: never looked into on its own
+            keep += members
+        kept = {id(r) for r in keep}
+        regions = [r for r in regions if id(r) in kept]
+    # Where a part is, is said relative to the whole object, also inside a sub-part.
+    boxes = [_world_bbox(o) for o in meshes]
+    lo = Vector((min(b[0].x for b in boxes), min(b[0].y for b in boxes),
+                 min(b[0].z for b in boxes)))
+    hi = Vector((max(b[1].x for b in boxes), max(b[1].y for b in boxes),
+                 max(b[1].z for b in boxes)))
     ext = hi - lo
     total = sum(vol(r) for r in regions)
     biggest = max(regions, key=vol)
+    try:  # what is outer skin and what is hidden: the strongest clue to what a part IS
+        survey = _skin_survey(meshes)
+        total_top = _skin_total_top(survey) if survey else 0.0
+    except Exception:
+        traceback.print_exc()
+        survey = None
     for r in regions:
         b0, b1 = r["box"]
         size, c = b1 - b0, (b0 + b1) / 2
@@ -1154,17 +1546,33 @@ def _part_regions(top):
         if r is biggest:
             facts.append("the biggest part")
         look = _material_desc(r["obj"], short=True, mat=r["mat"]) if r["mat"] else "no material"
-        faces = None if "#" not in r["id"] else (
-            [p.index for p in r["obj"].data.polygons if p.material_index ==
-             int(r["id"].split("#slot")[1])] if "#slot" in r["id"] else None)
-        if "#piece" in r["id"]:
-            faces = _loose_pieces(r["obj"])[int(r["id"].split("#piece")[1])]
+        look += _material_names(r["mat"])
+        last = r["id"].partition("#")[2].split(".")[-1]
+        if last.startswith("group"):  # the name an artist or a rig gave these faces
+            g = int(last[5:])
+            if g < len(r["obj"].vertex_groups):
+                facts.insert(0, f"vertex group '{r['obj'].vertex_groups[g].name}'")
+        faces = r["faces"]
+        r["skin"] = ""
+        if survey and r["obj"].name in survey:
+            share = _skin_shares(survey, {r["obj"].name: range(len(r["obj"].data.polygons))
+                                          if faces is None else faces},
+                                 total_top).get(r["obj"].name)
+            if share:
+                r["skin"] = _skin_words(*share)
+                facts.append(r["skin"])
+        inner = [] if r.get("repeat") else _child_steps(r["obj"], r["id"].partition("#")[2])
+        if len(inner) >= 2:
+            kind = {"slot": "materials", "piece": "separate pieces", "seg": "sections",
+                    "group": "vertex groups"}[inner[0].rstrip("0123456789")]
+            facts.append(f"made of {len(inner)} {kind}")
+        r["inner"] = len(inner)
         r["where"] = " ".join(w for w in where if w)
         r["shape"] = _shape_words(size, _is_open(r["obj"], faces))
         r["look"] = look
         r["size"] = size
         r["desc"] = (f"{r['where']} {r['shape']}"
-                     f"{' ' + repr(r['obj'].name) if r['what'] != 'piece' and '#' not in r['id'] else ''}"
+                     f"{' ' + repr(r['obj'].name) if '#' not in r['id'] else ''}"
                      f"{' of ' + repr(r['obj'].name) if '#' in r['id'] else ''} "
                      f"({', '.join(facts)}); currently {look}")
     return regions
@@ -1173,9 +1581,9 @@ def _part_regions(top):
 def _shape_words(size, open_shell=False):
     """'upright thin rod', 'flat horizontal panel', 'open hollow shell', 'solid piece'."""
     (a, ax_a), (b, ax_b), (c, ax_c) = sorted([(size.x, "x"), (size.y, "y"), (size.z, "z")])
-    if c > 3.5 * max(b, 1e-6):
+    if c > 3.5 * max(b, 1e-6) and a >= 0.18 * max(b, 1e-6):
         return ("upright" if ax_c == "z" else "lying") + " thin rod"
-    if a < 0.18 * max(b, 1e-6):
+    if a < 0.18 * max(b, 1e-6):  # also when it is long and narrow: a strip of glass is a panel
         return ("flat horizontal" if ax_a == "z" else "flat upright") + " panel"
     return "open hollow shell" if open_shell else "solid piece"
 
@@ -1186,7 +1594,7 @@ def _is_open(obj, faces=None):
     me = obj.data
     if len(me.polygons) > PIECE_MAX_FACES:
         return False
-    key = {v.index: (round(v.co.x, 5), round(v.co.y, 5), round(v.co.z, 5)) for v in me.vertices}
+    key = _weld_ids(me)  # points at the same spot share a number (cached per mesh)
     count = {}
     polys = me.polygons if faces is None else [me.polygons[f] for f in faces]
     for p in polys:
@@ -1205,12 +1613,92 @@ MARK_COLORS = [("red", (0.9, 0.05, 0.05)), ("blue", (0.08, 0.25, 0.95)),
                ("navy", (0.03, 0.03, 0.35)), ("teal", (0.0, 0.42, 0.42))]
 
 
-def _part_candidates(top):
-    """What Jev chooses from: the parts of `top`, with matching repeats (4 legs, 2 wheels)
-    merged into one candidate, at most one per marking colour. Each: {ids, desc, color}."""
-    regions = _part_regions(top)
+# Words that single out one (or some) of several matching parts: 'the front-left leg', 'the
+# top shelf', 'the rear wheels', 'the third post'.
+MEMBER_HINT = re.compile(
+    r"\b(front|back|rear|left|right|top|bottom|upper|lower|middle|centre|center|central|"
+    r"first|second|third|fourth|fifth|last|nearest|farthest|furthest|highest|lowest|"
+    r"topmost|bottommost|leftmost|rightmost|frontmost|rearmost|outer|inner|corner|"
+    r"driver'?s?|passenger'?s?|\d+(st|nd|rd|th))\b", re.IGNORECASE)
+
+
+def _ordinal(n):
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def _member_cands(ms):
+    """Matching parts as candidates of their own, told apart by where each is AMONG THE
+    OTHERS: 'the front left one of 4', 'the 2nd of 5 from the bottom'. One marking colour
+    each, so at most as many as there are colours."""
+    ms = ms[:len(MARK_COLORS)]
+    words = [[] for _ in ms]
+    mids = [(m["box"][0] + m["box"][1]) / 2 for m in ms]
+    for axis, (low, high) in ((1, ("front", "back")), (0, ("left", "right")),
+                              (2, ("bottom", "top"))):
+        cs = [c[axis] for c in mids]
+        tol = max(0.5 * max(m["size"][axis] for m in ms), 0.04 * (max(cs) - min(cs)), 1e-4)
+        rows, last = [], None  # rows of parts that sit at the same place along this axis
+        for i in sorted(range(len(ms)), key=lambda i: cs[i]):
+            if last is None or cs[i] - last > tol:
+                rows.append([])
+            rows[-1].append(i)
+            last = cs[i]
+        n = len(rows)
+        if n < 2:
+            continue
+        for k, row in enumerate(rows):
+            if n == 2:
+                w = (low, high)[k] if axis != 2 else ("lower", "upper")[k]
+            elif n == 3:
+                w = (low, "middle", high)[k]
+            else:
+                w = f"{_ordinal(k + 1)} from the {low}"
+            for i in row:
+                words[i].append(w)
+    def phrase(ws):
+        plain = [w for w in ws if " from the " not in w]
+        count = [w for w in ws if " from the " in w]
+        if plain and count:
+            return f"the {' '.join(plain)} one, {' and '.join(count)},"
+        return f"the {' and '.join(count)}" if count else f"the {' '.join(plain)} one"
+    out = []
+    seen = {}
+    for ws in words:
+        seen[tuple(ws)] = seen.get(tuple(ws), 0) + 1
+    centre = sum(mids, Vector()) / len(mids)
+    for i, m in enumerate(ms):
+        w = phrase(words[i]) if words[i] else "one"
+        if not words[i] or seen[tuple(words[i])] > 1:  # e.g. parts in a ring: say it in metres
+            d = mids[i] - centre
+            w += (f" ({abs(d.x):.2f} m {'left' if d.x < 0 else 'right'}, {abs(d.y):.2f} m "
+                  f"{'in front' if d.y < 0 else 'behind'}, {abs(d.z):.2f} m "
+                  f"{'below' if d.z < 0 else 'above'} the middle of the group)")
+        s_ = m["size"]
+        out.append({"ids": [m["id"]], "color": MARK_COLORS[i][0], "member": True,
+                    "inner": bool(m.get("inner", 0) >= 2 and not m.get("repeat")),
+                    "desc": (f"{w} of the {len(ms)} matching {m['shape']}s "
+                             f"({s_.x:.2f} x {s_.y:.2f} x {s_.z:.2f} m"
+                             + (f", {m['skin']}" if m.get("skin") else "") +
+                             f"); currently {m['look']}")})
+    return out
+
+
+def _part_candidates(top, parent=""):
+    """What Jev chooses from: the parts of `top` (or of the region `parent` inside it), with
+    matching repeats (4 legs, 2 wheels) merged into one candidate, at most one per marking
+    colour. Each: {ids, desc, color, inner}; inner = can be looked into further. A candidate
+    that stands for several matching parts also carries them one by one ('members'), so
+    'the front-left leg' can be singled out. If the parts are ALL alike (a row of posts),
+    the candidates are those single parts themselves (each marked member=True)."""
+    regions = _part_regions(top, parent)
     if not regions:
         return []
+    if parent:
+        # Looking inside a part only makes sense if it really is several things: not one
+        # shell plus a few screws.
+        areas = [_region_area(r) for r in regions]
+        if max(areas) > 0.97 * sum(areas):
+            return []
     groups = []
     for r in regions:
         dims = sorted(r["size"])
@@ -1236,19 +1724,31 @@ def _part_candidates(top):
             s_ = ms[0]["size"]
             desc = (f"{len(ms)} matching {ms[0]['shape']}s, {s_.x:.2f} x {s_.y:.2f} x "
                     f"{s_.z:.2f} m each, at: " + "; ".join(m["where"] or "centre" for m in ms) +
+                    (f"; each {ms[0]['skin']}" if ms[0].get("skin") else "") +
                     f"; currently {ms[0]['look']}")
-        cands.append({"ids": [m["id"] for m in ms], "desc": desc, "color": MARK_COLORS[i][0]})
+        cands.append({"ids": [m["id"] for m in ms], "desc": desc, "color": MARK_COLORS[i][0],
+                      "inner": len(ms) == 1 and ms[0].get("inner", 0) >= 2})
+        if 2 <= len(ms) <= len(MARK_COLORS):
+            cands[-1]["members"] = _member_cands(ms)
+    if len(cands) == 1 and cands[0].get("members"):
+        return cands[0]["members"]  # nothing but matching parts: choose among them
     return cands if len(cands) >= 2 else []
 
 
-def render_part_marks(top, cands, res=512):
+def render_part_marks(top, cands, res=512, only=""):
     """Main thread. Pictures for Jev: the model alone in a throwaway scene, every candidate part
     painted one flat colour (cands[i]['color']), everything else light grey, seen from the
-    front-left and back-right. The user's scene and data are not touched."""
+    front-left and back-right. The user's scene and data are not touched.
+
+    only=<region id>: the candidates are parts INSIDE that region, so only it is drawn (the
+    rest of the model would hide them); its other faces stay grey."""
     import bmesh
     color = {rid: dict(MARK_COLORS)[c["color"]] for c in cands for rid in c["ids"]}
-    meshes = [o for o in [top, *top.children_recursive] if o.type == 'MESH' and
-              not o.get("v12_base_piece") and len(o.data.polygons)]
+    which = bool(cands) and all(c.get("member") for c in cands)
+    meshes = _part_meshes(top)
+    only_obj, only_rest = _split_region(only) if only else (None, "")
+    if only_obj is not None:
+        meshes = [o for o in meshes if o is only_obj]
     if not meshes:
         return []
     tmp = bpy.data.scenes.new("V12 Part Marks")
@@ -1266,15 +1766,17 @@ def render_part_marks(top, cands, res=512):
                     name, _, rest = rid.partition("#")
                     if name != o.name or not rest:
                         continue
-                    if rest.startswith("slot"):
-                        f = [p.index for p in me.polygons if p.material_index == int(rest[4:])]
-                    else:
-                        pcs = _loose_pieces(o)
-                        k = int(rest[5:])
-                        f = pcs[k] if k < len(pcs) else []
-                    buckets.setdefault(col, []).extend(f)
+                    try:
+                        f = _faces_of(o, rest)
+                    except ToolError:
+                        f = []
+                    buckets.setdefault(col, []).extend(f or [])
                 used = {f for v in buckets.values() if v for f in v}
-                rest_f = [p.index for p in me.polygons if p.index not in used]
+                scope = None
+                if only_obj is o and only_rest:
+                    scope = set(_faces_of(o, only_rest))
+                rest_f = [p.index for p in me.polygons if p.index not in used and
+                          (scope is None or p.index in scope)]
                 if rest_f:
                     buckets[(0.72, 0.72, 0.72)] = rest_f
             for col, faces in buckets.items():
@@ -1324,12 +1826,16 @@ def render_part_marks(top, cands, res=512):
         for i, (az, el, label) in enumerate([
                 (-40, 30, "from the front-left, above"), (140, 30, "from the back-right, above")]):
             _place_and_aim(cam, center + _dir_vector(az, el) * dist, center)
-            path = os.path.join(folder, f"{_safe_name(top.name)}_{i + 1}.png")
+            path = os.path.join(folder, f"{_safe_name(top.name)}"
+                                        f"{'_in_' + _safe_name(only) if only else ''}"
+                                        f"{'_which' if which else ''}_{i + 1}.png")
             tmp.render.filepath = path
             with _override():
                 bpy.ops.render.render(write_still=True, scene=tmp.name)
             with open(path, "rb") as f:
-                out.append({"label": f"The object {label}; each candidate part is painted one "
+                out.append({"label": (f"The object {label}" if not only else
+                                      f"ONE piece of the object, shown alone, {label}") +
+                                     "; each candidate part is painted one "
                                      "flat colour, everything else is light grey",
                             "path": path, "b64": base64.b64encode(f.read()).decode("ascii")})
     finally:
@@ -1376,12 +1882,17 @@ def _drain_main_calls():
             ev.set()
 
 
-def resolve_part(cfg, request, step, words, cands, usage, images=None):
+def resolve_part(cfg, request, step, words, cands, usage, images=None, inside="", among=""):
     """Jev decides which candidate(s) the user's words mean ('the bottle cap', 'the legs').
     With pictures, each candidate is named by its marking colour. One choice question plus a
     yes/no per candidate, so plural words can select several parts. Returns
     (region ids — [] means the whole object; confidence; top options; 'pictures'/'text';
-    unsure: bool)."""
+    unsure: bool).
+
+    inside=<description of a piece>: the candidates are the parts that piece is made of, and
+    the question becomes 'all of this piece, or only some of it?' ([] = all of it).
+    among=<description of a group of matching parts>: the candidates are those parts one by
+    one, and the question becomes 'all of them, or which?' ([] = all of them)."""
     keyed = {f"p{i + 1}": c for i, c in enumerate(cands)}
 
     def build(with_pics):
@@ -1389,17 +1900,35 @@ def resolve_part(cfg, request, step, words, cands, usage, images=None):
             (lambda c: "this part")
         crit = {k: (f"{name(c)} in the pictures: " if with_pics else "") + c["desc"]
                 for k, c in keyed.items()}
-        crit["whole"] = "The whole object: the words mean all of it, not one part."
+        if among:
+            crit["whole"] = ("All of them: the words mean every one of these matching parts, "
+                             "or you can't tell which of them they mean.")
+            ask = (f"The words '{words}' were matched to {among}. Do the words mean ALL of "
+                   "them, or only one or some of them — and then which? Choose single ones "
+                   "only if the words say where (front, back, left, right, top, bottom, first, "
+                   "last…) and that fits them and not the others. Judge by ")
+        elif inside:
+            crit["whole"] = ("All of this piece: the words mean the whole piece, or you can't "
+                             "tell that they mean only some of its parts.")
+            ask = (f"The words '{words}' were matched to one piece of the object. That piece is "
+                   "made of several parts. Do the words mean ALL of the piece, or only some of "
+                   "its parts — and then which? Choose a part only if the words clearly mean "
+                   "it and not the rest of the piece. Judge by ")
+        else:
+            crit["whole"] = "The whole object: the words mean all of it, not one part."
+            ask = f"Which part of the object do the words '{words}' mean? Judge by "
         qs = [("part", {"type": "choice", "criteria": crit, "instructions":
-                        f"Which part of the object do the words '{words}' mean? Judge by "
-                        + ("the pictures (each candidate has its own colour) and " if with_pics
-                           else "") + "where each part is, its shape and size."})]
+                        ask + ("the pictures (each candidate has its own colour) and "
+                               if with_pics else "") + "where each part is, its shape and "
+                                                      "size."})]
         for k, c in keyed.items():
             qs.append((f"in_{k}", {"type": "noul", "instructions":
                                    f"Is {name(c) if with_pics else k} ({c['desc'][:90]}) one of "
                                    f"the things the user calls '{words}'?"}))
         head = (f"User request: {request}\nThis step: {step}\nThe words to match: '{words}'\n"
-                "Candidate parts:\n" + "\n".join(f"{k}: {crit[k]}" for k in keyed))
+                + (f"What they were matched to: {among}\nThose parts, one by one:\n" if among
+                   else f"The piece they were matched to: {inside}\nIts parts:\n" if inside
+                   else "Candidate parts:\n") + "\n".join(f"{k}: {crit[k]}" for k in keyed))
         state = head
         if with_pics:
             state = [head + "\nTwo pictures follow."]
@@ -1436,6 +1965,67 @@ def resolve_part(cfg, request, step, words, cands, usage, images=None):
     return ids, conf, named, ("pictures" if with_pics else "text"), unsure
 
 
+MAX_PART_DEPTH = 3  # how many times a choice may be narrowed (looked into / singled out)
+
+
+def _all_members(cands):
+    return bool(cands) and all(c.get("member") for c in cands)
+
+
+def resolve_part_deep(cfg, request, step, words, cands, usage, images, sub, marks,
+                      report=None):
+    """resolve_part, then narrow the choice while there is reason to:
+    - look INSIDE the chosen part while it is made of several things (a mesh holding the
+      windows and the tyres; a table whose top and legs are one surface);
+    - single out ONE OR SOME of several matching parts, if the words say which ('the
+      front-left leg', 'the top shelf', 'the rear wheels') — only asked when they do.
+
+    sub(region id) -> the candidates inside that region ([] = it is one thing);
+    marks(candidates, region id) -> their pictures ('' = of the whole object). Both may run
+    on Blender's main thread. Returns resolve_part's tuple plus a trail:
+    [(the candidate that was narrowed, the candidates chosen from it)]."""
+    hint = bool(MEMBER_HINT.search(words or ""))
+    if _all_members(cands):
+        if not hint:  # nothing but matching parts, and no word says which: all of them
+            return [], 1.0, [], "text", False, []
+        ids, conf, top3, how, unsure = resolve_part(
+            cfg, request, step, words, cands, usage, images,
+            among=f"the object, which is {len(cands)} matching parts")
+    else:
+        ids, conf, top3, how, unsure = resolve_part(cfg, request, step, words, cands, usage,
+                                                    images)
+    trail = []
+    level, scope = cands, ""
+    for _ in range(MAX_PART_DEPTH):
+        chosen = next((c for c in level if c["ids"] == ids), None) if ids else None
+        if chosen is None:
+            break  # the whole object, or several different parts: nothing single to narrow
+        if len(ids) >= 2:
+            if not chosen.get("members") or not hint:
+                break
+            inner, where = chosen["members"], scope
+            kw = {"among": chosen["desc"].split("; currently")[0]}
+            say = f"Jev: all {len(ids)} of them, or which one is '{words}'…"
+        else:
+            if not chosen.get("inner"):
+                break
+            inner, where = sub(ids[0]), ids[0]
+            if not inner or (_all_members(inner) and not hint):
+                break
+            kw = {"inside": chosen["desc"].split("; currently")[0]}
+            say = f"Jev: is '{words}' all of that piece or only part of it…"
+        if report:
+            report(say)
+        got, c2, _, how2, unsure2 = resolve_part(cfg, request, step, words, inner, usage,
+                                                 marks(inner, where), **kw)
+        if not got or set(got) == set(ids):
+            break  # all of it
+        trail.append((chosen, [c for c in inner if set(c["ids"]) & set(got)]))
+        ids, conf, unsure, level, scope = got, min(conf, c2), unsure or unsure2, inner, where
+        how = how if how == how2 else "pictures and text"
+    return ids, conf, top3, how, unsure, trail
+
+
 def _region_string(ids):
     return "" if not ids else ids[0] if len(ids) == 1 else json.dumps(ids)
 
@@ -1452,19 +2042,22 @@ def _region_ids(region):
     return [region]
 
 
-def _marks_for(cfg, top_name, cands, cache=None):
+def _marks_for(cfg, top_name, cands, cache=None, only=""):
     """Pictures of the candidates (rendered on the main thread), or [] if pictures are off or
     can't be made — then Jev decides from the text alone."""
     if not cfg.get("part_views", True):
         return []
-    key = (top_name, tuple(tuple(c["ids"]) for c in cands))
+    key = (top_name, only, tuple(tuple(c["ids"]) for c in cands))
     if cache is not None and key in cache:
         return cache[key]
     res = int(min(640, max(320, cfg.get("view_res", 768))))
 
     def render():
         top = bpy.data.objects.get(top_name)
-        return render_part_marks(top, cands, res) if top is not None else []
+        if top is None:
+            return []
+        return render_part_marks(top, cands, res, only=only) if only else \
+            render_part_marks(top, cands, res)
     try:
         views = _call_on_main(render)
     except Exception as e:
@@ -1497,7 +2090,10 @@ def _region_for(obj, a):
     cfg = cfg_from_prefs()
     u = {"jev_calls": 0, "jev_tokens": 0}
     try:
-        ids, *_ = resolve_part(cfg, words, "", words, cands, u, _marks_for(cfg, top.name, cands))
+        ids, *_ = resolve_part_deep(
+            cfg, words, "", words, cands, u, _marks_for(cfg, top.name, cands),
+            sub=lambda rid: _part_candidates(top, rid),
+            marks=lambda cs, rid: _marks_for(cfg, top.name, cs, only=rid))
     except ServiceError as e:
         raise ToolError(f"Couldn't ask Jev which part is '{words}' ({e})")
     return _region_string(ids)
@@ -1512,20 +2108,13 @@ def _region_material(obj, region):
         o = obj if obj.type == 'MESH' else next(
             (x for x in obj.children_recursive if x.type == 'MESH'), None)
         return o.active_material if o is not None else None
-    name, _, rest = region.partition("#")
-    o = bpy.data.objects.get(name)
-    if o is None or o.type != 'MESH':
+    o, rest = _split_region(region)
+    if o is None:
         return None
-    if rest.startswith("slot"):
-        si = int(rest[4:])
-        return o.data.materials[si] if si < len(o.data.materials) else None
-    if rest.startswith("piece"):
-        pieces = _loose_pieces(o)
-        k = int(rest[5:])
-        if k < len(pieces):
-            si = o.data.polygons[pieces[k][0]].material_index
-            return o.data.materials[si] if si < len(o.data.materials) else None
-    return o.active_material
+    try:
+        return _majority_material(o, _faces_of(o, rest)) if rest else o.active_material
+    except ToolError:
+        return o.active_material
 
 
 def _region_objects(obj, region):
@@ -1572,16 +2161,200 @@ def _remember_materials(meshes):
                 pass
 
 
+def _region_face_map(obj, region):
+    """{mesh object: its face indices, or None for all of it} for a region string
+    ('' = the whole of obj). The one place where part ids become geometry."""
+    ids = _region_ids(region)
+    out = {}
+    if not ids:
+        for o in _region_objects(obj, ""):
+            out[o] = None
+        return out
+    for rid in ids:
+        o, rest = _split_region(rid)
+        if o is None:
+            raise ToolError(f"The part '{rid.partition('#')[0]}' isn't in the scene any more; "
+                            "plan it again")
+        faces = _faces_of(o, rest)
+        if faces is None:
+            out[o] = None
+        elif o not in out:
+            out[o] = list(faces)
+        elif out[o] is not None:
+            out[o] = out[o] + list(faces)
+    return out
+
+
 def _region_materials(obj, region):
     """Every material the region shows now (the ones an assignment would replace)."""
-    ids = _region_ids(region)
-    if ids:
-        mats = [_region_material(obj, r) for r in ids]
-    elif obj.type == 'MESH':
-        mats = list(obj.data.materials[:1])
-    else:
-        mats = [m for o in _region_objects(obj, "") for m in o.data.materials]
+    mats = []
+    try:
+        for o, faces in _region_face_map(obj, region).items():
+            me = o.data
+            if faces is None:
+                mats += list(me.materials)
+            else:
+                used = {me.polygons[f].material_index for f in faces}
+                mats += [me.materials[i] for i in sorted(used) if i < len(me.materials)]
+    except ToolError:
+        pass
     return list(dict.fromkeys(m for m in mats if m is not None))
+
+
+# --- which surfaces of a part: 'the top', 'the outside', 'the lower half' -------------------
+AREAS = {
+    "all": "The whole part. The usual case: the step names no particular side or area OF the "
+           "part. Words that only name the part itself ('the table top', 'the back panel', "
+           "'the front wheels', 'the upper shelf') mean all of that part.",
+    "outside": "Only its outside: the surfaces seen from around it, not its inside ('the "
+               "outside of the box', 'the exterior').",
+    "inside": "Only its inside or hidden surfaces ('the inside of the bowl', 'the interior').",
+    "top": "Only the surfaces facing up ('the top of the table', 'the upper face').",
+    "bottom": "Only the surfaces facing down ('the underside', 'the bottom of the shelf').",
+    "sides": "Only the upright surfaces all around, not the top or bottom ('the sides').",
+    "front": "Only the surfaces facing the front.",
+    "back": "Only the surfaces facing the back.",
+    "left": "Only the surfaces facing left.",
+    "right": "Only the surfaces facing right.",
+    "upper_half": "Only the upper half of the part, by height.",
+    "lower_half": "Only the lower half of the part, by height.",
+}
+AREA_WORDS = {"outside": "outside", "inside": "inside", "top": "top (faces looking up)",
+              "bottom": "underside (faces looking down)", "sides": "sides", "front": "front",
+              "back": "back", "left": "left side", "right": "right side",
+              "upper_half": "upper half", "lower_half": "lower half"}
+AREA_HINT = re.compile(r"\b(top|bottom|under(side|neath)?|sides?|front|back|rear|left|right|"
+                       r"inside|inner|interior|outside|outer|exterior|upper|lower|half|facing|"
+                       r"faces?)\b", re.IGNORECASE)
+
+
+def _object_directions(top):
+    """(front, left, up) in world space: a vehicle rig knows its front; otherwise V12's
+    convention (front = -Y, left = -X, up = +Z), the one the scene facts state."""
+    up = Vector((0, 0, 1))
+    front = Vector((0, -1, 0))
+    if top.type == 'ARMATURE' and top.get("v12_rig"):
+        try:
+            _, fwd = _rig_info(top)
+            f = top.matrix_world.to_3x3() @ fwd
+            f.z = 0
+            if f.length > 1e-6:
+                front = f.normalized()
+        except Exception:
+            pass
+    return front, front.cross(up).normalized(), up
+
+
+def _area_faces(obj, fmap, area):
+    """Narrow {mesh: faces} to one area of the part (see AREAS). Returns (fmap, words)."""
+    try:
+        top = _vehicle_rig(obj)
+    except ToolError:
+        top = _top_level(obj)
+    front, left, up = _object_directions(top)
+    axes = Matrix((left * -1, front * -1, up)).transposed()  # columns: side, length, up
+    survey = _skin_survey(_part_meshes(top), axes)
+    zs = []
+    for o, faces in fmap.items():
+        mw, me = o.matrix_world, o.data
+        zs += [(mw @ me.polygons[f].center).z
+               for f in (range(len(me.polygons)) if faces is None else faces)]
+    mid = (min(zs) + max(zs)) / 2 if zs else 0.0
+    facing = {"front": (front, SKIN_END), "back": (-front, SKIN_END),
+              "left": (left, SKIN_SIDE), "right": (-left, SKIN_SIDE)}
+    out, n_kept = {}, 0
+    for o, faces in fmap.items():
+        me, mw = o.data, o.matrix_world
+        nm = mw.to_3x3().inverted_safe().transposed()
+        flags = survey[o.name]["flags"] if survey and o.name in survey and \
+            len(survey[o.name]["flags"]) == len(me.polygons) else None
+        sign = _out_sign(o)
+        shut = _inside_faces(_part_meshes(top), o, faces) if area in ("outside", "inside") \
+            else None
+        if area in ("outside", "inside") and shut is None:
+            raise ToolError("The model is too large to tell its inside from its outside")
+        keep = []
+        for f in (range(len(me.polygons)) if faces is None else faces):
+            p = me.polygons[f]
+            fl = flags[f] if flags is not None else 15
+            if area in ("outside", "inside"):
+                ok = (f in shut) == (area == "inside")
+            elif area in ("upper_half", "lower_half"):
+                ok = ((mw @ p.center).z >= mid) == (area == "upper_half")
+            else:
+                n = nm @ p.normal * sign
+                if n.length_squared > 1e-20:
+                    n.normalize()
+                if area == "top":
+                    ok = n.dot(up) > 0.5 and fl & SKIN_TOP
+                elif area == "bottom":
+                    ok = n.dot(up) < -0.5 and fl & SKIN_UNDER
+                elif area == "sides":
+                    ok = abs(n.dot(up)) <= 0.5 and fl & (SKIN_END | SKIN_SIDE)
+                else:
+                    d, bit = facing[area]
+                    ok = n.dot(d) > 0.5 and fl & bit
+            if ok:
+                keep.append(f)
+        if keep:
+            out[o] = keep
+            n_kept += len(keep)
+    if not out:
+        raise ToolError(f"No surface of that part is its {AREA_WORDS[area]}"
+                        + ("" if survey else " (the model is too large to tell inside from "
+                                             "outside)"))
+    return out, f", only its {AREA_WORDS[area]} ({n_kept:,} faces)"
+
+
+def _assign_faces(o, faces, mat):
+    """Put mat on exactly these faces of mesh o. If they already have a material slot to
+    themselves, that slot is reused; otherwise they get a new one (the mesh is never cut)."""
+    me = o.data
+    n = len(me.polygons)
+    fs = set(faces)
+    if len(fs) >= n:
+        _set_all_slots(o, mat)
+        return
+    cur = [0] * n
+    me.polygons.foreach_get("material_index", cur)
+    idx = {cur[f] for f in fs}
+    if len(idx) == 1:
+        si = next(iter(idx))
+        if si < len(me.materials) and sum(1 for x in cur if x == si) == len(fs):
+            me.materials[si] = mat
+            me.update()
+            return
+    if not len(me.materials):
+        me.materials.append(None)
+    me.materials.append(mat)
+    si = len(me.materials) - 1
+    for f in fs:
+        cur[f] = si
+    me.polygons.foreach_set("material_index", cur)
+    me.update()
+
+
+def _region_words(rid, before=None):
+    """How a step's result names one region: 'piece 2 of X', 'section 1 of piece 3 of X'."""
+    name, _, rest = rid.partition("#")
+    if not rest:
+        return f"'{name}'"
+    words = []
+    for step in reversed(rest.split(".")):
+        kind = step.rstrip("0123456789")
+        k = int(step[len(kind):])
+        if kind == "slot":
+            words.append("the part" if len(rest.split(".")) == 1 else f"material {k + 1}")
+        elif kind == "group":
+            o = bpy.data.objects.get(name)
+            g = o.vertex_groups[k].name if o is not None and k < len(o.vertex_groups) else k
+            words.append(f"the faces of vertex group '{g}'")
+        else:
+            words.append(f"{'piece' if kind == 'piece' else 'section'} {k + 1}")
+    out = " of ".join(words) + f" of '{name}'"
+    if rest.startswith("slot") and "." not in rest:
+        out += f" that was {before.name if before else 'unpainted'}"
+    return out
 
 
 def _assign_part(obj, a, region, mat):
@@ -1590,101 +2363,47 @@ def _assign_part(obj, a, region, mat):
     spec = next((sp for sp in (_stripe_spec(m) for m in _region_materials(obj, region)
                                if m is not mat) if sp), None)
     _remember_materials(_region_objects(obj, region))
-    where = _assign_region(obj, region, mat)
+    where = _assign_region(obj, region, mat, a.get("area") or "all")
     words = (a.get("part") or "").strip()
     if words:
         mat["v12_part"] = words[:60]
     out = f"the {words} ({where})" if words and region else where
     if spec and not _see_through(mat):
         _build_stripes(mat, spec["frame"], spec["layout"], spec["color"], spec["width"],
-                       spec["gap"])
+                       spec["gap"], outside=spec["outside"], extent=spec["extent"])
         out += f"; the {_color_name(spec['color'])} stripes were kept on top"
     return out
 
 
-def _assign_region(obj, region, mat):
-    """Put mat on the region; returns words for the message. Only that region changes."""
+def _assign_region(obj, region, mat, area="all"):
+    """Put mat on the region (optionally only one area of it); returns words for the message.
+    Only those faces change."""
     ids = _region_ids(region)
-    if len(ids) > 1:  # several parts: pieces of one mesh share one new material slot
-        whole = [r for r in ids if "#" not in r]
-        done = [_assign_region(obj, r, mat) for r in whole]
-        by_obj = {}
-        for r in ids:
-            if "#" in r:
-                by_obj.setdefault(r.partition("#")[0], []).append(r)
-        for name, rs in by_obj.items():
-            o = bpy.data.objects.get(name)
-            if o is None or o.type != 'MESH':
-                raise ToolError(f"The part '{name}' isn't in the scene any more; plan it again")
-            me = o.data
-            faces = set()
-            for r in rs:
-                rest = r.partition("#")[2]
-                if rest.startswith("slot"):
-                    faces |= {p.index for p in me.polygons if p.material_index == int(rest[4:])}
-                else:
-                    pcs = _loose_pieces(o)
-                    k = int(rest[5:])
-                    if k >= len(pcs):
-                        raise ToolError(f"'{o.name}' has changed since planning; plan it again")
-                    faces |= set(pcs[k])
-            if not len(me.materials):
-                me.materials.append(None)
-            me.materials.append(mat)
-            si = len(me.materials) - 1
-            for p in me.polygons:
-                if p.index in faces:
-                    p.material_index = si
-            me.update()
-            done.append(f"{len(rs)} pieces of '{o.name}'")
-        return f"{len(ids)} parts (" + ", ".join(done) + ")"
-    if not region:
-        if obj.type == 'MESH':
-            _assign_material(obj, mat)
-            return f"'{obj.name}'"
-        meshes = _region_objects(obj, "")
-        if not meshes:
-            raise ToolError(f"'{obj.name}' ({obj.type.lower()}) has no surfaces to texture")
-        for o in meshes:
+    fmap = _region_face_map(obj, region)
+    if not fmap:
+        raise ToolError(f"'{obj.name}' ({obj.type.lower()}) has no surfaces to texture")
+    before = {rid: _region_material(obj, rid) for rid in ids}
+    note = ""
+    if area and area != "all":
+        fmap, note = _area_faces(obj, fmap, area)
+    for o, faces in fmap.items():
+        if faces is None:
             _set_all_slots(o, mat)
-        return f"all {len(meshes)} part(s) of '{obj.name}'"
-    name, _, rest = region.partition("#")
-    o = bpy.data.objects.get(name)
-    if o is None or o.type != 'MESH':
-        raise ToolError(f"The part '{name}' isn't in the scene any more; plan it again")
-    me = o.data
-    if not rest:
-        _set_all_slots(o, mat)
-        return f"'{o.name}'"
-    if rest.startswith("slot"):
-        si = int(rest[4:])
-        if si >= len(me.materials):
-            raise ToolError(f"'{o.name}' has changed since planning; plan it again")
-        old = me.materials[si]
-        me.materials[si] = mat
-        return f"the part of '{o.name}' that was {old.name if old else 'unpainted'}"
-    if rest.startswith("piece"):
-        pieces = _loose_pieces(o)
-        k = int(rest[5:])
-        if k >= len(pieces):
-            raise ToolError(f"'{o.name}' has changed since planning; plan it again")
-        faces = set(pieces[k])
-        idx = {me.polygons[f].material_index for f in faces}
-        rest_idx = {p.material_index for p in me.polygons if p.index not in faces}
-        si = next(iter(idx))
-        if len(idx) == 1 and si not in rest_idx and si < len(me.materials):
-            me.materials[si] = mat  # this piece already has a material of its own
         else:
-            if not len(me.materials):
-                me.materials.append(None)
-            me.materials.append(mat)
-            si = len(me.materials) - 1
-            for p in me.polygons:
-                if p.index in faces:
-                    p.material_index = si
-        me.update()
-        return f"piece {k + 1} of '{o.name}'"
-    raise ToolError(f"Unknown part '{region}'")
+            _assign_faces(o, faces, mat)
+    if not ids:
+        if obj.type == 'MESH':
+            return f"'{obj.name}'" + note
+        return f"all {len(fmap)} part(s) of '{obj.name}'" + note
+    if len(ids) == 1:
+        return _region_words(ids[0], before[ids[0]]) + note
+    whole = [f"'{r}'" for r in ids if "#" not in r]
+    inside = {}
+    for r in ids:
+        if "#" in r:
+            inside[r.partition("#")[0]] = inside.get(r.partition("#")[0], 0) + 1
+    done = whole + [f"{k} pieces of '{name}'" for name, k in inside.items()]
+    return f"{len(ids)} parts (" + ", ".join(done) + ")" + note
 
 
 def _per_world_meter(objs):
@@ -1727,6 +2446,8 @@ def _glass_settings(mat):
                            "[1, 1, 1] (clear) unless the user names a color for it",
                            (0.8, 0.8, 0.8)),
           "finish": P_choice("which surface finish best matches the request", FINISHES, "matte"),
+          "area": P_choice("which surfaces of that part (or object) this step means", AREAS,
+                           "all", when=AREA_HINT),
           "region": P_internal("the part of the object chosen while planning"),
       })
 def t_set_material(a, st):
@@ -1791,6 +2512,8 @@ def _mapping_chain(nt, x, y, coords="Object", scale=1.0, obj=None):
           "scale": P_num("pattern density: how many features per meter (e.g. 2 = 50 cm "
                          "bricks/cells, 10 = fine grain)", 4.0, 0.01, 1000.0),
           "finish": P_choice("which surface finish best matches the request", FINISHES, "matte"),
+          "area": P_choice("which surfaces of that part (or object) this step means", AREAS,
+                           "all", when=AREA_HINT),
           "region": P_internal("the part of the object chosen while planning"),
       })
 def t_procedural(a, st):
@@ -1859,21 +2582,268 @@ STRIPE_LAYOUTS = {
 _STRIPE_TAG = "V12Stripes"
 
 
-def _paint_target(obj):
-    """(meshes of the whole object/vehicle, top object or rig, the paint material).
-    The paint is the material covering the most surface, skipping see-through ones."""
+# --- which faces are the outside of an object ----------------------------------------------
+# A model-agnostic fact about any object made of meshes: each face either can be seen from
+# outside (from above, from an end or from a side) or is hidden underneath / inside. It is
+# worked out by casting rays against all the object's own meshes, so it needs no names, no
+# UVs and no guessing: the outer shell of a car, the lid of a box and the shade of a lamp all
+# come out as 'outside', a chassis, an engine bay and an interior as 'hidden'.
+OUTSIDE_ATTR = "v12_outside"          # face attribute written for the stripes' mask
+SKIN_TOP, SKIN_END, SKIN_SIDE, SKIN_UNDER = 1, 2, 4, 8
+SKIN_SEEN = SKIN_TOP | SKIN_END | SKIN_SIDE   # what counts as 'outside' for stripes and words
+SKIN_MAX_FACES = 400_000
+_SKIN_CACHE = {}
+
+
+_BVH_CACHE = {}
+
+
+def _object_bvh(meshes):
+    """(ray-casting tree of these meshes in world space, a tiny offset, their bounding size),
+    cached while nothing moves or changes."""
+    from mathutils.bvhtree import BVHTree
+    key = tuple((o.name, o.data.as_pointer(), len(o.data.polygons), len(o.data.vertices),
+                 tuple(round(v, 4) for row in o.matrix_world for v in row)) for o in meshes)
+    if key not in _BVH_CACHE:
+        verts, polys = [], []
+        for o in meshes:
+            mw, base = o.matrix_world, len(verts)
+            verts.extend(mw @ v.co for v in o.data.vertices)
+            polys.extend([base + i for i in p.vertices] for p in o.data.polygons)
+        lo = Vector((min(v.x for v in verts), min(v.y for v in verts), min(v.z for v in verts)))
+        hi = Vector((max(v.x for v in verts), max(v.y for v in verts), max(v.z for v in verts)))
+        if len(_BVH_CACHE) > 4:
+            _BVH_CACHE.clear()
+        _BVH_CACHE[key] = (BVHTree.FromPolygons(verts, polys), max(1e-5, 2e-4 * (hi - lo).length),
+                           (hi - lo).length)
+    return (key, *_BVH_CACHE[key])
+
+
+def _hemisphere():
+    """13 directions spread over a hemisphere around +Z (one straight out, the rest tilted)."""
+    out = [(0.0, 0.0, 1.0)]
+    for el, n, turn in ((58.0, 6, 0.0), (22.0, 6, 0.5)):
+        e = math.radians(el)
+        for i in range(n):
+            az = 2 * math.pi * (i + turn) / n
+            out.append((math.cos(e) * math.cos(az), math.cos(e) * math.sin(az), math.sin(e)))
+    return out
+
+
+_HEMI = _hemisphere()
+_ENCLOSED_CACHE = {}
+
+
+def _enclosed(meshes, o, faces=None):
+    """{face index: how shut-in the face is, 0-1}: the share of the directions in front of it
+    that run into the object itself. The inside of a bowl, a box or a cabin scores high
+    (most ways out are blocked by its own walls); an outer surface scores near 0. This is what
+    'the inside' and 'the outside' of a part mean, also for an open container whose inside
+    can be seen from above. None if there's too much geometry."""
+    meshes = [x for x in meshes if x.type == 'MESH' and len(x.data.polygons)]
+    if o not in meshes or sum(len(x.data.polygons) for x in meshes) > SKIN_MAX_FACES:
+        return None
+    key, bvh, eps, _ = _object_bvh(meshes)
+    ck = (key, o.name, None if faces is None else (hash(tuple(faces)), len(faces)))
+    if ck in _ENCLOSED_CACHE:
+        return _ENCLOSED_CACHE[ck]
+    me, mw = o.data, o.matrix_world
+    nm = mw.to_3x3().inverted_safe().transposed()
+    fs = range(len(me.polygons)) if faces is None else faces
+    # Which way is 'out'? Some exported meshes have every normal pointing inward.
+    sign = _out_sign(o)
+    out = {}
+    for f in fs:
+        p = me.polygons[f]
+        n = nm @ p.normal * sign
+        if n.length_squared < 1e-20:
+            out[f] = 0.0
+            continue
+        n.normalize()
+        t = n.orthogonal().normalized()
+        b = n.cross(t)
+        start = mw @ p.center + n * eps
+        hit = sum(1 for x, y, z in _HEMI
+                  if bvh.ray_cast(start, t * x + b * y + n * z)[0] is not None)
+        out[f] = hit / len(_HEMI)
+    if len(_ENCLOSED_CACHE) > 8:
+        _ENCLOSED_CACHE.clear()
+    _ENCLOSED_CACHE[ck] = out
+    return out
+
+
+def _inside_faces(meshes, o, faces=None):
+    """The faces of o (or of these faces of it) that are its INSIDE: every face that is clearly
+    shut in, plus the surface that continues from those and is still partly shut in. The
+    spreading matters at an opening: the inner wall of a bowl just under its rim sees half
+    the sky, yet it is one surface with the rest of the inside. None if too much geometry."""
+    shut = _enclosed(meshes, o, faces)
+    if shut is None:
+        return None
+    me = o.data
+    weld = _weld_ids(me)
+    fs = list(shut)
+    inside = {f for f in fs if shut[f] >= 0.5}
+    if not inside:
+        return set()
+    by_edge = {}
+    for f in fs:
+        if shut[f] < 0.15:
+            continue
+        vs = me.polygons[f].vertices
+        for i in range(len(vs)):
+            a, b = weld[vs[i]], weld[vs[i - 1]]
+            by_edge.setdefault((a, b) if a < b else (b, a), []).append(f)
+    near = {}
+    for users in by_edge.values():
+        for f in users:
+            near.setdefault(f, set()).update(x for x in users if x != f)
+    todo = list(inside)
+    while todo:
+        f = todo.pop()
+        for g in near.get(f, ()):
+            if g not in inside:
+                inside.add(g)
+                todo.append(g)
+    return inside
+
+
+def _skin_survey(meshes, axes=None):
+    """{mesh name: {'flags': [...], 'area': [...], 'center': [...]}} per face, in world space.
+    flags: SKIN_TOP = nothing above it, SKIN_END / SKIN_SIDE = nothing in front or behind /
+    beside it (along the axes' length / width), SKIN_UNDER = nothing below it. No SKIN_SEEN
+    bit = underneath or inside. `axes` is a 3x3
+    whose columns are the object's side, length and up directions (default: world X, Y, Z).
+    None if there's too much geometry to survey quickly."""
+    meshes = [o for o in meshes if o.type == 'MESH' and len(o.data.polygons)]
+    if not meshes or sum(len(o.data.polygons) for o in meshes) > SKIN_MAX_FACES:
+        return None
+    axes = axes or Matrix.Identity(3)
+    side, along, up = (axes.col[i].normalized() for i in range(3))
+    key = (tuple((o.name, o.data.as_pointer(), len(o.data.polygons), len(o.data.vertices),
+                  tuple(round(v, 4) for row in o.matrix_world for v in row)) for o in meshes),
+           tuple(round(v, 3) for v in (*side, *along, *up)))
+    if key in _SKIN_CACHE:
+        return _SKIN_CACHE[key]
+    _, bvh, eps, diag = _object_bvh(meshes)
+    big = (0.03 * diag) ** 2  # faces this large are probed at several points
+    probes = ((SKIN_TOP, up), (SKIN_END, along), (SKIN_END, -along),
+              (SKIN_SIDE, side), (SKIN_SIDE, -side), (SKIN_UNDER, -up))
+    out = {}
+    for o in meshes:
+        mw = o.matrix_world
+        nm = mw.to_3x3().inverted_safe().transposed()
+        sx, sy, sz = mw.to_scale()
+        k = abs(sx * sy * sz) ** (2 / 3)
+        me = o.data
+        flags, areas, centers = [], [], []
+        for p in me.polygons:
+            c = mw @ p.center
+            n = nm @ p.normal
+            if n.length_squared > 1e-20:
+                n.normalize()
+            area = p.area * k
+            spots = None
+            f = 0
+            for bit, d in probes:
+                if f & bit:
+                    continue
+                facing = n.dot(d)
+                if abs(facing) < 0.15:      # edge-on to this direction: can't be seen from it
+                    continue
+                # Start just off the face on the side that looks along d (whichever way its
+                # normal happens to point: exported models often have flipped normals).
+                off = (n if facing > 0 else -n) * eps
+                if bvh.ray_cast(c + off, d)[0] is None:
+                    f |= bit
+                elif area > big:
+                    # A big face (a low-poly hood with the cabin sitting on its middle) can
+                    # be covered at its centre and open elsewhere: try towards its corners
+                    # and edges too. Seen from anywhere = outside.
+                    if spots is None:
+                        vs = [mw @ me.vertices[i].co for i in p.vertices]
+                        spots = [c + (v - c) * 0.7 for v in vs] + \
+                                [c + ((vs[i] + vs[i - 1]) / 2 - c) * 0.7 for i in range(len(vs))]
+                    if any(bvh.ray_cast(q + off, d)[0] is None for q in spots):
+                        f |= bit
+            flags.append(f)
+            areas.append(area)
+            centers.append(c)
+        out[o.name] = {"flags": flags, "area": areas, "center": centers}
+    if len(_SKIN_CACHE) > 6:
+        _SKIN_CACHE.clear()
+    _SKIN_CACHE[key] = out
+    return out
+
+
+def _skin_words(share, top_cover=0.0):
+    """Plain words for how much of a part is outer skin (for Jev, the planner and the checks)."""
+    words = (f"outer surface ({share:.0%} of it can be seen from outside)" if share >= 0.6 else
+             f"partly hidden ({share:.0%} of it can be seen from outside)" if share >= 0.2 else
+             f"hidden inside or underneath ({share:.0%} of it can be seen from outside)")
+    if top_cover >= 0.2:
+        words += f", {top_cover:.0%} of what you see from above"
+    return words
+
+
+def _skin_total_top(survey):
+    return sum(a for d in survey.values() for f, a in zip(d["flags"], d["area"])
+               if f & SKIN_TOP)
+
+
+def _skin_shares(survey, faces_by_mesh=None, total_top=None):
+    """(share of the area that is outside, its top-visible area) for whole meshes or for the
+    given {mesh name: face indices}; plus the whole object's top-visible area."""
+    if total_top is None:
+        total_top = _skin_total_top(survey)
+    out = {}
+    for name, d in survey.items():
+        idx = range(len(d["flags"])) if faces_by_mesh is None else faces_by_mesh.get(name)
+        if idx is None:
+            continue
+        area = sum(d["area"][i] for i in idx)
+        seen = sum(d["area"][i] for i in idx if d["flags"][i] & SKIN_SEEN)
+        top = sum(d["area"][i] for i in idx if d["flags"][i] & SKIN_TOP)
+        out[name] = (seen / area if area > 1e-12 else 0.0,
+                     top / total_top if total_top > 1e-12 else 0.0)
+    return out
+
+
+def _paintable(m):
+    """Has a Principled BSDF and isn't see-through (glass is never striped)."""
+    b = next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) \
+        if m is not None and m.node_tree else None
+    return b is not None and not _see_through(m)
+
+
+def _paint_rgb(m):
+    """The plain paint colour of a material, looking under any V12 stripes; None if its colour
+    comes from a texture or other nodes."""
+    b = next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    sock = b.inputs["Base Color"]
+    if sock.is_linked and sock.links[0].from_node.name == f"{_STRIPE_TAG} Mix":
+        sock = next(x for x in sock.links[0].from_node.inputs if x.identifier == "A_Color")
+    return None if sock.is_linked else tuple(sock.default_value[:3])
+
+
+def _stripe_scope(obj):
+    """(top object or rig, every mesh of it, the meshes that may be painted)."""
     try:
         top = _vehicle_rig(obj)
     except ToolError:
         top = _top_level(obj)
     meshes = [o for o in [top, *top.children_recursive] if o.type == 'MESH' and
-              not o.get("v12_base_piece")]
-    pool = [obj] if obj.type == 'MESH' else meshes
+              not o.get("v12_base_piece") and len(o.data.polygons)]
+    return top, meshes, ([obj] if obj.type == 'MESH' else meshes)
+
+
+def _paint_target(obj):
+    """(meshes of the whole object/vehicle, top object or rig, the paint material) by sheer
+    area. Only the fallback now: stripes choose their paint from the outer skin."""
+    top, meshes, pool = _stripe_scope(obj)
     area = {}
     for o in pool:
         me = o.data
-        if not me.materials:
-            continue
         sx, sy, sz = o.matrix_world.to_scale()
         k = abs(sx * sy * sz) ** (2 / 3)
         for poly in me.polygons:
@@ -1881,18 +2851,66 @@ def _paint_target(obj):
                 m = me.materials[poly.material_index]
                 if m is not None:
                     area[m] = area.get(m, 0.0) + poly.area * k
-    def clear(m):
-        b = next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) \
-            if m.node_tree else None
-        for name in ("Transmission Weight", "Transmission"):
-            if b is not None and name in b.inputs and b.inputs[name].default_value > 0.5:
-                return False
-        return b is not None
-    ranked = sorted((m for m in area if clear(m)), key=lambda m: -area[m])
+    ranked = sorted((m for m in area if _paintable(m)), key=lambda m: -area[m])
     if not ranked:
         raise ToolError(f"'{obj.name}' has no paint material to put stripes on; give it a "
                         "color first")
     return meshes, top, ranked[0]
+
+
+def _stripe_paints(pool, survey, frame, lay, half):
+    """Which materials the stripes belong on: whatever covers the OUTSIDE of the object where
+    the stripes will run (seen from above or from the ends; from the sides for a band).
+    Returns ([materials, the main one first], {material: striped area}, (zmin, zmax, length)).
+
+    This replaces 'the material covering the most surface', which on a detailed model is the
+    chassis and interior, not the paint."""
+    inv = frame.matrix_world.inverted_safe()
+    want = SKIN_TOP | (SKIN_SIDE if lay == "band" else SKIN_END)
+    ax, run = (1, 0) if lay == "band" else (0, 1)   # across the stripes / along them
+    score, span = {}, {}
+    for o in pool:
+        d = survey.get(o.name)
+        if d is None:
+            continue
+        mats = o.data.materials
+        ok = [m is not None and _paintable(m) for m in mats]
+        local = inv @ o.matrix_world
+        pts = None
+        for p, f, area, c in zip(o.data.polygons, d["flags"], d["area"], d["center"]):
+            if not f & want or p.material_index >= len(mats) or not ok[p.material_index]:
+                continue
+            if pts is None:  # this mesh's vertices in the stripes' own space, once
+                pts = [local @ v.co for v in o.data.vertices]
+            # How much of the face lies under the stripes: by its extent across them, not
+            # by its centre (a low-poly hood is one face much wider than a stripe).
+            across = [pts[i][ax] for i in p.vertices]
+            a0, a1 = min(across), max(across)
+            cover = min(a1, half) - max(a0, -half)
+            if cover <= 0:
+                continue
+            m = mats[p.material_index]
+            score[m] = score.get(m, 0.0) + area * (cover / (a1 - a0) if a1 - a0 > 1e-9 else 1.0)
+            along = [pts[i][run] for i in p.vertices]
+            sp = span.setdefault(m, [c.z, c.z, min(along), max(along)])
+            sp[0], sp[1] = min(sp[0], c.z), max(sp[1], c.z)
+            sp[2], sp[3] = min(sp[2], *along), max(sp[3], *along)
+    if not score:
+        return [], {}, None
+    best = max(score, key=score.get)
+    mine = [m for m in score if m.get("v12_made") and score[m] >= 0.25 * score[best]]
+    if mine:  # the paint V12 itself just put on (the step before 'add a stripe')
+        best = max(mine, key=score.get)
+    rgb = _paint_rgb(best)
+    chosen = [best]
+    for m in sorted(score, key=score.get, reverse=True):
+        other = _paint_rgb(m) if m is not best else None
+        if m is not best and score[m] >= 0.1 * score[best] and rgb and other and \
+                sum((x - y) ** 2 for x, y in zip(rgb, other)) ** 0.5 < 0.12:
+            chosen.append(m)  # the same paint under another name (hood and roof, say)
+    sp = [span[m] for m in chosen]
+    return chosen, score, (min(x[0] for x in sp), max(x[1] for x in sp),
+                           max(x[3] for x in sp) - min(x[2] for x in sp))
 
 
 def _stripe_frame(top, meshes, name):
@@ -1966,8 +2984,11 @@ def _remove_stripes(mat):
 @tool("add_stripes", "texturing", "markings",
       "Paint stripes ONTO an object's existing paint, keeping the paint underneath: racing "
       "stripes or a centre stripe running front to back down the middle, or a band across. "
-      "Lined up with the object's (or vehicle's) length and centre line; works on whole cars "
-      "made of many parts without needing UVs.",
+      "Lined up with the object's (or vehicle's) length and centre line, and painted only on "
+      "its OUTSIDE (top, front and back as seen from outside; never the underside or the "
+      "interior); works on whole cars made of many parts without needing UVs. Adding stripes "
+      "again REPLACES the old ones, so this is also how to fix, recolor, widen or redo "
+      "stripes.",
       params={
           "object": P_obj("the object or vehicle to stripe (for a vehicle: its rig, body or "
                           "any part)"),
@@ -1979,13 +3000,16 @@ def _remove_stripes(mat):
       })
 def t_add_stripes(a, st):
     obj = a["object"]
-    meshes, top, mat = _paint_target(obj)
+    top, meshes, pool = _stripe_scope(obj)
+    if not meshes:
+        raise ToolError(f"'{obj.name}' has no mesh to put stripes on")
+    every = {m for o in meshes for m in o.data.materials if m is not None and m.node_tree}
     if a["layout"] == "remove":
-        mats = {m for o in meshes for m in o.data.materials if m is not None}
-        n = sum(_remove_stripes(m) for m in mats)
+        n = sum(bool(_remove_stripes(m)) for m in every)
         if not n:
             raise ToolError(f"There are no V12 stripes on '{top.name}' to remove")
         _drop_stripe_frames(top)
+        _drop_outside_marks(meshes)
         return f"Removed the stripes from {n} material(s) of '{top.name}'", top
     _remember_materials(meshes)
     frame, width, length = _stripe_frame(top, meshes, f"{top.name} Stripes")
@@ -1996,22 +3020,75 @@ def t_add_stripes(a, st):
     if lay != "band" and (gap + 2 * w if lay == "twin" else w) > width * 0.95:
         raise ToolError(f"Stripes {w:.2f} m wide won't fit on '{top.name}' "
                         f"({width:.2f} m across)")
-    _build_stripes(mat, frame, lay, a["color"], w, gap)
+    half = gap / 2 + w if lay == "twin" else w / 2
+    axes = frame.matrix_world.to_3x3()
+    survey = _skin_survey(meshes, axes)
+    paints, score, extent = _stripe_paints(pool, survey, frame, lay, half) if survey else \
+        ([], {}, None)
+    outside = bool(paints)
+    if not paints:  # nothing found on the outside (or too much geometry): the biggest paint
+        paints = [_paint_target(obj)[2]]
+    older = [m.name for m in every if m not in paints and _remove_stripes(m)]
+    if outside:
+        _mark_outside(meshes, survey)
+    for m in paints:
+        _build_stripes(m, frame, lay, a["color"], w, gap, outside=outside, extent=extent)
     c = _color_name(a["color"])
     words = {"twin": f"{c} twin racing stripes", "center": f"a {c} centre stripe",
              "band": f"a {c} band"}[lay]
-    users = [o.name for o in meshes if mat.name in [m.name for m in o.data.materials if m]]
     size = (f"each {w:.2f} m wide, {gap:.2f} m apart" if lay == "twin" else f"{w:.2f} m wide")
     run = "across the middle" if lay == "band" else "front to back along the centre line"
-    return (f"Painted {words} ({size}) {run} onto '{mat.name}', the "
-            f"paint of {len(users)} part(s) of '{top.name}'; the paint underneath is kept, and "
-            f"the stripes stay if you repaint it. Move, rotate or scale the empty "
-            f"'{frame.name}' to adjust them"), top
+    users = [o.name for o in meshes if any(m in paints for m in o.data.materials)]
+    on = ", ".join(f"'{m.name}'" for m in paints)
+    msg = (f"Painted {words} ({size}) {run} onto {on}, the paint of "
+           f"{', '.join(users[:3])}{' and more' if len(users) > 3 else ''}")
+    if outside:
+        msg += (f": only on the outside of '{top.name}' as seen from above and from "
+                f"{'the sides' if lay == 'band' else 'the ends'} "
+                f"({sum(score[m] for m in paints):.2f} m² between z {extent[0]:.2f} and "
+                f"{extent[1]:.2f} m, {extent[2]:.2f} m long); nothing underneath or inside is "
+                "painted")
+    else:
+        msg += (" (V12 couldn't tell this object's outside from its inside, so the stripes go "
+                "right through it)")
+    if older:
+        msg += f". Removed the earlier stripes from {', '.join(repr(n) for n in older[:3])}"
+    return (msg + f". The paint underneath is kept, and the stripes stay if you repaint it. "
+                  f"To nudge them, move, rotate or scale the empty '{frame.name}'; to change "
+                  "what they cover, add the stripes again"), top
 
 
-def _build_stripes(mat, frame, lay, color, w, gap):
+def _mark_outside(meshes, survey):
+    """Write the survey onto the meshes as a face attribute the stripe shader reads:
+    1 = outside (seen from above, an end or a side), 0 = underneath or inside. It's ordinary
+    mesh data: visible in the Spreadsheet, editable, saved with the file."""
+    for o in meshes:
+        d = survey.get(o.name)
+        me = o.data
+        if d is None or len(d["flags"]) != len(me.polygons):
+            continue
+        attr = me.attributes.get(OUTSIDE_ATTR)
+        if attr is not None and (attr.domain != 'FACE' or attr.data_type != 'FLOAT'):
+            me.attributes.remove(attr)
+            attr = None
+        if attr is None:
+            attr = me.attributes.new(OUTSIDE_ATTR, 'FLOAT', 'FACE')
+        attr.data.foreach_set("value", [1.0 if f & SKIN_SEEN else 0.0 for f in d["flags"]])
+        me.update()
+
+
+def _drop_outside_marks(meshes):
+    for o in meshes:
+        attr = o.data.attributes.get(OUTSIDE_ATTR) if o.type == 'MESH' else None
+        if attr is not None:
+            o.data.attributes.remove(attr)
+
+
+def _build_stripes(mat, frame, lay, color, w, gap, outside=False, extent=None):
     """The stripe node group on one material: a mask measured in the frame empty's space,
-    mixed over whatever feeds Base Color. Replaces earlier V12 stripes on that material."""
+    mixed over whatever feeds Base Color. Replaces earlier V12 stripes on that material.
+    outside=True multiplies the mask by the meshes' 'v12_outside' face attribute, so only
+    faces that can be seen from outside are painted."""
     nt = mat.node_tree
     bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
     if bsdf is None:
@@ -2062,10 +3139,17 @@ def _build_stripes(mat, frame, lay, color, w, gap):
     nt.links.new(lo_, mr.inputs["From Min"])
     nt.links.new(hi_, mr.inputs["From Max"])
     mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = 1.0, 0.0
-    mix = node("ShaderNodeMix", "Mix", -300, 0, data_type='RGBA', blend_type='MIX')
+    mask = mr.outputs["Result"]
+    if outside:
+        at = node("ShaderNodeAttribute", "Outside faces only", -560, -300,
+                  attribute_type='GEOMETRY', attribute_name=OUTSIDE_ATTR)
+        mask = math("Only on the outside (mute to paint through)", 'MULTIPLY', -380, -160,
+                    mask, at.outputs["Fac"])
+    mix = node("ShaderNodeMix", "Mix", -300 + (140 if outside else 0), 0, data_type='RGBA',
+               blend_type='MIX')
     mix.name = f"{_STRIPE_TAG} Mix"
     sock = {s.identifier: s for s in mix.inputs}
-    nt.links.new(mr.outputs["Result"], sock["Factor_Float"])
+    nt.links.new(mask, sock["Factor_Float"])
     base = bsdf.inputs["Base Color"]
     if base.is_linked:  # keep the paint, textured or not, underneath
         nt.links.new(base.links[0].from_socket, sock["A_Color"])
@@ -2078,9 +3162,12 @@ def _build_stripes(mat, frame, lay, color, w, gap):
                          f"'{frame.name}' empty to shift them"
     for n in nodes:
         n.parent = fr
-    mat["v12_stripes"] = json.dumps({"layout": lay, "color": _color_name(color),
-                                     "width": round(w, 3), "gap": round(gap, 3),
-                                     "frame": frame.name})
+    info = {"layout": lay, "color": _color_name(color), "width": round(w, 3),
+            "gap": round(gap, 3), "frame": frame.name, "outside": bool(outside)}
+    if extent:
+        info["z"] = [round(extent[0], 2), round(extent[1], 2)]
+        info["length"] = round(extent[2], 2)
+    mat["v12_stripes"] = json.dumps(info)
 
 
 def _stripe_spec(mat):
@@ -2102,7 +3189,9 @@ def _stripe_spec(mat):
         gv = nt.nodes.get(f"{_STRIPE_TAG} Gap between stripes (m)")
         return {"layout": info["layout"], "color": rgb, "frame": frame,
                 "width": wv.outputs[0].default_value if wv else info["width"],
-                "gap": gv.outputs[0].default_value if gv else info["gap"]}
+                "gap": gv.outputs[0].default_value if gv else info["gap"],
+                "outside": nt.nodes.get(f"{_STRIPE_TAG} Outside faces only") is not None,
+                "extent": (*info["z"], info["length"]) if info.get("z") else None}
     except (ValueError, KeyError, StopIteration, TypeError):
         return None
 
@@ -2172,6 +3261,8 @@ def t_restore_materials(a, st):
             stripes += bool(_remove_stripes(m))
     frames = sum(_drop_stripe_frames(t) for t in ([top] if top is not None else
                                                   [o for o in group if o.parent is None]))
+    if stripes or frames:
+        _drop_outside_marks(meshes)
     name = f"'{top.name}'" if top is not None else "the scene"
     if not restored and not stripes and not frames:
         raise ToolError(
@@ -2222,6 +3313,8 @@ def t_restore_materials(a, st):
           }, "box"),
           "scale": P_num("for box: how many times the image repeats per meter; for uv: how "
                          "many times it repeats across the UV map", 1.0, 0.001, 1000),
+          "area": P_choice("which surfaces of that part (or object) this step means", AREAS,
+                           "all", when=AREA_HINT),
           "region": P_internal("the part of the object chosen while planning"),
       })
 def t_apply_image(a, st):
@@ -2306,6 +3399,8 @@ def prepare_image_texture(cfg, request, step, args, usage, report):
               "uv": "Follow the object's UV map: for models whose UVs were made for "
                     "texturing.",
           }, "box"),
+          "area": P_choice("which surfaces of that part (or object) this step means", AREAS,
+                           "all", when=AREA_HINT),
           "region": P_internal("the part of the object chosen while planning"),
           "asset": P_internal("the library texture chosen while planning"),
           "candidates": P_internal("every texture found, for the thumbnail picker"),
@@ -2411,8 +3506,9 @@ UV_METHODS = {
 V12_UV_NAME = "V12 UVs"
 
 
-def _uv_stats(obj):
-    """Islands, share of the 0-1 texture space used, stretch and out-of-bounds faces."""
+def _uv_stats(obj, faces=None):
+    """Islands, share of the 0-1 texture space used, stretch and out-of-bounds faces: of the
+    whole mesh, or of only these faces of it."""
     import bmesh
     bm = bmesh.new()
     bm.from_mesh(obj.data)
@@ -2421,6 +3517,7 @@ def _uv_stats(obj):
         bm.free()
         return None
     bm.faces.ensure_lookup_table()
+    only = None if faces is None else set(faces)
     parent = list(range(len(bm.faces)))
 
     def find(i):
@@ -2432,23 +3529,38 @@ def _uv_stats(obj):
     def same(l1, l2):
         return (l1[uv].uv - l2[uv].uv).length_squared < 1e-10
 
-    for e in bm.edges:
-        lf = e.link_loops
-        if len(lf) != 2:
+    # Two faces belong to one island if they meet along an edge and agree on its UVs there.
+    # Edges are matched by where they are, not by shared points: exported models give every
+    # face its own copies of its corner points.
+    def spot(v):
+        return (round(v.co.x, 5), round(v.co.y, 5), round(v.co.z, 5))
+    sides = {}
+    for f in bm.faces:
+        if only is not None and f.index not in only:
             continue
-        a, b = lf
-        # loops on a shared edge run in opposite directions in the two faces
-        if same(a, b.link_loop_next) and same(a.link_loop_next, b):
+        for l in f.loops:
+            k = tuple(sorted((spot(l.vert), spot(l.link_loop_next.vert))))
+            sides.setdefault(k, []).append(l)
+    for ls in sides.values():
+        if len(ls) != 2:
+            continue
+        a, b = ls
+        # the two faces run along a shared edge in opposite directions (or the same, if one
+        # of them is flipped)
+        if (same(a, b.link_loop_next) and same(a.link_loop_next, b)) or \
+                (same(a, b) and same(a.link_loop_next, b.link_loop_next)):
             ra, rb = find(a.face.index), find(b.face.index)
             if ra != rb:
                 parent[ra] = rb
-    islands = len({find(i) for i in range(len(bm.faces))})
+    islands = len({find(i) for i in (range(len(bm.faces)) if only is None else only)})
     uv_area, ratios, outside = 0.0, [], 0
     for f in bm.faces:
+        if only is not None and f.index not in only:
+            continue
         pts = [l[uv].uv for l in f.loops]
-        ar = 0.0
-        for i in range(1, len(pts) - 1):
-            ar += abs((pts[i] - pts[0]).cross(pts[i + 1] - pts[0])) / 2
+        # the outline's own area (a fan of triangles counts too much on an inward-bent face)
+        ar = abs(sum(pts[i].x * pts[i - 1].y - pts[i - 1].x * pts[i].y
+                     for i in range(len(pts)))) / 2
         uv_area += ar
         if f.calc_area() > 1e-12:
             ratios.append(ar / f.calc_area())
@@ -2465,8 +3577,8 @@ def _uv_stats(obj):
             "outside": outside, "faces": len(ratios)}
 
 
-def _uv_summary(obj):
-    s = _uv_stats(obj)
+def _uv_summary(obj, faces=None):
+    s = _uv_stats(obj, faces)
     if s is None:
         return "no UVs"
     out = (f"{s['islands']} island(s), {s['used']:.0%} of the texture space used, "
@@ -2477,20 +3589,42 @@ def _uv_summary(obj):
 
 
 @tool("uv_unwrap", "texturing", "uv",
-      "UV-unwrap a mesh (flatten it into texture coordinates) so image textures map onto it: "
-      "smart islands, cube, cylinder or sphere projection, or a lightmap layout for baking. "
-      "Keeps a model's existing UV map (its textures use it) by adding a new one.",
+      "UV-unwrap an object, or one part of it (flatten it into texture coordinates) so image "
+      "textures map onto it: smart islands, cube, cylinder or sphere projection, or a "
+      "lightmap layout for baking. Keeps a model's existing UV map (its textures use it) by "
+      "adding a new one. For an object made of several meshes, each one is unwrapped.",
       params={
-          "object": P_obj("mesh to unwrap"),
+          "object": P_obj("object to unwrap (for one part, name the whole object here and the "
+                          "part below)"),
+          "part": P_part("which part of the object, in the user's words, e.g. 'cap', 'body' "
+                         "(empty = the whole object)"),
           "method": P_choice("how to unwrap it", UV_METHODS, "smart"),
           "island_margin": P_num("gap between UV islands (0-0.5; 0 = automatic, smaller "
                                  "for dense meshes)", 0, 0.0, 0.5),
           "keep_existing": P_bool("keep an existing UV map and add a new one (true), or "
                                   "replace it (false)", True),
+          "region": P_internal("the part of the object chosen while planning"),
       })
 def t_uv_unwrap(a, st):
     obj = a["object"]
-    _require_mesh(obj)
+    region = _region_for(obj, a)
+    fmap = _region_face_map(obj, region)
+    if not fmap:
+        raise ToolError(f"'{obj.name}' ({obj.type.lower()}) has no mesh to unwrap")
+    if len(fmap) > 40:
+        raise ToolError(f"'{obj.name}' is made of {len(fmap)} meshes; name the part to unwrap")
+    words = (a.get("part") or "").strip()
+    done = []
+    for o, faces in fmap.items():
+        if faces is not None and len(faces) >= len(o.data.polygons):
+            faces = None
+        done.append(_unwrap_one(o, faces, a, words if region else ""))
+    m = a["method"]
+    return f"{m.capitalize()} UV unwrap of " + "; ".join(done), obj
+
+
+def _unwrap_one(obj, faces, a, words=""):
+    """Unwrap one mesh object, or only these faces of it. Returns the words for the result."""
     me = obj.data
     had = len(me.uv_layers)
     note = ""
@@ -2503,15 +3637,54 @@ def t_uv_unwrap(a, st):
                 "its textures use")
     elif not had:
         me.uv_layers.new(name="UVMap")
-    _select_only(obj)
     m = a["method"]
-    nf = len(me.polygons)
+    nf = len(me.polygons) if faces is None else len(faces)
     margin = a["island_margin"] or (0.02 if nf < 2000 else 0.005 if nf < 20000 else 0.001)
     a = dict(a, island_margin=margin)
+    # Exported models (glTF, FBX) usually give every face its own copies of its corner
+    # points. Blender's unwrap follows shared points, so on such a mesh each face becomes its
+    # own island and almost none of the texture is used. Unwrap a welded copy instead and
+    # carry the result back corner by corner; the model's own mesh is not changed.
+    welded = _welded_twin(obj) if m in ("smart", "lightmap") else None
+    if welded is not None:
+        try:
+            _unwrap_ops(welded, m, a, faces)
+            n = _copy_uvs_back(welded, obj)
+            note += f"; the mesh's split corner points were treated as joined ({n:,} corners)"
+        finally:
+            tmp = welded.data
+            bpy.data.objects.remove(welded, do_unlink=True)
+            bpy.data.meshes.remove(tmp)
+            _view_layer().update()
+            _select_only(obj)
+    else:
+        _unwrap_ops(obj, m, a, faces)
+    part = "" if faces is None else \
+        (f"the {words} of " if words else "part of ") 
+    count = "" if faces is None else f" ({len(faces):,} of its {len(me.polygons):,} faces)"
+    return f"{part}'{obj.name}'{count}: {_uv_summary(obj, faces)}{note}"
+
+
+def _unwrap_ops(obj, m, a, faces=None):
+    """Run Blender's unwrap operator `m` on obj's faces (all, or only these face numbers of
+    the ORIGINAL mesh), into its active UV map. Faces left out keep the UVs they had."""
+    import bmesh
+    _select_only(obj)
     with _override(active=obj, selected=[obj]):
         bpy.ops.object.mode_set(mode='EDIT')
         try:
-            bpy.ops.mesh.select_all(action='SELECT')
+            if faces is None:
+                bpy.ops.mesh.select_all(action='SELECT')
+            else:
+                want = set(faces)
+                bpy.ops.mesh.select_mode(type='FACE')
+                bpy.ops.mesh.select_all(action='DESELECT')
+                bm = bmesh.from_edit_mesh(obj.data)
+                lay = bm.faces.layers.int.get(_UV_FACE)  # a welded copy remembers the numbers
+                for f in bm.faces:
+                    f.select_set((f[lay] if lay is not None else f.index) in want)
+                bm.select_flush_mode()
+                bmesh.update_edit_mesh(obj.data)
             if m == "smart":
                 bpy.ops.uv.smart_project(angle_limit=math.radians(66),
                                          island_margin=a["island_margin"])
@@ -2530,12 +3703,74 @@ def t_uv_unwrap(a, st):
             raise ToolError(f"Blender couldn't {m}-unwrap '{obj.name}' ({e})")
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
-    return (f"{m.capitalize()} UV unwrap of '{obj.name}': {_uv_summary(obj)}{note}"), obj
 
 
-# =============================================================================
-# 6. Tools — RIGGING
-# =============================================================================
+_UV_CORNER = "v12_corner"
+_UV_FACE = "v12_face"
+
+
+def _welded_twin(obj):
+    """A throwaway copy of the mesh with points at the same spot merged, each face corner
+    remembering which corner of the original it is. None if the mesh isn't split (or merging
+    would change its faces)."""
+    import bmesh
+    me = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    lay = bm.loops.layers.int.new(_UV_CORNER)
+    flay = bm.faces.layers.int.new(_UV_FACE)
+    i = 0
+    for k, f in enumerate(bm.faces):  # same order as the mesh's own faces and corners
+        f[flay] = k
+        for l in f.loops:
+            l[lay] = i
+            i += 1
+    n_verts, n_faces = len(bm.verts), len(bm.faces)
+    lo = Vector((min((v.co.x for v in bm.verts), default=0), min((v.co.y for v in bm.verts),
+                 default=0), min((v.co.z for v in bm.verts), default=0)))
+    hi = Vector((max((v.co.x for v in bm.verts), default=0), max((v.co.y for v in bm.verts),
+                 default=0), max((v.co.z for v in bm.verts), default=0)))
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=max(1e-7, 1e-5 * (hi - lo).length))
+    if len(bm.verts) > 0.9 * n_verts or len(bm.faces) < 0.98 * n_faces:
+        bm.free()  # hardly anything was split, or welding would eat faces: unwrap as it is
+        return None
+    tmp = bpy.data.meshes.new(f"{me.name} (V12 unwrap copy)")
+    bm.to_mesh(tmp)
+    bm.free()
+    if not tmp.uv_layers:
+        tmp.uv_layers.new(name="UVMap")
+    want = me.uv_layers.active.name if me.uv_layers.active else None
+    if want and want in tmp.uv_layers:
+        tmp.uv_layers.active = tmp.uv_layers[want]
+    twin = bpy.data.objects.new(f"{obj.name} (V12 unwrap copy)", tmp)
+    (obj.users_collection[0] if obj.users_collection else _scene().collection).objects.link(twin)
+    twin.matrix_world = obj.matrix_world
+    _view_layer().update()
+    return twin
+
+
+def _copy_uvs_back(twin, obj):
+    """Give each corner of obj's active UV map the UV its twin's matching corner got."""
+    src, dst = twin.data, obj.data
+    corner = src.attributes.get(_UV_CORNER)
+    if corner is None or src.uv_layers.active is None:
+        raise ToolError(f"Couldn't carry the unwrap of '{obj.name}' back onto its mesh")
+    n = len(src.loops)
+    idx = [0] * n
+    corner.data.foreach_get("value", idx)
+    got = [0.0] * (2 * n)
+    src.uv_layers.active.data.foreach_get("uv", got)
+    out = [0.0] * (2 * len(dst.loops))
+    dst.uv_layers.active.data.foreach_get("uv", out)
+    moved = 0
+    for i, j in enumerate(idx):
+        if 0 <= j < len(dst.loops):
+            out[2 * j], out[2 * j + 1] = got[2 * i], got[2 * i + 1]
+            moved += 1
+    dst.uv_layers.active.data.foreach_set("uv", out)
+    dst.update()
+    return moved
+
 
 @tool("add_bone_chain", "rigging", "armature",
       "Create a new armature with a vertical chain of connected bones, fitted to a mesh's "
@@ -6303,6 +7538,22 @@ glass". Photo textures are only for natural or built surfaces (wood, stone, bric
 - A paint job with a stripe is TWO steps, the paint and then the stripe in its own color: \
 "white and black paint with a racing stripe" -> "Paint the body of Car glossy white", "Add a \
 black centre racing stripe to Car".
+- "What the objects this is about are made of" lists an object's real parts and what each \
+one is (outer surface or hidden, what it is made of, the names its author left). A step may \
+name ANY part in plain words, whether or not it is an object of its own: "the legs of \
+Table", "the windows of Car", "the cap of Bottle", "the head of Figure". V12 finds the faces.
+- A step can single out one or some of several matching parts; keep the words that say \
+which: "Paint the front-left leg of Table red", "Make the top shelf of Bookcase glass", \
+"Give the rear wheels of Car chrome rims".
+- A step can also mean one side or area of a part or object: "Paint the top of Table red", \
+"Give the inside of Bowl a gold finish", "Make the lower half of Wall brick", "Paint the \
+outside of Box blue". Say it in the step; never work around it with new objects.
+- Texturing and UV steps take a part the same way: "UV-unwrap the cap of Bottle", "Cover the \
+seat of Chair with a leather texture".
+- To fix, move to the right surfaces, recolor or resize stripes, add them again in ONE \
+step ("Add a blue centre racing stripe to Car"): that replaces the old ones, and stripes are \
+only ever painted on the outside (top, front, back), never underneath. Never move the \
+"... Stripes" guide object to fix stripes.
 - To undo material, texture or stripe changes, use ONE step per object: "Restore the original \
 materials of Car". Never rebuild the old look with new materials, and never delete helper \
 objects to do it.
@@ -6429,6 +7680,330 @@ def _is_top(o):
     return p is None or (p.type == 'ARMATURE' and p.get("v12_rig") and o.parent_type == 'OBJECT')
 
 
+# --- what an object is made of: a dossier for the planner -------------------------------------
+# The planner used to see one line per object (name, type, position). The dossier is what a
+# person reads off Blender before texturing something: how big it is, which meshes it has,
+# which of them are outer skin, what each is made of (materials, loose pieces, sections), the
+# names its author left (materials, images, vertex groups), its UV maps, modifiers, rig and
+# animation. All of it is computed from the file, nothing is guessed.
+MAX_DOSSIERS = 12
+
+
+def _uv_health(o):
+    """The state of a mesh's active UV map in a few words ('' if there is none or it can't be
+    read): how much of the texture square it fills, whether it is collapsed, overlapping or
+    outside the square, and how evenly it is scaled. Measured, and fast enough (numpy, no
+    bmesh) to be part of what the planner reads about every mesh."""
+    me = o.data
+    layer, n = me.uv_layers.active, len(me.polygons)
+    if layer is None or not n or n > 400_000:
+        return ""
+    import numpy as np
+    try:
+        uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+        layer.data.foreach_get("uv", uv)
+        start = np.empty(n, dtype=np.int32)
+        total = np.empty(n, dtype=np.int32)
+        area3 = np.empty(n, dtype=np.float32)
+        me.polygons.foreach_get("loop_start", start)
+        me.polygons.foreach_get("loop_total", total)
+        me.polygons.foreach_get("area", area3)
+    except (RuntimeError, TypeError, ValueError):
+        return ""
+    if n > 1 and not bool(np.all(np.diff(start) > 0)):
+        return ""
+    uv = uv.reshape(-1, 2).astype(np.float64)
+    nxt = np.arange(len(uv)) + 1
+    nxt[start + total - 1] = start
+    cross = uv[:, 0] * uv[nxt, 1] - uv[nxt, 0] * uv[:, 1]
+    a = np.abs(np.add.reduceat(cross, start)) / 2
+    surface = float(area3.sum())
+    if surface <= 0:
+        return ""
+    flat = float(area3[a < 1e-10].sum()) / surface
+    if flat > 0.5:
+        return (f"UNUSABLE: {flat:.0%} of the surface is squeezed to a point or a line in it, "
+                "so an image texture can't show there; it needs unwrapping")
+    off = ((uv < -1e-4) | (uv > 1.0001)).any(axis=1).astype(np.int8)
+    outside = float(area3[np.maximum.reduceat(off, start) > 0].sum()) / surface
+    used = float(a.sum())
+    ok = (area3 > 1e-12) & (a >= 1e-10)
+    ratio = a[ok] / area3[ok]
+    cv = float(ratio.std() / ratio.mean()) if len(ratio) and ratio.mean() > 0 else 0.0
+    words = [f"fills {used:.0%} of the texture square" if used <= 1.05 else
+             f"its faces add up to {used:.1f}x the texture square, so they overlap or repeat "
+             "the texture"]
+    if outside > 0.02:
+        words.append(f"{outside:.0%} of the surface lies outside the 0-1 square")
+    if flat > 0.02:
+        words.append(f"{flat:.0%} of the surface has no area in it")
+    words.append("evenly scaled" if cv < 0.35 else "unevenly scaled" if cv < 0.8 else
+                 "very unevenly scaled (textures will look stretched)")
+    return ", ".join(words)
+
+
+def _mesh_data_line(o):
+    """The mesh-data facts of one mesh that matter for texturing and UV work."""
+    me = o.data
+    bits = [f"{len(me.polygons):,} faces"]
+    if me.uv_layers:
+        try:
+            health = _uv_health(o)
+        except Exception:
+            traceback.print_exc()
+            health = ""
+        active = me.uv_layers.active.name if me.uv_layers.active else ""
+        bits.append("UV map" + ("s" if len(me.uv_layers) > 1 else "") + " " +
+                    ", ".join(f"'{l.name}'" for l in me.uv_layers[:3]) +
+                    (f" ({'the active one, ' + repr(active) + ', ' if len(me.uv_layers) > 1 else ''}"
+                     f"{health})" if health else ""))
+    else:
+        bits.append("NO UV map")
+    slots = [m.name for m in me.materials if m is not None]
+    if len(slots) > 1:
+        bits.append(f"{len(slots)} materials (" + ", ".join(f"'{n}'" for n in slots[:4]) +
+                    ("…" if len(slots) > 4 else "") + ")")
+    if o.vertex_groups:
+        bits.append(f"{len(o.vertex_groups)} vertex groups (" +
+                    ", ".join(f"'{g.name}'" for g in o.vertex_groups[:5]) +
+                    ("…" if len(o.vertex_groups) > 5 else "") + ")")
+    if o.modifiers:
+        bits.append("modifiers: " + ", ".join(m.type.lower() for m in o.modifiers[:4]))
+    if me.shape_keys is not None:
+        bits.append(f"{len(me.shape_keys.key_blocks)} shape keys")
+    if me.color_attributes:
+        bits.append("has vertex colours")
+    return f"{o.name}: " + "; ".join(bits)
+
+
+def _object_dossier(top):
+    """Plain-text description of one top-level object and what it is made of ('' if it has no
+    mesh). Main thread."""
+    meshes = _part_meshes(top)
+    if not meshes:
+        return ""
+    lo, hi = _hierarchy_bbox(top)
+    size = hi - lo
+    nf = sum(len(o.data.polygons) for o in meshes)
+    head = (f"{top.name}: {size.x:.2f} x {size.y:.2f} x {size.z:.2f} m, {nf:,} faces in "
+            f"{len(meshes)} mesh{'es' if len(meshes) != 1 else ''}")
+    notes = []
+    if top.type == 'ARMATURE':
+        notes.append("rigged as a vehicle" if top.get("v12_rig") else "has an armature")
+    elif any(m.type == 'ARMATURE' for o in meshes for m in o.modifiers):
+        notes.append("deformed by an armature")
+    if any(getattr(o.animation_data, "action", None) is not None
+           for o in [top, *top.children_recursive] if o.animation_data):
+        notes.append("animated")
+    if any(ORIG_KEY in o.keys() for o in meshes):
+        notes.append("V12 has changed its materials (the originals can be restored)")
+    if any(m is not None and m.get("v12_stripes") for o in meshes for m in o.data.materials):
+        notes.append("has V12 stripes")
+    lines = [head + (" (" + "; ".join(notes) + ")" if notes else "")]
+    try:
+        regions = _part_regions(top)
+    except Exception:
+        traceback.print_exc()
+        regions = []
+    if regions:
+        kind = "meshes" if len(meshes) > 1 else \
+            {"slot": "materials", "piece": "separate pieces", "seg": "sections of one surface",
+             "group": "vertex groups"}.get(
+                regions[0]["id"].partition("#")[2].rstrip("0123456789"), "parts")
+        lines.append(f"  Its parts ({len(regions)} {kind}):")
+        for r in sorted(regions, key=_region_area, reverse=True)[:8]:
+            d = r["desc"]
+            lines.append("  - " + (d if len(d) <= 260 else d[:257] + "…"))
+        if len(regions) > 8:
+            lines.append(f"  - … and {len(regions) - 8} smaller ones")
+    else:
+        o = meshes[0]
+        m = _majority_material(o)
+        look = (_material_desc(o, short=True, mat=m) + _material_names(m)) if m else \
+            "no material"
+        lines.append(f"  One piece that doesn't split into parts; currently {look}")
+    lines.append("  Mesh data: " + " | ".join(_mesh_data_line(o) for o in meshes[:5])
+                 + (f" | … {len(meshes) - 5} more" if len(meshes) > 5 else ""))
+    return "\n".join(lines)
+
+
+def _focus_names(scene, text, limit=3):
+    """Which objects a request or step is about: the ones it names; else the selected or
+    active one; else the only one there is."""
+    dossiers = scene.get("_dossier") or {}
+    if not dossiers:
+        return []
+    low = " " + re.sub(r"[^a-z0-9]+", " ", (text or "").lower()) + " "
+    hits = []
+    for key, d in dossiers.items():
+        name = re.sub(r"[^a-z0-9]+", " ", key).strip()
+        words = [w for w in name.split() if len(w) >= 3 and not w.isdigit()]
+        if f" {name} " in low:
+            hits.append((0, key))
+        elif words and all(f" {w}" in low for w in words):
+            hits.append((1, key))
+        elif any(f" {w} " in low or f" {w}s " in low for w in words):
+            hits.append((2, key))
+    if hits:
+        return [k for _, k in sorted(hits)][:limit]
+    top_of = scene.get("_top_of", {})
+    chosen = [top_of.get(n.lower()) for n in
+              ([scene.get("active_object")] if scene.get("active_object") else []) +
+              list(scene.get("selected") or [])]
+    chosen = list(dict.fromkeys(k for k in chosen if k in dossiers))
+    if chosen:
+        return chosen[:limit]
+    return list(dossiers)[:1] if len(dossiers) == 1 else []
+
+
+def _dossier_text(scene, text, limit=3):
+    names = _focus_names(scene, text, limit)
+    if not names:
+        return ""
+    return ("\n\nWhat the objects this is about are made of (measured from the file):\n" +
+            "\n".join(scene["_dossier"][n] for n in names))
+
+
+def render_object_look(top, res=512):
+    """Main thread. One picture of the object ALONE as it looks now (its own materials and
+    textures, evenly lit), from the front-left and above: so a model that can see gets to
+    look at what it is planning for. The user's scene, view and data are not touched."""
+    meshes = _part_meshes(top)
+    if not meshes:
+        return None
+    tmp = bpy.data.scenes.new("V12 Look")
+    world = cam_data = cam = None
+    linked, lent = [], []
+    try:
+        for o in meshes:
+            tmp.collection.objects.link(o)
+            linked.append(o)
+        lent = _lend_true_colors({sl.material for o in meshes for sl in o.material_slots
+                                  if sl.material})
+        lo, hi = _hierarchy_bbox(top)
+        center, radius = (lo + hi) / 2, max((hi - lo).length / 2, 0.01)
+        world = bpy.data.worlds.new("V12 Look")
+        world.color = (0.75, 0.75, 0.78)
+        tmp.world = world
+        tmp.render.engine = 'BLENDER_WORKBENCH'
+        sh = tmp.display.shading
+        sh.light, sh.color_type = 'STUDIO', 'TEXTURE'
+        sh.show_object_outline, sh.show_cavity = False, True
+        tmp.render.resolution_x = tmp.render.resolution_y = int(res)
+        tmp.render.resolution_percentage = 100
+        tmp.render.film_transparent = False
+        tmp.render.image_settings.file_format = 'PNG'
+        tmp.render.image_settings.color_mode = 'RGB'
+        cam_data = bpy.data.cameras.new("V12 Look")
+        cam = bpy.data.objects.new("V12 Look", cam_data)
+        tmp.collection.objects.link(cam)
+        tmp.camera = cam
+        cam_data.lens = 50
+        dist = radius / math.sin(0.85 * math.atan(cam_data.sensor_width / (2 * cam_data.lens)))
+        cam_data.clip_start = max(0.001, (dist - radius * 1.5) * 0.5)
+        cam_data.clip_end = dist + radius * 4
+        _place_and_aim(cam, center + _dir_vector(-40, 30) * dist, center)
+        folder = os.path.join(_views_dir(), "parts")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{_safe_name(top.name)}_look.png")
+        tmp.render.filepath = path
+        with _override():
+            bpy.ops.render.render(write_still=True, scene=tmp.name)
+        with open(path, "rb") as f:
+            return {"label": f"'{top.name}' alone, as it looks now, from the front-left and "
+                             "above", "path": path,
+                    "b64": base64.b64encode(f.read()).decode("ascii")}
+    finally:
+        _return_colors(lent)
+        for o in linked:
+            try:
+                tmp.collection.objects.unlink(o)
+            except RuntimeError:
+                pass
+        if cam is not None:
+            bpy.data.objects.remove(cam, do_unlink=True)
+        if cam_data is not None:
+            bpy.data.cameras.remove(cam_data)
+        bpy.data.scenes.remove(tmp)
+        if world is not None:
+            bpy.data.worlds.remove(world)
+
+
+def _planner_look(cfg, scene, prompt, report):
+    """A picture of the object the request is about, for a planner that can see ([] if that
+    is off, there is no clear object, or it can't be rendered)."""
+    if not cfg.get("vision_planner", True) or not cfg.get("part_views", True):
+        return [], ""
+    names = _focus_names(scene, prompt, 1)
+    if not names:
+        return [], ""
+    name = (scene.get("_parts", {}).get(names[0]) or {}).get("name") or \
+        next((n for n in scene.get("_all_names", []) if n.lower() == names[0]), None)
+    if not name:
+        return [], ""
+    res = int(min(640, max(320, cfg.get("view_res", 768))))
+
+    def render():
+        top = bpy.data.objects.get(name)
+        return render_object_look(top, res) if top is not None else None
+    try:
+        if report:
+            report(f"Rendering '{name}' for the planner to look at…")
+        view = _call_on_main(render)
+    except Exception as e:
+        log(f"VIEW the look of '{name}' couldn't be rendered ({type(e).__name__}: {e})")
+        return [], ""
+    if not view:
+        return [], ""
+    return [view["b64"]], f"\n\nThe picture shows {view['label']}."
+
+
+def _outliner_lines(sc, limit=14):
+    """The collection tree as the Outliner shows it, one line per collection that holds
+    anything: 'Props > Kitchen: 12 objects (hidden in renders)'. [] for a file that only has
+    the default collection."""
+    lines = []
+
+    def walk(col, path, shut):
+        for c in col.children:
+            here = path + [c.name]
+            off = shut or c.hide_render
+            n = len(c.objects)
+            if n and len(lines) < limit:
+                lines.append(" > ".join(here) + f": {n} object{'s' if n != 1 else ''}"
+                             + (" (hidden in renders)" if off else ""))
+            walk(c, here, off)
+    walk(sc.collection, [], False)
+    if len(lines) == 1 and not sc.collection.objects and "hidden" not in lines[0]:
+        return []  # everything in one collection: nothing to tell
+    if sc.collection.objects and lines:
+        n = len(sc.collection.objects)
+        lines.insert(0, f"(not in any collection): {n} object{'s' if n != 1 else ''}")
+    return lines
+
+
+def _world_words(sc):
+    """What lights the scene besides its lamps: the world's colour or sky picture."""
+    w = sc.world
+    if w is None:
+        return "none (black background, no light from the surroundings)"
+    nt = getattr(w, "node_tree", None)
+    if nt is not None:
+        for n in nt.nodes:
+            if n.type == 'TEX_ENVIRONMENT' and n.image is not None and any(
+                    o.is_linked for o in n.outputs):
+                return f"sky picture '{n.image.name}'"
+            if n.type == 'TEX_SKY' and any(o.is_linked for o in n.outputs):
+                return "procedural sky"
+        bg = next((n for n in nt.nodes if n.type == 'BACKGROUND'), None)
+        if bg is not None and not bg.inputs["Color"].is_linked:
+            c = bg.inputs["Color"].default_value
+            return (f"plain {_color_name(c[:3])} background, strength "
+                    f"{bg.inputs['Strength'].default_value:g}")
+        return "custom world nodes"
+    return f"plain {_color_name(tuple(w.color))} background"
+
+
 def scene_snapshot():
     """Capture what the planner needs. Main thread only. Big imported models can have hundreds
     of parts, so rigs, cameras and lights always come first, each top-level object is listed
@@ -6438,8 +8013,30 @@ def scene_snapshot():
     allo = list(sc.objects)
 
     def entry(o):
-        return {"name": o.name, "type": o.type.lower(),
-                "location": [round(x, 2) for x in o.matrix_world.translation]}
+        e = {"name": o.name, "type": o.type.lower(),
+             "location": [round(x, 2) for x in o.matrix_world.translation]}
+        where = [c.name for c in o.users_collection if c != sc.collection]
+        if where:
+            e["collection"] = where[0]
+        try:
+            unseen = [w for w, off in (("viewport", o.hide_get() or o.hide_viewport),
+                                       ("renders", o.hide_render)) if off]
+        except RuntimeError:
+            unseen = []
+        if unseen:
+            e["hidden"] = " and ".join(unseen)
+        if o.type == 'LIGHT':
+            e["detail"] = f"{o.data.type.lower()} light, strength {o.data.energy:g}"
+        elif o.type == 'CAMERA':
+            e["detail"] = f"{o.data.lens:g} mm" + (", the active camera" if sc.camera == o
+                                                   else "")
+        elif o.type == 'EMPTY' and o.instance_type == 'COLLECTION' and o.instance_collection:
+            e["detail"] = f"an instance of the collection '{o.instance_collection.name}'"
+        if o.get("v12_stripe_frame"):
+            e["note"] = ("only a guide for nudging the stripes sideways or along; moving it "
+                         "does NOT change which surfaces are striped. To fix stripes, add them "
+                         "again")
+        return e
     kind = {'ARMATURE': 0, 'CAMERA': 1, 'LIGHT': 2}
     tops = sorted((o for o in allo if _is_top(o) or o.type in kind),
                   key=lambda o: kind.get(o.type, 3))
@@ -6459,6 +8056,16 @@ def scene_snapshot():
         if parts:
             e["parts"] = len(parts)
             e["part_examples"] = [c.name for c in parts[:6]]
+            pm = [c for c in parts if c.type == 'MESH' and not c.get("v12_base_piece")
+                  and len(c.data.polygons)]
+            if 2 <= len(pm) <= 12:  # what each piece is, geometrically: outer shell or hidden
+                try:
+                    sv = _skin_survey(pm)
+                    sh = _skin_shares(sv) if sv else {}
+                    e["pieces"] = [f"{c.name} = {_skin_words(*sh[c.name])}" for c in pm
+                                   if c.name in sh]
+                except Exception:
+                    traceback.print_exc()
         objs.append(e)
         listed.add(o.name)
     cap = max(80, len(objs))
@@ -6496,8 +8103,20 @@ def scene_snapshot():
             cands = []
         if cands:
             parts[t.name.lower()] = {"name": t.name, "cands": cands}
+    dossier = {}
+    for t in [o for o in allo if o.parent is None][:40]:
+        if len(dossier) >= MAX_DOSSIERS:
+            break
+        try:
+            d = _object_dossier(t)
+        except Exception:
+            traceback.print_exc()
+            d = ""
+        if d:
+            dossier[t.name.lower()] = d
     out = {"active_object": active.name if active else None, "selected": selected,
-           "object_count": len(allo), "objects": objs,
+           "object_count": len(allo), "objects": objs, "_dossier": dossier,
+           "outliner": _outliner_lines(sc), "world": _world_words(sc),
            "frame_range": [sc.frame_start, sc.frame_end], "fps": round(_fps(), 3),
            "render_engine": sc.render.engine, "_all_names": [o.name for o in allo],
            "_parts": parts, "_top_of": top_of}
@@ -6513,14 +8132,21 @@ def _llm_scene(scene, limit=40):
     """The snapshot as models see it: code-only keys removed and one short line per object
     (JSON with coordinate arrays costs the local model ~3x the tokens)."""
     out = {k: v for k, v in scene.items() if not k.startswith("_") and k not in
-           ("objects", "note")}
+           ("objects", "note") and not (k == "outliner" and not v)}
     lines = []
     for o in scene["objects"][:limit]:
         line = f"{o['name']} ({o['type']}"
         if o.get("parts"):
             line += f", {o['parts']} parts, e.g. " + ", ".join(o.get("part_examples", [])[:3])
+        if o.get("detail"):
+            line += ", " + o["detail"]
         loc = ", ".join(f"{x:g}" for x in o["location"])
-        lines.append(line + f") at ({loc})")
+        lines.append(line + f") at ({loc})"
+                     + (f", in collection '{o['collection']}'" if o.get("collection") and
+                        scene.get("outliner") else "")
+                     + (f", HIDDEN in {o['hidden']}" if o.get("hidden") else "")
+                     + (f" [{o['note']}]" if o.get("note") else "")
+                     + ("; its pieces: " + "; ".join(o["pieces"]) if o.get("pieces") else ""))
     out["objects"] = lines
     hidden = scene.get("object_count", len(scene["objects"])) - len(lines)
     if hidden > 0:
@@ -6741,13 +8367,15 @@ _STEPS_SCHEMA = {"type": "object", "properties": {"steps": {
 
 
 def _decompose_user(scene, prompt):
-    return f"Scene: {json.dumps(_llm_scene(scene))}\n\nRequest: {prompt}"
+    return (f"Scene: {json.dumps(_llm_scene(scene))}{_dossier_text(scene, prompt)}"
+            f"\n\nRequest: {prompt}")
 
 
 def _fill_user(tname, tdef, llm_params, scene, earlier, prompt, instr):
     return (f"Tool: {tname} — {tdef['description']}\nArguments:\n" +
             "\n".join(_param_doc(k, s) for k, s in llm_params.items()) +
-            f"\n\nScene: {json.dumps(_llm_scene(scene))}\nEarlier steps in this plan:\n" +
+            f"\n\nScene: {json.dumps(_llm_scene(scene))}"
+            f"{_dossier_text(scene, instr, 2)}\nEarlier steps in this plan:\n" +
             ("\n".join(earlier) or "(none)") +
             f"\n\nFull request: {prompt}\nThis step: {instr}")
 
@@ -6761,9 +8389,11 @@ def build_plan(cfg, prompt, scene, report):
     usage = {"jev_calls": 0, "jev_tokens": 0, "llm_calls": 0, "llm_cost": 0.0}
     t0 = time.time()
 
+    look, look_note = _planner_look(cfg, scene, prompt, report)
     report("Planner: splitting request into steps…")
-    dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(), _decompose_user(scene, prompt),
-                   _STEPS_SCHEMA, usage, hard=True)
+    dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
+                   _decompose_user(scene, prompt) + look_note, _STEPS_SCHEMA, usage,
+                   images=look or None, hard=True)
     steps = [str(s).strip() for s in (dec.get("steps") or []) if str(s).strip()][:12]
     if not steps:
         raise ServiceError("The planner returned no steps — try rephrasing.")
@@ -6788,10 +8418,10 @@ def build_plan(cfg, prompt, scene, report):
                             "the request asks for.")
         report("Planner: fixing the steps…")
         dec = llm_json(cfg, DECOMPOSE_SYSTEM + _capabilities_text(),
-                       _decompose_user(scene, prompt) + "\n\nYour previous steps:\n" +
+                       _decompose_user(scene, prompt) + look_note + "\n\nYour previous steps:\n" +
                        "\n".join(f"{i + 1}. {x}" for i, x in enumerate(steps)) +
                        "\n\nProblems to fix:\n- " + "\n- ".join(problems), _STEPS_SCHEMA,
-                       usage, hard=True)
+                       usage, images=look or None, hard=True)
         fixed = [str(x).strip() for x in (dec.get("steps") or []) if str(x).strip()][:12]
         if fixed:
             steps = fixed
@@ -6860,16 +8490,36 @@ def _resolve_parts(cfg, prompt, instr, tdef, args, scene, usage, step, report, i
                 notes.append(f"which part is '{words}' will be decided when it runs")
             continue
         cands = entry["cands"]
+        if _all_members(cands) and not MEMBER_HINT.search(words):
+            notes.append(f"'{entry['name']}' is {len(cands)} matching parts and '{words}' "
+                         "doesn't single one out, so it means all of them")
+            continue
         report(f"Rendering the parts of '{entry['name']}' for Jev (step {i + 1})…")
-        views = _marks_for(cfg, entry["name"], cands, scene.setdefault("_marks", {}))
+        cache = scene.setdefault("_marks", {})
+        views = _marks_for(cfg, entry["name"], cands, cache)
         report(f"Jev: which part is '{words}' (step {i + 1})…")
-        ids, conf, top3, how, unsure = resolve_part(cfg, prompt, instr, words, cands, usage,
-                                                    views)
+        subs = scene.setdefault("_subparts", {})
+        top_name = entry["name"]
+
+        def sub(rid):
+            if (top_name, rid) not in subs:
+                def make():
+                    t = bpy.data.objects.get(top_name)
+                    return _part_candidates(t, rid) if t is not None else []
+                subs[(top_name, rid)] = _call_on_main(make)
+            return subs[(top_name, rid)]
+        ids, conf, top3, how, unsure, trail = resolve_part_deep(
+            cfg, prompt, instr, words, cands, usage, views, sub,
+            lambda cs, rid: _marks_for(cfg, top_name, cs, cache, only=rid), report)
         args["region"] = _region_string(ids)
-        picked = [c for c in cands if set(c["ids"]) & set(ids)]
+        picked = trail[-1][1] if trail else [c for c in cands if set(c["ids"]) & set(ids)]
         desc = "; ".join(f"{c['color']}: {c['desc'].split('; currently')[0]}"
                          if how == "pictures" else c["desc"].split("; currently")[0]
                          for c in picked) or "the whole object"
+        if trail:
+            desc += " — " + ", then ".join(
+                (f"singled out from {len(t[0]['ids'])} matching parts" if t[0].get("members")
+                 else "found inside " + t[0]["desc"].split(" (")[0]) for t in trail)
         step["route"].append(f"part '{words}' ({how}): {args['region'] or 'whole'} {conf:.0%}"
                              f"  [{_fmt_top(top3)}]")
         notes.append(f"'{words}' = {desc} (Jev {conf:.0%}, from {how})")
@@ -6919,7 +8569,9 @@ def route_steps(cfg, prompt, steps, scene, report, usage):
                                    hard=any(s["kind"] == "parts" for s in llm_params.values()))
 
                 # Discrete options: Jev, all in one batched request
-                choice_params = {k: s for k, s in tdef["params"].items() if s["kind"] == "choice"}
+                choice_params = {k: s for k, s in tdef["params"].items()
+                                 if s["kind"] == "choice" and
+                                 (s.get("when") is None or s["when"].search(instr))}
                 if choice_params:
                     report(f"Jev: options for step {i + 1}…")
                     qs = {k: {"type": "choice", "instructions":
@@ -7327,6 +8979,47 @@ def _linked_image(socket):
     return None
 
 
+def _lend_true_colors(mats):
+    """Workbench (what V12's own pictures are drawn with) shows a material's image through
+    its ACTIVE image node and everything else in its VIEWPORT colour — which stays grey when
+    the real colour was set in the shader nodes, and importers often leave a normal map
+    active. For a picture of ours, lend each material its shader colour and its base-colour
+    image; returns what _return_colors needs to put everything back exactly."""
+    saved = []
+    for m in mats:
+        nt = getattr(m, "node_tree", None) if m is not None else None
+        if nt is None:
+            continue
+        try:
+            node = _base_color_node(m)
+            if node is not None:
+                if nt.nodes.active != node:
+                    saved.append((m, "active", nt.nodes.active))
+                    nt.nodes.active = node
+                continue
+            bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+            if bsdf is None or bsdf.inputs["Base Color"].is_linked:
+                continue
+            rgb = tuple(bsdf.inputs["Base Color"].default_value[:3])
+            if any(abs(a - b) > 0.01 for a, b in zip(rgb, m.diffuse_color[:3])):
+                saved.append((m, "color", tuple(m.diffuse_color)))
+                m.diffuse_color = (*rgb, m.diffuse_color[3])
+        except Exception:
+            traceback.print_exc()
+    return saved
+
+
+def _return_colors(saved):
+    for m, what, value in saved:
+        try:
+            if what == "active":
+                m.node_tree.nodes.active = value
+            else:
+                m.diffuse_color = value
+        except Exception:
+            pass
+
+
 def _base_color_node(mat):
     """The image-texture node that drives a material's base color, if any."""
     try:
@@ -7403,7 +9096,13 @@ def _material_desc(obj, short=False, mat=None):
                      + (f"(each {info['width']:.2f} m wide, {info['gap']:.2f} m apart) "
                         if info["layout"] == "twin" else f"({info['width']:.2f} m wide) ")
                      + ("running front to back along the centre line" if info["layout"] !=
-                        "band" else "around the middle"))
+                        "band" else "around the middle")
+                     + ((f", painted only on outside surfaces seen from above and from the "
+                         f"{'sides' if info['layout'] == 'band' else 'ends'}"
+                         + (f" (between z {info['z'][0]:.2f} and {info['z'][1]:.2f} m, "
+                            f"{info['length']:.2f} m long)" if info.get("z") else "")
+                         + ", nothing underneath or inside") if info.get("outside") else
+                        ", painted straight THROUGH the object (underside and inside too)"))
         elif m.get("v12_pattern"):
             extra = f", a {m['v12_pattern']}"
         elif m.get("v12_texture"):
@@ -7559,6 +9258,12 @@ def scene_facts(focus=()):
             lines.append(f"  - {x.name}: a ground/display piece that came with the model (not "
                          "counted in its size).")
         if o in focus_roots and len(parts) > 1:
+            skin = {}
+            try:
+                sv = _skin_survey([x for x in parts if x.type == 'MESH'])
+                skin = _skin_shares(sv) if sv else {}
+            except Exception:
+                traceback.print_exc()
             pboxes = {x: _world_bbox(x) for x in parts[:16]}
             for x, b in pboxes.items():
                 near = min(((y, _box_gap(b, bb)) for y, bb in pboxes.items() if y is not x),
@@ -7568,7 +9273,9 @@ def scene_facts(focus=()):
                 link = f"touches {near[0].name}" if near[1] <= tol else \
                     f"DETACHED: {near[1]:.2f} m from the nearest part ({near[0].name})"
                 lines.append(f"  - part {x.name} ({_material_desc(x)}): size {ps.x:.2f} x "
-                             f"{ps.y:.2f} x {ps.z:.2f}, bottom z {b[0].z:.2f}; {link}.")
+                             f"{ps.y:.2f} x {ps.z:.2f}, bottom z {b[0].z:.2f}; "
+                             + (f"{_skin_words(*skin[x.name])}; " if x.name in skin else "")
+                             + f"{link}.")
     uvm = [o for o in focus if o.type == 'MESH' and o.data.uv_layers and
            len(o.data.polygons) <= 60000][:6]
     if uvm:
@@ -7753,11 +9460,7 @@ def capture_views(focus, cfg):
             shading.color_type = 'TEXTURE'  # textures where they exist, material color elsewhere
             shading.show_object_outline = True
             shading.show_cavity = True
-            for m in bpy.data.materials:
-                node = _base_color_node(m) if m.use_nodes or m.node_tree else None
-                if node is not None and m.node_tree.nodes.active != node:
-                    saved_active.append((m, m.node_tree.nodes.active))
-                    m.node_tree.nodes.active = node
+            saved_active = _lend_true_colors(bpy.data.materials)
         sc.render.resolution_percentage = 100
         sc.render.film_transparent = False
         sc.render.image_settings.file_format = 'PNG'
@@ -7814,11 +9517,7 @@ def capture_views(focus, cfg):
             else None
         for k, v in saved["shading"].items():
             setattr(shading, k, v)
-        for m, node in saved_active:
-            try:
-                m.node_tree.nodes.active = node
-            except Exception:
-                pass
+        _return_colors(saved_active)
         if "eevee_samples" in saved:
             try:
                 sc.eevee.taa_render_samples = saved["eevee_samples"]
@@ -9244,6 +10943,17 @@ def _bench_build(coll):
             Vector(point)).length)
         return f"{o.name}#piece{best}"
 
+    def part_at(o, parent, point):
+        """The id of the sub-part of region `parent` of o whose centre is nearest to point."""
+        steps = _child_steps(o, parent)
+        me = o.data
+
+        def mid(st_):
+            fs = _faces_of(o, f"{parent}.{st_}" if parent else st_)
+            return sum((me.polygons[f].center for f in fs), Vector()) / len(fs)
+        best = min(steps, key=lambda st_: (mid(st_) - Vector(point)).length)
+        return f"{o.name}#{parent + '.' if parent else ''}{best}"
+
     models = []
     # 1. chair: separate objects
     seat = new_mesh(lambda b: box(b, .45, .45, .05, 0, 0, .45))
@@ -9252,7 +10962,8 @@ def _bench_build(coll):
             for x, y in ((-.2, -.2), (.2, -.2), (-.2, .2), (.2, .2))]
     models.append({"model": "chair (separate objects)", "top": group([seat, back, *legs]),
                    "questions": [("the seat", [seat.name]), ("the backrest", [back.name]),
-                                 ("the legs", [x.name for x in legs])]})
+                                 ("the legs", [x.name for x in legs]),
+                                 ("the front-left leg", [legs[0].name])]})
     # 2. table: one mesh, separate pieces, one material
     def table(b):
         box(b, 1.2, .7, .04, 0, 0, .74)
@@ -9262,7 +10973,8 @@ def _bench_build(coll):
     models.append({"model": "table (one mesh, separate pieces)", "top": t, "questions": [
         ("the tabletop", [piece_at(t, (0, 0, .74))]),
         ("the table legs", [piece_at(t, (x, y, .36)) for x, y in
-                            ((-.55, -.3), (.55, -.3), (-.55, .3), (.55, .3))])]})
+                            ((-.55, -.3), (.55, -.3), (-.55, .3), (.55, .3))]),
+        ("the back-right table leg", [piece_at(t, (.55, .3, .36))])]})
     # 3. mug: one mesh, open cup + ring handle
     def mug(b):
         cyl(b, .04, .1, 0, 0, .05)
@@ -9296,6 +11008,8 @@ def _bench_build(coll):
     models.append({"model": "toy car (separate objects)",
                    "top": group([body, cabin, *wheels, *lights]), "questions": [
                        ("the wheels", [w.name for w in wheels]),
+                       ("the front wheels", [wheels[0].name, wheels[1].name]),
+                       ("the rear-left wheel", [wheels[2].name]),
                        ("the headlights", [x.name for x in lights]),
                        ("the cabin", [cabin.name]), ("the car body", [body.name])]})
     # 7. bookshelf: one mesh, three materials
@@ -9314,7 +11028,7 @@ def _bench_build(coll):
             1 if abs(c.x) < .39 and any(abs(c.z - z) < .02 for z in (.42, .8, 1.18)) else 0
     models.append({"model": "bookshelf (one mesh, three materials)", "top": bs, "questions": [
         ("the shelves", [f"{bs.name}#slot1"]), ("the back panel", [f"{bs.name}#slot2"]),
-        ("the frame", [f"{bs.name}#slot0"])]})
+        ("the frame", [f"{bs.name}#slot0"]), ("the top shelf", [part_at(bs, "slot1", (0, -.01, 1.18))])]})
     # 8. snowman: one mesh, separate pieces
     def snowman(b):
         ball(b, .5, 0, 0, .5)
@@ -9338,7 +11052,8 @@ def _bench_build(coll):
     bar = new_mesh(lambda b: box(b, .55, .03, .03, 0, -.5, .95))
     models.append({"model": "bicycle (separate objects)",
                    "top": group([*bw, fr, saddle, bar]), "questions": [
-                       ("the wheels", [w.name for w in bw]), ("the saddle", [saddle.name]),
+                       ("the wheels", [w.name for w in bw]), ("the front wheel", [bw[0].name]),
+                       ("the saddle", [saddle.name]),
                        ("the handlebars", [bar.name]), ("the frame", [fr.name])]})
     # 10. house: separate objects
     walls = new_mesh(lambda b: box(b, 4, 3, 2.5, 0, 0, 1.25))
@@ -9354,8 +11069,105 @@ def _bench_build(coll):
     models.append({"model": "house (separate objects)",
                    "top": group([walls, rf, door, *wins, chim]), "questions": [
                        ("the roof", [rf.name]), ("the door", [door.name]),
-                       ("the windows", [w.name for w in wins]), ("the chimney", [chim.name])]})
+                       ("the windows", [w.name for w in wins]), ("the chimney", [chim.name]),
+                       ("the left window", [wins[0].name])]})
+
+    # --- harder constructions (0.18): the part is INSIDE a mesh, or the model is one skin ---
+    # 11. car whose glass and tyres share one mesh (like many downloaded models)
+    shell = new_mesh(lambda b: (box(b, 1.7, 4.6, .7, 0, 0, .75), box(b, 1.5, 2.2, .55, 0, .2, 1.375)))
+    pane_at = [(0, -.92, 1.4), (0, 1.32, 1.4), (-.765, .2, 1.42), (.765, .2, 1.42)]
+    tyre_at = [(x, y, .36) for x in (-.9, .9) for y in (-1.5, 1.5)]
+    def glass_and_tyres(b):
+        box(b, 1.3, .03, .4, *pane_at[0])
+        box(b, 1.3, .03, .4, *pane_at[1])
+        for q in pane_at[2:]:
+            box(b, .03, 1.6, .35, *q)
+        for q in tyre_at:
+            cyl(b, .36, .22, *q, axis="x", seg=20)
+    mixed = new_mesh(glass_and_tyres, ["Material.020"])
+    under = new_mesh(lambda b: (box(b, 1.5, 4.2, .08, 0, 0, .44), box(b, .5, .5, .5, .4, 0, .7),
+                                box(b, .5, .5, .5, -.4, 0, .7)))
+    models.append({"model": "car, glass and tyres in ONE mesh (look inside a mesh)",
+                   "top": group([shell, mixed, under]), "questions": [
+                       ("the windows", [part_at(mixed, "", q) for q in pane_at]),
+                       ("the tyres", [part_at(mixed, "", q) for q in tyre_at]),
+                       ("the car body", [shell.name])]})
+
+    # 12. table modelled as ONE connected surface: legs grown out of the top
+    def one_skin_table(b):
+        xs = [-.6, -.52, -.44, .44, .52, .6]
+        ys = [-.35, -.27, -.19, .19, .27, .35]
+        grid = {z: [[b.verts.new((x, y, z)) for y in ys] for x in xs] for z in (.72, .76)}
+        low = {}
+        for i in range(5):
+            for j in range(5):
+                for z in (.72, .76):
+                    g = grid[z]
+                    f = b.faces.new((g[i][j], g[i + 1][j], g[i + 1][j + 1], g[i][j + 1]))
+                    if z == .72:
+                        low[(i, j)] = f
+        rim = [(i, 0) for i in range(6)] + [(5, j) for j in range(1, 6)] + \
+              [(i, 5) for i in range(4, -1, -1)] + [(0, j) for j in range(4, 0, -1)]
+        for k in range(len(rim)):
+            (i, j), (i2, j2) = rim[k], rim[(k + 1) % len(rim)]
+            b.faces.new((grid[.72][i][j], grid[.72][i2][j2], grid[.76][i2][j2], grid[.76][i][j]))
+        for cell in ((1, 1), (1, 3), (3, 1), (3, 3)):
+            got = bmesh.ops.extrude_discrete_faces(b, faces=[low[cell]])
+            bmesh.ops.translate(b, verts=got["faces"][0].verts, vec=(0, 0, -.72))
+        bmesh.ops.recalc_face_normals(b, faces=b.faces[:])
+    st1 = new_mesh(one_skin_table, ["Material.021"])
+    models.append({"model": "table, ONE connected surface (cut at inward folds)", "top": st1,
+                   "questions": [("the tabletop", [part_at(st1, "", (0, 0, .74))]),
+                                 ("the table legs", [part_at(st1, "", (x, y, .36)) for x, y in
+                                                     ((-.48, -.23), (-.48, .23), (.48, -.23),
+                                                      (.48, .23))])]})
+
+    # 13. flask turned on a lathe: body, neck and stopper are one connected surface
+    def flask(b):
+        prof = [(0, 0), (.05, 0), (.05, .12), (.015, .14), (.015, .19), (.028, .19),
+                (.028, .225), (0, .225)]
+        vs = [b.verts.new((r, 0, z)) for r, z in prof]
+        es = [b.edges.new((vs[i], vs[i + 1])) for i in range(len(vs) - 1)]
+        bmesh.ops.spin(b, geom=vs + es, axis=(0, 0, 1), cent=(0, 0, 0), steps=24,
+                       angle=2 * math.pi)
+        bmesh.ops.remove_doubles(b, verts=b.verts[:], dist=1e-6)
+        bmesh.ops.recalc_face_normals(b, faces=b.faces[:])
+    fl = new_mesh(flask, ["Material.022"])
+    models.append({"model": "flask, ONE connected surface (cut at inward folds)", "top": fl,
+                   "questions": [("the stopper", [part_at(fl, "", (0, 0, .21))]),
+                                 ("the body of the flask", [part_at(fl, "", (0, 0, .06))])]})
+
+    # 14. a smooth figure with no creases at all: only its vertex groups say what is what
+    def figure(b):
+        bmesh.ops.create_uvsphere(b, u_segments=24, v_segments=24, radius=.3)
+        bmesh.ops.scale(b, vec=(1, .6, 3.0), verts=b.verts)
+        bmesh.ops.translate(b, verts=b.verts, vec=(0, 0, .9))
+    fig = new_mesh(figure, ["Material.023"])
+    grp = {nm: fig.vertex_groups.new(name=nm) for nm in ("DEF-spine.006", "DEF-spine.003",
+                                                         "DEF-thigh.L", "DEF-thigh.R")}
+    for v in fig.data.vertices:
+        nm = "DEF-spine.006" if v.co.z > 1.4 else "DEF-spine.003" if v.co.z > .8 else \
+            ("DEF-thigh.L" if v.co.x < 0 else "DEF-thigh.R")
+        grp[nm].add([v.index], 1.0, 'REPLACE')
+    gid = {nm: f"{fig.name}#group{g.index}" for nm, g in grp.items()}
+    models.append({"model": "figure, one smooth skin (vertex groups, rig-style names)",
+                   "top": fig, "questions": [
+                       ("the head", [gid["DEF-spine.006"]]),
+                       ("the legs", [gid["DEF-thigh.L"], gid["DEF-thigh.R"]]),
+                       ("the torso", [gid["DEF-spine.003"]])]})
+
+    # 15. a fence: nothing but matching posts in one mesh (which one is meant?)
+    post_x = [-1.25, -.75, -.25, .25, .75, 1.25]
+    fence = new_mesh(lambda b: [box(b, .08, .08, 1.0, x, 0, .5) for x in post_x],
+                     ["Material.024"])
+    models.append({"model": "fence, nothing but matching posts (which one?)", "top": fence,
+                   "questions": [("the posts", [piece_at(fence, (x, 0, .5)) for x in post_x]),
+                                 ("the leftmost post", [piece_at(fence, (post_x[0], 0, .5))])]})
     return models
+
+
+def _bench_key(cands):
+    return "|".join("+".join(c["ids"]) for c in cands)
 
 
 def _bench_prepare(cfg):
@@ -9366,10 +11178,29 @@ def _bench_prepare(cfg):
     items = []
     try:
         for m in _bench_build(sc.collection):
-            cands = _part_candidates(m["top"])
-            views = render_part_marks(m["top"], cands, 512)
-            items.append({"model": m["model"], "cands": cands, "views": views,
-                          "questions": m["questions"]})
+            top = m["top"]
+            cands = _part_candidates(top)
+            subs = {}   # what Jev is shown when it narrows a choice: looks inside a part
+            marks = {}  # (or singles out one of several matching parts); pictures per level
+
+            def level_of(level, scope, depth):
+                marks[_bench_key(level)] = render_part_marks(top, level, 512, only=scope) \
+                    if scope else render_part_marks(top, level, 512)
+                if depth >= MAX_PART_DEPTH:
+                    return
+                for c in level:
+                    if c.get("members"):
+                        subs["+".join(c["ids"])] = {"cands": c["members"], "parent": c["color"],
+                                                    "group": list(c["ids"])}
+                        level_of(c["members"], scope, depth + 1)
+                    elif c.get("inner") and len(c["ids"]) == 1:
+                        inner = _part_candidates(top, c["ids"][0])
+                        if inner:
+                            subs[c["ids"][0]] = {"cands": inner, "parent": c["color"]}
+                            level_of(inner, c["ids"][0], depth + 1)
+            level_of(cands, "", 0)
+            items.append({"model": m["model"], "cands": cands, "views": marks[_bench_key(cands)],
+                          "subs": subs, "marks": marks, "questions": m["questions"]})
     finally:
         for o in list(sc.collection.objects):
             data = o.data
@@ -9388,18 +11219,45 @@ def run_part_benchmark(cfg, items, report):
     rows, total = [], sum(len(it["questions"]) for it in items)
     k, errors = 0, 0
     for it in items:
-        color_of = {i: c["color"] for c in it["cands"] for i in c["ids"]}
+        subs = it.get("subs") or {}
+        pics = it.get("marks") or {}
+        names = {}   # part id -> how it is shown: its marking colour, 'blue>red' = the red
+        groups = []  # part found by narrowing the blue one; (ids of matching parts, colour)
+
+        def walk(level, prefix):
+            for c in level:
+                label = prefix + c["color"]
+                if len(c["ids"]) > 1:
+                    groups.append((set(c["ids"]), label))
+                    for i in c["ids"]:
+                        names.setdefault(i, label)
+                else:
+                    names[c["ids"][0]] = label
+                sub = subs.get("+".join(c["ids"]))
+                if sub:
+                    walk(sub["cands"], label + ">")
+        walk(it["cands"], "")
+
+        def show(ids):
+            ids, out = set(ids), []
+            for g, label in sorted(groups, key=lambda x: -len(x[0])):
+                if g <= ids:
+                    out.append(label)
+                    ids -= g
+            return sorted(out + [names.get(i, i) for i in ids])
         for words, expected in it["questions"]:
             k += 1
-            row = {"model": it["model"], "words": words,
-                   "expected": sorted({color_of.get(i, i) for i in expected}),
+            row = {"model": it["model"], "words": words, "expected": show(expected),
                    "expected_ids": expected}
             for mode in ("text", "pictures"):
                 report(f"Part benchmark: question {k}/{total} ({mode})…")
                 try:
-                    ids, conf, _, how, unsure = resolve_part(
+                    ids, conf, _, how, unsure, trail = resolve_part_deep(
                         cfg, f"Paint {words} of the object red", f"Paint {words} red", words,
-                        it["cands"], usage, it["views"] if mode == "pictures" else None)
+                        it["cands"], usage, it["views"] if mode == "pictures" else None,
+                        sub=lambda rid: (subs.get(rid) or {}).get("cands", []),
+                        marks=lambda cs, rid, mode=mode: (
+                            pics.get(_bench_key(cs)) if mode == "pictures" else None))
                 except ServiceError as e:
                     errors += 1
                     row[mode] = {"score": "error", "note": str(e)[:120]}
@@ -9410,8 +11268,8 @@ def run_part_benchmark(cfg, items, report):
                 want = set(expected)
                 score = "right" if got == want else "partly" if got & want else "wrong"
                 row[mode] = {"score": score, "conf": round(conf, 3), "how": how,
-                             "unsure": unsure, "answer": sorted({color_of.get(i, i)
-                                                                 for i in got})}
+                             "unsure": unsure, "looked_inside": len(trail),
+                             "answer": show(got)}
             rows.append(row)
     return {"rows": rows, "usage": usage, "models": len(items)}
 
@@ -9420,9 +11278,14 @@ def _bench_report(result, cfg):
     rows, u = result["rows"], result["usage"]
     lines = [f"V12 part benchmark — {time.strftime('%Y-%m-%d %H:%M')}, Jev "
              f"{cfg.get('jev_model', '')} via {cfg.get('jev_provider_name', '')}",
-             f"{len(rows)} questions on {result['models']} models built three ways (separate "
-             "objects / one mesh of separate pieces / one mesh with several materials); every "
-             "object name is meaningless, so names give nothing away.", ""]
+             f"{len(rows)} questions on {result['models']} models built seven ways: separate "
+             "objects / one mesh of separate pieces / one mesh with several materials / a part "
+             "INSIDE one of several meshes / one connected surface / one smooth skin with "
+             "vertex groups / nothing but matching parts. Some questions single out one of "
+             "several matching parts ('the front-left leg'). Every object name is meaningless, "
+             "so names give nothing away. "
+             "'blue>red' = the red part found by narrowing the blue one: looking inside it, "
+             "or singling out one of several matching parts.", ""]
     summary = {}
     for mode in ("text", "pictures"):
         sc = [r[mode]["score"] for r in rows if mode in r]
@@ -9462,9 +11325,10 @@ BENCH_TEXT = "V12 Part Benchmark"
 class V12_OT_part_benchmark(bpy.types.Operator):
     bl_idname = "v12.part_benchmark"
     bl_label = "Run part benchmark"
-    bl_description = ("Measure how well Jev finds the part a request means: 31 questions on 10 "
-                      "test models, each asked with and without the colour-coded pictures. "
-                      "About 60-70 Jev calls (a few cents). Your scene isn't touched; the "
+    bl_description = ("Measure how well Jev finds the part a request means: 50 questions on 15 "
+                      "test models (also parts inside a mesh, single-surface models, a "
+                      "rigged-style skin and one of several matching parts), each asked with "
+                      "and without the colour-coded pictures. About 130 Jev calls (a few cents). Your scene isn't touched; the "
                       "report goes to the Text Editor ('V12 Part Benchmark')")
 
     @classmethod
