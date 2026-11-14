@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 18, 0),
+    "version": (0, 18, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -1434,11 +1434,194 @@ def _faces_box(obj, faces):
             Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts))))
 
 
+def _mesh_points(me):
+    """The mesh's vertex positions (local) as an array, cached while the mesh doesn't change."""
+    def make():
+        import numpy as np
+        co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        return co.reshape(-1, 3).astype(np.float64)
+    return _geo_cached(me, "points", make)
+
+
+def _round_axis(o, faces=None):
+    """Is this part ROUND, and about which way? 'x', 'y' or 'z' for a wheel, pole, can, cup
+    or ring that turns about that world axis, with '-' or '+' added if it is clearly wider at
+    its low or high end (a cone, a lampshade); 'ball' for round every way; '' otherwise.
+    Measured, no names: seen along the axis, the outline must be as wide as it is high and
+    its outermost points must go all the way round (a box only has four corners out there)."""
+    import numpy as np
+    me = o.data
+    if len(me.polygons) > SKIN_MAX_FACES:
+        return ""
+    co = _mesh_points(me)
+    if faces is not None:
+        idx = np.unique(np.fromiter((v for f in faces for v in me.polygons[f].vertices),
+                                    dtype=np.int64))
+        co = co[idx]
+    if len(co) < 16:  # too few points to be round (a box has 8; a 8-sided can has 16)
+        return ""
+    mw = np.array(o.matrix_world)
+    pts = co @ mw[:3, :3].T + mw[:3, 3]
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    size, mid = hi - lo, (lo + hi) / 2
+    found = []
+    for a in range(3):
+        u, v = [i for i in range(3) if i != a]
+        if min(size[u], size[v]) < 1e-6 or \
+                abs(size[u] - size[v]) > 0.08 * max(size[u], size[v]):
+            continue
+        du, dv = pts[:, u] - mid[u], pts[:, v] - mid[v]
+        r = np.hypot(du, dv)
+        out = r >= 0.9 * r.max()
+        ang = np.sort(np.arctan2(dv[out], du[out]))
+        if len(ang) < 8:
+            continue
+        gaps = np.diff(np.concatenate([ang, ang[:1] + 2 * math.pi]))
+        if gaps.max() <= math.radians(50):  # an 8-sided wheel passes, a box never does
+            t = (pts[:, a] - lo[a]) / max(size[a], 1e-9)
+            low, high = r[t <= 0.15], r[t >= 0.85]
+            r_lo = float(low.max()) if len(low) else 0.0
+            r_hi = float(high.max()) if len(high) else 0.0
+            taper = ""
+            if min(r_lo, r_hi) < 0.6 * max(r_lo, r_hi):  # a cone, a lampshade, a funnel
+                taper = "+" if r_hi > r_lo else "-"
+            found.append("xyz"[a] + taper)
+    if len(found) == 3:
+        return "ball"
+    return found[0] if len(found) == 1 else ""
+
+
 def _region_record(o, rest, what):
     faces = _faces_of(o, rest)
+    box = _world_bbox(o) if faces is None else _faces_box(o, faces)
+    try:
+        round_ = _round_axis(o, faces)
+    except Exception:
+        traceback.print_exc()
+        round_ = ""
     return {"id": f"{o.name}#{rest}" if rest else o.name, "obj": o, "faces": faces,
-            "box": _world_bbox(o) if faces is None else _faces_box(o, faces),
+            "box": box, "size": box[1] - box[0], "round": round_,
             "what": what, "mat": _majority_material(o, faces)}
+
+
+def _region_shape(r):
+    if "shape" not in r:
+        r["shape"] = _shape_words(r["size"], _is_open(r["obj"], r["faces"]), r.get("round", ""))
+    return r["shape"]
+
+
+def _matching_groups(regions):
+    """Parts that are the same thing several times over (4 legs, 2 wheels): same material,
+    same shape words, same size within 6%. Returns [{sig, dims, members}]."""
+    groups = []
+    for r in regions:
+        dims = sorted(r["size"])
+        sig = (r["mat"].name if r["mat"] else None, _region_shape(r))
+        for g in groups:
+            if g["sig"] == sig and all(abs(x - y) <= max(0.06 * max(x, y), 0.002)
+                                       for x, y in zip(dims, g["dims"])):
+                g["members"].append(r)
+                break
+        else:
+            groups.append({"sig": sig, "dims": dims, "members": [r]})
+    return groups
+
+
+_STEP_NAMES = {"slot": "faces", "piece": "piece", "seg": "section", "group": "section"}
+FLAT_BUDGET = 9  # how many candidates the first question may have after opening parts up
+
+
+def _kids(r):
+    """What a part is made of, one level down ([] = one thing, or one shell plus a few
+    screws, or too many pieces to list). Kept on the record: it is asked for twice."""
+    if "_kids" not in r:
+        r["_kids"] = []
+        rest = r["id"].partition("#")[2]
+        steps = [] if r.get("repeat") else _child_steps(r["obj"], rest)
+        r["inner"] = len(steps)
+        if 2 <= len(steps) <= 60:
+            kids = [_region_record(r["obj"], f"{rest}.{st_}" if rest else st_,
+                                   _STEP_NAMES[st_.rstrip("0123456789")]) for st_ in steps]
+            areas = [_region_area(k) for k in kids]
+            if max(areas) <= 0.97 * sum(areas):
+                r["_kids"] = kids
+    return r["_kids"]
+
+
+def _scattered(kids, size):
+    """Do these parts sit apart from each other (tyres at the four corners, panes up at the
+    cabin) rather than forming one thing whose parts touch (the four boards of a frame, a car
+    body and its cabin)? Judged by their boxes, grown a little."""
+    pad = 0.02 * max(max(size), 1e-6)
+    seen, todo = {0}, [0]
+    while todo:
+        a = kids[todo.pop()]["box"]
+        for j, k in enumerate(kids):
+            if j in seen:
+                continue
+            b = k["box"]
+            if all(a[0][i] - pad <= b[1][i] and b[0][i] - pad <= a[1][i] for i in range(3)):
+                seen.add(j)
+                todo.append(j)
+    return len(seen) < len(kids)
+
+
+def _open_up(regions):
+    """A first-level part that is a MIXED BAG is replaced by what it holds, so those things
+    can be chosen directly, each with its own colour, in the first question: a mesh that
+    holds the tyres AND the window panes; a wheels mesh holding tyres, rims and brake discs.
+    Only where the things inside are of different kinds and sit apart, and only while the
+    question stays small (FLAT_BUDGET). A part whose pieces touch (a frame of four boards, a
+    body with its cabin) is one thing and stays one candidate; it can still be looked into.
+    Measured on the Part benchmark (0.18.0, real Jev): one question got 93% right, a second
+    question about the inside of a chosen part only 5 of 9."""
+    groups = _matching_groups(regions)
+    total = len(groups)
+    options = []
+    for g in groups:
+        kids = [k for m in g["members"] for k in _kids(m)]
+        if not kids or any(not _kids(m) for m in g["members"]):
+            continue
+        n = len(_matching_groups(kids))
+        if n < 2 or not all(_scattered(_kids(m), m["size"]) for m in g["members"]):
+            continue
+        options.append((n, g, kids))
+    for n, g, kids in sorted(options, key=lambda x: x[0]):
+        if total - 1 + n > FLAT_BUDGET:
+            continue
+        gone = {id(m) for m in g["members"]}
+        for m in g["members"]:
+            for k in _kids(m):
+                k["of"] = m["id"]
+        regions = [r for r in regions if id(r) not in gone] + kids
+        total += n - 1
+    return regions
+
+
+def _holds_words(r, where_of):
+    """'4 matching upright round discs at the bottom; 2 flat upright panels at the top; …':
+    what a part that is several things holds, so it can be found by what is in it."""
+    kids = _kids(r)
+    if not kids:
+        return ""
+    groups = sorted(_matching_groups(kids),
+                    key=lambda g: -sum(_region_area(m) for m in g["members"]))
+    bits = []
+    for g in groups[:4]:
+        ms = g["members"]
+        places = []
+        for m in ms:
+            w = where_of(m["box"])
+            if w and w not in places:
+                places.append(w)
+        s_ = ms[0]["size"]
+        bits.append((f"{len(ms)} matching {_region_shape(ms[0])}s" if len(ms) > 1 else
+                     f"a {_region_shape(ms[0])}") + f" ({s_.x:.2f} x {s_.y:.2f} x {s_.z:.2f} m"
+                    + (" each" if len(ms) > 1 else "") + ")"
+                    + (f" at the {'; '.join(places[:4])}" if places else ""))
+    more = len(groups) - len(bits)
+    return "it holds: " + "; ".join(bits) + (f"; and {more} more kinds" if more > 0 else "")
 
 
 def _region_area(r):
@@ -1464,7 +1647,7 @@ def _part_regions(top, parent=""):
     a part can be found inside a mesh that holds several things."""
     meshes = _part_meshes(top)
     regions = []
-    names = {"slot": "faces", "piece": "piece", "seg": "section", "group": "section"}
+    names = _STEP_NAMES
     if parent:
         o, rest = _split_region(parent)
         if o is None or o not in meshes:
@@ -1480,6 +1663,11 @@ def _part_regions(top, parent=""):
                    for st_ in _child_steps(o)]
     if len(regions) < 2:
         return []
+    if not parent and len(regions) <= MAX_REGIONS:
+        try:
+            regions = _open_up(regions)
+        except Exception:
+            traceback.print_exc()
 
     def vol(r):
         d = r["box"][1] - r["box"][0]
@@ -1519,9 +1707,8 @@ def _part_regions(top, parent=""):
     except Exception:
         traceback.print_exc()
         survey = None
-    for r in regions:
-        b0, b1 = r["box"]
-        size, c = b1 - b0, (b0 + b1) / 2
+    def where_of(box):
+        c = (box[0] + box[1]) / 2
 
         def rel(v, a, b):
             return (v - a) / max(b - a, 1e-6)
@@ -1534,6 +1721,10 @@ def _part_regions(top, parent=""):
         if ext.y > 0.2 * max(ext):
             vy = rel(c.y, lo.y, hi.y)
             where.insert(0, "front" if vy < 0.3 else "back" if vy > 0.7 else "")
+        return " ".join(w for w in where if w)
+    for r in regions:
+        b0, b1 = r["box"]
+        size = b1 - b0
         others = [x for x in regions if x is not r]
         facts = [f"{size.x:.2f} x {size.y:.2f} x {size.z:.2f} m",
                  f"{size.z / max(ext.z, 1e-6):.0%} of the height",
@@ -1566,9 +1757,16 @@ def _part_regions(top, parent=""):
             kind = {"slot": "materials", "piece": "separate pieces", "seg": "sections",
                     "group": "vertex groups"}[inner[0].rstrip("0123456789")]
             facts.append(f"made of {len(inner)} {kind}")
+            try:
+                holds = _holds_words(r, where_of)
+            except Exception:
+                traceback.print_exc()
+                holds = ""
+            if holds:
+                facts.append(holds)
         r["inner"] = len(inner)
-        r["where"] = " ".join(w for w in where if w)
-        r["shape"] = _shape_words(size, _is_open(r["obj"], faces))
+        r["where"] = where_of(r["box"])
+        _region_shape(r)
         r["look"] = look
         r["size"] = size
         r["desc"] = (f"{r['where']} {r['shape']}"
@@ -1578,8 +1776,29 @@ def _part_regions(top, parent=""):
     return regions
 
 
-def _shape_words(size, open_shell=False):
-    """'upright thin rod', 'flat horizontal panel', 'open hollow shell', 'solid piece'."""
+def _shape_words(size, open_shell=False, round_axis=""):
+    """'upright thin rod', 'flat horizontal panel', 'open hollow shell', 'solid piece'; and
+    for round parts (see _round_axis) 'ball', 'upright round disc' (stands like a wheel),
+    'flat round disc' (lies like a lid), 'upright round rod', 'upright round cylinder',
+    'upright round cone' (wider at the bottom), 'upside-down round cone' (wider at the top)."""
+    if round_axis == "ball":
+        return "ball"
+    if round_axis:
+        i = "xyz".index(round_axis[0])
+        thick = size[i]
+        across = sum(size[j] for j in range(3) if j != i) / 2
+        up = round_axis[0] == "z"
+        cone = bool(round_axis[1:]) and thick >= 0.25 * across  # clearly wider at one end
+        if thick < 0.6 * across and not cone:
+            return ("flat" if up else "upright") + " round disc"
+        if cone:
+            return ("open " if open_shell else "") + (
+                "lying" if not up else "upright" if round_axis[1] == "-" else "upside-down"
+            ) + " round cone"
+        if thick > 2.5 * across:
+            return ("upright" if up else "lying") + " round rod"
+        return ("open " if open_shell else "") + ("upright" if up else "lying") + \
+            " round cylinder"
     (a, ax_a), (b, ax_b), (c, ax_c) = sorted([(size.x, "x"), (size.y, "y"), (size.z, "z")])
     if c > 3.5 * max(b, 1e-6) and a >= 0.18 * max(b, 1e-6):
         return ("upright" if ax_c == "z" else "lying") + " thin rod"
@@ -1683,6 +1902,21 @@ def _member_cands(ms):
     return out
 
 
+def _group_desc(ms):
+    """One part's description, or one line for several matching parts ('4 matching upright
+    round discs, 0.22 x 0.72 x 0.72 m each, at: front left bottom; …')."""
+    if len(ms) == 1:
+        return ms[0]["desc"]
+    s_ = ms[0]["size"]
+    owners = sorted({m["obj"].name for m in ms if "#" in m["id"]})
+    return (f"{len(ms)} matching {ms[0]['shape']}s"
+            + (f" of {owners[0]!r}" if len(owners) == 1 else "") +
+            f", {s_.x:.2f} x {s_.y:.2f} x {s_.z:.2f} m each, at: "
+            + "; ".join(m["where"] or "centre" for m in ms) +
+            (f"; each {ms[0]['skin']}" if ms[0].get("skin") else "") +
+            f"; currently {ms[0]['look']}")
+
+
 def _part_candidates(top, parent=""):
     """What Jev chooses from: the parts of `top` (or of the region `parent` inside it), with
     matching repeats (4 legs, 2 wheels) merged into one candidate, at most one per marking
@@ -1699,17 +1933,7 @@ def _part_candidates(top, parent=""):
         areas = [_region_area(r) for r in regions]
         if max(areas) > 0.97 * sum(areas):
             return []
-    groups = []
-    for r in regions:
-        dims = sorted(r["size"])
-        sig = (r["mat"].name if r["mat"] else None, r["shape"])
-        for g in groups:
-            if g["sig"] == sig and all(abs(x - y) <= max(0.06 * max(x, y), 0.002)
-                                       for x, y in zip(dims, g["dims"])):
-                g["members"].append(r)
-                break
-        else:
-            groups.append({"sig": sig, "dims": dims, "members": [r]})
+    groups = _matching_groups(regions)
 
     def vol(g):
         return sum(max(m["size"].x, 1e-4) * max(m["size"].y, 1e-4) * max(m["size"].z, 1e-4)
@@ -1718,16 +1942,11 @@ def _part_candidates(top, parent=""):
     cands = []
     for i, g in enumerate(groups):
         ms = g["members"]
-        if len(ms) == 1:
-            desc = ms[0]["desc"]
-        else:
-            s_ = ms[0]["size"]
-            desc = (f"{len(ms)} matching {ms[0]['shape']}s, {s_.x:.2f} x {s_.y:.2f} x "
-                    f"{s_.z:.2f} m each, at: " + "; ".join(m["where"] or "centre" for m in ms) +
-                    (f"; each {ms[0]['skin']}" if ms[0].get("skin") else "") +
-                    f"; currently {ms[0]['look']}")
+        desc = _group_desc(ms)
         cands.append({"ids": [m["id"] for m in ms], "desc": desc, "color": MARK_COLORS[i][0],
                       "inner": len(ms) == 1 and ms[0].get("inner", 0) >= 2})
+        if any(m.get("of") for m in ms):  # opened up from these parts (see _open_up)
+            cands[-1]["of"] = {m["id"]: m["of"] for m in ms if m.get("of")}
         if 2 <= len(ms) <= len(MARK_COLORS):
             cands[-1]["members"] = _member_cands(ms)
     if len(cands) == 1 and cands[0].get("members"):
@@ -1950,19 +2169,59 @@ def resolve_part(cfg, request, step, words, cands, usage, images=None, inside=""
                 raise
             with_pics, answers = False, {}  # Jev refused the pictures: decide from the text
     choice, conf, top = _choice_result(answers.get("part", {}))
-    member = [k for k in keyed if float(answers.get(f"in_{k}", {}).get("noul", 0)) >= 0.5]
-    unsure = any(0.3 < float(answers.get(f"in_{k}", {}).get("noul", 0)) < 0.7 for k in keyed)
-    if choice == "whole" or (len(keyed) > 1 and len(member) == len(keyed)):
-        ids = []
-    elif len(member) >= 2 and choice in member:
-        ids = [i for k in member for i in keyed[k]["ids"]]
-    elif choice in keyed:
-        ids = list(keyed[choice]["ids"])
-        unsure = unsure or bool(member and choice not in member)
-    else:
-        ids = []
+    noul = {k: float(answers.get(f"in_{k}", {}).get("noul", 0)) for k in keyed}
+    ids, conf, unsure = _part_decision(choice, conf, noul, keyed)
     named = [(("+".join(keyed[k]["ids"]) if k in keyed else k), p) for k, p in top]
+    if isinstance(usage.get("_part_log"), list):  # the Part benchmark keeps Jev's raw answers
+        usage["_part_log"].append({
+            "question": "which of the matching parts" if among else
+                        "all of the piece or part of it" if inside else "which part",
+            "from": "pictures" if with_pics else "text",
+            "choice": keyed[choice]["color"] if choice in keyed else choice,
+            "choice_p": round(float(dict(top).get(choice, conf)), 3),
+            "yes_no": {c["color"]: round(noul[k], 2) for k, c in keyed.items()},
+            "decided": sorted(c["color"] for c in keyed.values() if set(c["ids"]) & set(ids))
+                       or ["all"]})
     return ids, conf, named, ("pictures" if with_pics else "text"), unsure
+
+
+def _part_decision(choice, conf, noul, keyed):
+    """Jev's answers -> (region ids, confidence, unsure). [] = all of it.
+
+    The choice question can name only ONE candidate. So when the words mean two of four
+    ('the front wheels') or two kinds of pane ('the windows'), nothing it can choose is right
+    and it falls back on 'all' — measured on the Part benchmark (0.18.0): both such questions
+    came back 'all', at 91% and 98% confidence. The yes/no asked about every candidate CAN
+    say 'these two, not those', so when it does so clearly, it decides."""
+    member = [k for k in keyed if noul[k] >= 0.5]
+    unsure = any(0.3 < v < 0.7 for v in noul.values())
+    clear = all(v >= 0.7 or v <= 0.3 for v in noul.values())
+    some = 0 < len(member) < len(keyed)
+    if choice == "whole" and some and clear and len(member) >= 2:
+        return ([i for k in member for i in keyed[k]["ids"]],
+                min(max(v, 1 - v) for v in noul.values()), False)
+    if choice == "whole" or (len(keyed) > 1 and len(member) == len(keyed)):
+        # 'all', though the yes/no singles out one: they disagree, so a person should look
+        return [], conf, unsure or (choice == "whole" and some and clear)
+    if len(member) >= 2 and choice in member:
+        return [i for k in member for i in keyed[k]["ids"]], conf, unsure
+    if choice in keyed:
+        return list(keyed[choice]["ids"]), conf, unsure or bool(member and choice not in member)
+    return [], conf, unsure
+
+
+def _whole_again(ids, cands):
+    """If every part that was opened up from one mesh (see _open_up) was chosen, the answer is
+    that mesh: all of it, also the faces too small to have been offered."""
+    out = list(ids)
+    parents = {}
+    for c in cands:
+        for i, parent in (c.get("of") or {}).items():
+            parents.setdefault(parent, []).append(i)
+    for parent, kids in parents.items():
+        if all(i in out for i in kids):
+            out = [i for i in out if i not in kids] + [parent]
+    return out
 
 
 MAX_PART_DEPTH = 3  # how many times a choice may be narrowed (looked into / singled out)
@@ -1994,6 +2253,7 @@ def resolve_part_deep(cfg, request, step, words, cands, usage, images, sub, mark
     else:
         ids, conf, top3, how, unsure = resolve_part(cfg, request, step, words, cands, usage,
                                                     images)
+    ids = _whole_again(ids, cands)
     trail = []
     level, scope = cands, ""
     for _ in range(MAX_PART_DEPTH):
@@ -2019,7 +2279,9 @@ def resolve_part_deep(cfg, request, step, words, cands, usage, images, sub, mark
         got, c2, _, how2, unsure2 = resolve_part(cfg, request, step, words, inner, usage,
                                                  marks(inner, where), **kw)
         if not got or set(got) == set(ids):
-            break  # all of it
+            # 'all of it' is an answer too: if Jev wasn't sure of it, the match isn't sure
+            conf, unsure = min(conf, c2), unsure or unsure2
+            break
         trail.append((chosen, [c for c in inner if set(c["ids"]) & set(got)]))
         ids, conf, unsure, level, scope = got, min(conf, c2), unsure or unsure2, inner, where
         how = how if how == how2 else "pictures and text"
@@ -7806,16 +8068,24 @@ def _object_dossier(top):
         traceback.print_exc()
         regions = []
     if regions:
-        kind = "meshes" if len(meshes) > 1 else \
+        kind = "parts" if any(r.get("of") for r in regions) else \
+            "meshes" if len(meshes) > 1 else \
             {"slot": "materials", "piece": "separate pieces", "seg": "sections of one surface",
              "group": "vertex groups"}.get(
                 regions[0]["id"].partition("#")[2].rstrip("0123456789"), "parts")
-        lines.append(f"  Its parts ({len(regions)} {kind}):")
-        for r in sorted(regions, key=_region_area, reverse=True)[:8]:
-            d = r["desc"]
-            lines.append("  - " + (d if len(d) <= 260 else d[:257] + "…"))
-        if len(regions) > 8:
-            lines.append(f"  - … and {len(regions) - 8} smaller ones")
+        # matching parts (4 tyres, 40 bolts) are one line, like the choices Jev gets
+        groups = sorted(_matching_groups(regions),
+                        key=lambda g: -sum(_region_area(m) for m in g["members"]))
+        lines.append(f"  Its parts ({len(regions)} {kind}"
+                     + (f", {len(groups)} kinds" if len(groups) != len(regions) else "") + "):")
+        for g in groups[:8]:
+            d = _group_desc(g["members"])
+            if len(d) > 320:  # shorten the measurements, never what it currently looks like
+                facts, sep, look = d.partition("; currently ")
+                d = facts[:max(120, 318 - len(sep) - len(look))] + "…" + sep + look
+            lines.append("  - " + d)
+        if len(groups) > 8:
+            lines.append(f"  - … and {len(groups) - 8} smaller kinds")
     else:
         o = meshes[0]
         m = _majority_material(o)
@@ -11022,13 +11292,17 @@ def _bench_build(coll):
             box(b, .77, .28, .025, 0, -.01, z)
         box(b, .83, .01, 1.6, 0, .155, .8)
     bs = new_mesh(shelf, ["Material.013", "Material.014", "Material.015"])
+    # One material per board, by the order the boards were made (6 faces each): 4 frame
+    # boards, 3 shelves, the back. (Up to 0.18.0 this went by where a face's centre was,
+    # which put two faces of the side boards with the shelves and split the back panel in
+    # two — so two of the expected answers were themselves wrong.)
     for p in bs.data.polygons:
-        c = p.center
-        p.material_index = 2 if c.y > .148 and abs(c.x) < .39 and .03 < c.z < 1.57 else \
-            1 if abs(c.x) < .39 and any(abs(c.z - z) < .02 for z in (.42, .8, 1.18)) else 0
+        p.material_index = 0 if p.index < 24 else 1 if p.index < 42 else 2
+    # 'the middle shelf', not 'the top shelf': the frame's top board is a top shelf too
     models.append({"model": "bookshelf (one mesh, three materials)", "top": bs, "questions": [
         ("the shelves", [f"{bs.name}#slot1"]), ("the back panel", [f"{bs.name}#slot2"]),
-        ("the frame", [f"{bs.name}#slot0"]), ("the top shelf", [part_at(bs, "slot1", (0, -.01, 1.18))])]})
+        ("the frame", [f"{bs.name}#slot0"]),
+        ("the middle shelf", [part_at(bs, "slot1", (0, -.01, .8))])]})
     # 8. snowman: one mesh, separate pieces
     def snowman(b):
         ball(b, .5, 0, 0, .5)
@@ -11163,6 +11437,31 @@ def _bench_build(coll):
     models.append({"model": "fence, nothing but matching posts (which one?)", "top": fence,
                    "questions": [("the posts", [piece_at(fence, (x, 0, .5)) for x in post_x]),
                                  ("the leftmost post", [piece_at(fence, (post_x[0], 0, .5))])]})
+
+    # 16. a desk with things on it, all in one mesh: nine different things in ONE question
+    # (how many candidates can a single question hold?)
+    leg_xy = ((-.74, -.29), (.74, -.29), (-.74, .29), (.74, .29))
+
+    def desk(b):
+        box(b, 1.6, .7, .05, 0, 0, .745)                 # top
+        for x, y in leg_xy:
+            box(b, .06, .06, .72, x, y, .36)             # legs
+        box(b, .5, .6, .15, -.4, 0, .645)                # drawer under the top
+        cyl(b, .1, .03, .6, .2, .785)                    # lamp: base,
+        cyl(b, .02, .5, .6, .2, 1.05)                    # pole,
+        cyl(b, .15, .2, .6, .2, 1.38, r2=.07)            # shade
+        cyl(b, .045, .1, -.2, -.15, .82)                 # mug
+        box(b, .2, .28, .04, .15, -.1, .79)              # book
+        ball(b, .06, -.55, .1, .83)                      # ball
+    dk = new_mesh(desk, ["Material.025"])
+    models.append({"model": "desk with things on it, one mesh (nine things in one question)",
+                   "top": dk, "questions": [
+        ("the lampshade", [piece_at(dk, (.6, .2, 1.38))]),
+        ("the mug", [piece_at(dk, (-.2, -.15, .82))]),
+        ("the book", [piece_at(dk, (.15, -.1, .79))]),
+        ("the drawer", [piece_at(dk, (-.4, 0, .645))]),
+        ("the ball", [piece_at(dk, (-.55, .1, .83))]),
+        ("the desk legs", [piece_at(dk, (x, y, .36)) for x, y in leg_xy])]})
     return models
 
 
@@ -11237,6 +11536,12 @@ def run_part_benchmark(cfg, items, report):
                 if sub:
                     walk(sub["cands"], label + ">")
         walk(it["cands"], "")
+        opened = {}  # a mesh that was opened up into several candidates: shown as all of them
+        for c in it["cands"]:
+            for parent in set((c.get("of") or {}).values()):
+                opened.setdefault(parent, []).append(c["color"])
+        for parent, cols in opened.items():
+            names[parent] = "+".join(sorted(cols))
 
         def show(ids):
             ids, out = set(ids), []
@@ -11251,6 +11556,7 @@ def run_part_benchmark(cfg, items, report):
                    "expected_ids": expected}
             for mode in ("text", "pictures"):
                 report(f"Part benchmark: question {k}/{total} ({mode})…")
+                usage["_part_log"] = []  # Jev's raw answers, so a miss can be explained
                 try:
                     ids, conf, _, how, unsure, trail = resolve_part_deep(
                         cfg, f"Paint {words} of the object red", f"Paint {words} red", words,
@@ -11269,9 +11575,14 @@ def run_part_benchmark(cfg, items, report):
                 score = "right" if got == want else "partly" if got & want else "wrong"
                 row[mode] = {"score": score, "conf": round(conf, 3), "how": how,
                              "unsure": unsure, "looked_inside": len(trail),
-                             "answer": show(got)}
+                             "answer": show(got),
+                             "auto": bool(conf >= cfg.get("auto", 0.9) and not unsure),
+                             "asked": usage["_part_log"]}
             rows.append(row)
-    return {"rows": rows, "usage": usage, "models": len(items)}
+    usage.pop("_part_log", None)
+    return {"rows": rows, "usage": usage, "models": len(items),
+            "version": ".".join(str(x) for x in bl_info["version"]),
+            "auto_threshold": cfg.get("auto", 0.9)}
 
 
 def _bench_report(result, cfg):
@@ -11299,6 +11610,21 @@ def _bench_report(result, cfg):
         lines.append(f"{s:16}{f'{a}/{n} ({a / n:.0%})':>16}{f'{b}/{n} ({b / n:.0%})':>18}")
     lines.append(f"Jev: {u['jev_calls']} calls, {u['jev_tokens']:,} tokens, "
                  f"≈${u.get('jev_cost', 0.0):.4f}")
+    # In real use a match below the auto-run confidence, or one Jev was unsure of, waits for
+    # approval. So what matters most is what would have RUN UNASKED and been wrong.
+    lines.append("")
+    lines.append(f"What the approval gate would have done (auto-run at "
+                 f"{result.get('auto_threshold', 0.9):.0%}):")
+    for mode in ("text", "pictures"):
+        done = [r[mode] for r in rows if mode in r and r[mode].get("score") != "error"]
+        auto = [x for x in done if x.get("auto")]
+        ask = [x for x in done if not x.get("auto")]
+        bad = sum(1 for x in auto if x["score"] != "right")
+        summary[mode]["auto"] = len(auto)
+        summary[mode]["auto_not_right"] = bad
+        lines.append(f"  {mode + ':':10} {len(auto)} would run without asking, {bad} of them "
+                     f"not right; {len(ask)} would ask first "
+                     f"({sum(1 for x in ask if x['score'] == 'right')} of those were right)")
     lines += ["", "Each answer is a marking colour from the pictures (expected → answer).", ""]
     mark = {"right": "✓", "partly": "~", "wrong": "✗", "error": "!"}
     last = None
@@ -11316,6 +11642,19 @@ def _bench_report(result, cfg):
                              + (" (unsure)" if x.get("unsure") else ""))
         lines.append(f"  {r['words']:<24} expected {'+'.join(r['expected']):<14} "
                      f"text: {cells[0]:<26} pictures: {cells[1]}")
+    missed = [r for r in rows if r.get("pictures", {}).get("score") in ("partly", "wrong")]
+    if missed:
+        lines += ["", "Not right with pictures — what Jev answered at each question "
+                      "(its one choice, then yes/no per candidate):"]
+        for r in missed:
+            x = r["pictures"]
+            lines.append(f"  {r['words']} ({r['model'].split(' (')[0]}): expected "
+                         f"{'+'.join(r['expected'])}, got {'+'.join(x['answer'])}"
+                         + ("  — RAN WITHOUT ASKING" if x.get("auto") else ""))
+            for a in x.get("asked", []):
+                yn = ", ".join(f"{c} {v:.2f}" for c, v in a["yes_no"].items())
+                lines.append(f"      {a['question']}: chose {a['choice']} "
+                             f"({a['choice_p']:.0%}); yes/no: {yn} -> {'+'.join(a['decided'])}")
     return "\n".join(lines), summary
 
 
@@ -11325,10 +11664,10 @@ BENCH_TEXT = "V12 Part Benchmark"
 class V12_OT_part_benchmark(bpy.types.Operator):
     bl_idname = "v12.part_benchmark"
     bl_label = "Run part benchmark"
-    bl_description = ("Measure how well Jev finds the part a request means: 50 questions on 15 "
+    bl_description = ("Measure how well Jev finds the part a request means: 56 questions on 16 "
                       "test models (also parts inside a mesh, single-surface models, a "
                       "rigged-style skin and one of several matching parts), each asked with "
-                      "and without the colour-coded pictures. About 130 Jev calls (a few cents). Your scene isn't touched; the "
+                      "and without the colour-coded pictures. About 140 Jev calls (about a cent). Your scene isn't touched; the "
                       "report goes to the Text Editor ('V12 Part Benchmark')")
 
     @classmethod
