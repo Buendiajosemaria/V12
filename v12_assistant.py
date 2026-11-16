@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 18, 1),
+    "version": (0, 19, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -153,6 +153,16 @@ SUBSYSTEMS = {
     "assets": "Getting a READY-MADE 3D model (vehicle, furniture, prop, plant, character...) from "
               "a free online model library and importing it, instead of building it from "
               "basic shapes.",
+    "adjust": "Changing something that ALREADY EXISTS, without making anything new: ONE value "
+              "of an existing modifier (a wider bevel, more array copies, a geometry-nodes "
+              "input), of an existing light or camera (brighter, another colour, focal length, "
+              "depth of field), of an existing material's or the world's shader values (a bit "
+              "glossier, a texture's scale, background strength), of a constraint or physics "
+              "(mass, friction), an object's visibility, or another render, output or "
+              "colour-management option (denoising, transparent background, motion blur, file "
+              "format); removing, applying or reordering modifiers; and checking and repairing "
+              "a geometry-nodes setup. Not adding a new modifier, light, camera or material "
+              "(modeling / rendering / texturing do that), and not moving, rotating or scaling.",
 }
 
 CATEGORIES = {
@@ -241,6 +251,19 @@ CATEGORIES = {
     "assets": {
         "library": "Finding a free ready-made model that matches a description (e.g. 'a red "
                    "car', 'a wooden chair') and importing it into the scene.",
+    },
+    "adjust": {
+        "setting": "Setting ONE value of something that already exists to a new value: a "
+                   "modifier's setting, a geometry-nodes input, a light's or camera's own "
+                   "setting, a value in an existing material's shader nodes, physics, "
+                   "visibility, or a render / output / colour / world option.",
+        "modifier_stack": "Removing a modifier (or constraint) from an object, applying a "
+                          "modifier so it becomes permanent mesh, or changing the order of an "
+                          "object's modifiers. Not changing a modifier's values.",
+        "geometry_nodes": "Checking an object's geometry-nodes setup for problems and "
+                          "repairing them (nothing shows, instances ignore later modifiers, "
+                          "generated mesh lost its material). Not changing one of its inputs: "
+                          "that is 'setting'.",
     },
 }
 
@@ -2172,6 +2195,13 @@ def resolve_part(cfg, request, step, words, cands, usage, images=None, inside=""
     noul = {k: float(answers.get(f"in_{k}", {}).get("noul", 0)) for k in keyed}
     ids, conf, unsure = _part_decision(choice, conf, noul, keyed)
     named = [(("+".join(keyed[k]["ids"]) if k in keyed else k), p) for k, p in top]
+    if isinstance(usage.get("_part_maybe"), list) and ids:
+        # what Jev was undecided about and V12 left out: shown with the plan, so a person
+        # approving the step sees what else the words might mean (of the question that
+        # settled the answer; a later 'all of it' leaves it standing)
+        usage["_part_maybe"][:] = [
+            (c, noul[k]) for k, c in sorted(keyed.items(), key=lambda kc: -noul[kc[0]])
+            if 0.3 < noul[k] < 0.7 and not set(c["ids"]) & set(ids)]
     if isinstance(usage.get("_part_log"), list):  # the Part benchmark keeps Jev's raw answers
         usage["_part_log"].append({
             "question": "which of the matching parts" if among else
@@ -2204,7 +2234,12 @@ def _part_decision(choice, conf, noul, keyed):
         # 'all', though the yes/no singles out one: they disagree, so a person should look
         return [], conf, unsure or (choice == "whole" and some and clear)
     if len(member) >= 2 and choice in member:
-        return [i for k in member for i in keyed[k]["ids"]], conf, unsure
+        # The part Jev chose, plus every other part its yes/no is CLEAR about. A second part
+        # at 50-70% is a maybe, not a yes: on the Part benchmark (0.18.1, real Jev) the eight
+        # parts that were added wrongly had scored 0.50-0.74, the second parts that belonged
+        # 0.73-0.98 ('the head' came back as head + torso on a 0.54).
+        keep = [k for k in member if k == choice or noul[k] >= 0.7]
+        return [i for k in keep for i in keyed[k]["ids"]], conf, unsure
     if choice in keyed:
         return list(keyed[choice]["ids"]), conf, unsure or bool(member and choice not in member)
     return [], conf, unsure
@@ -6847,6 +6882,13 @@ _STOPWORDS = {"a", "an", "the", "of", "free", "model", "models", "3d", "with", "
               "find", "get", "some", "one", "that", "is", "in", "on"}
 
 
+_PHRASES = {"frame rate": "fps", "frames per second": "fps", "depth of field": "dof depth field",
+            "f stop": "fstop aperture", "f-stop": "fstop aperture", "fstop": "fstop aperture",
+            "focal length": "lens focal length", "field of view": "lens angle field view",
+            "transparent background": "film transparent", "see through": "alpha transmission",
+            "render time": "samples time limit", "light bounces": "bounces max"}
+
+
 def _tokens(text):
     out = []
     for w in re.findall(r"[a-z0-9]+", str(text).lower()):
@@ -7819,6 +7861,20 @@ only ever painted on the outside (top, front, back), never underneath. Never mov
 - To undo material, texture or stripe changes, use ONE step per object: "Restore the original \
 materials of Car". Never rebuild the old look with new materials, and never delete helper \
 objects to do it.
+- To change a value of something that ALREADY EXISTS (a modifier, a geometry-nodes input, a \
+light, a camera, an existing material's shader values, physics, visibility, or a render / \
+output / colour / world setting), use ONE step per value, naming the thing, the setting and \
+the new value: "Set the width of the Bevel modifier of Table to 0.05 m", "Set the Density \
+input of the geometry nodes of Ground to 12", "Set the strength of Key Light to 500", "Turn \
+on depth of field on Shot Camera", "Set the roughness of the material of Vase to 0.2", "Turn \
+on transparent background in the render settings". For 'twice as…' or '20% less' say "x2" or \
+"-20%". Never add a second modifier, light or material to change one that is there. "What \
+the objects this is about are made of" lists each object's modifiers and their values.
+- To remove, apply or reorder a modifier, ONE step: "Remove the Subdivision modifier from \
+Table", "Apply the Mirror modifier of Table", "Move the Bevel modifier of Table to the top".
+- If geometry nodes on an object are broken or the dossier lists a PROBLEM with them, ONE \
+step: "Check and repair the geometry nodes of Ground". An empty input is set with its own \
+step: "Set the Rock input of the geometry nodes of Ground to Rock".
 - To position or aim several existing cameras around something, use ONE step: "Arrange all \
 cameras around Crate". To set up several lights around something, use ONE step: "Arrange the \
 lights around Crate". To move or aim one existing camera, say "Frame <camera> on <object> from \
@@ -7940,6 +7996,1299 @@ def _is_top(o):
     rig object (not on a bone, which makes it one of the rig's parts)."""
     p = o.parent
     return p is None or (p.type == 'ARMATURE' and p.get("v12_rig") and o.parent_type == 'OBJECT')
+
+
+# =============================================================================
+# 12b. Settings: change any value Blender itself describes
+# =============================================================================
+# V12's other tools each do one prepared thing. This layer is the general one. Every modifier,
+# constraint, light, camera, physics body, shader node, geometry-nodes input and render option
+# describes itself to scripts: its name, what it does, its range, its options. So V12 lists
+# what is there, Jev picks the one a step means, and Blender sets it. Nothing is generated:
+# one value of something that already exists changes, and the result says what it was before.
+#
+# A catalog is a list of OWNERS (a modifier, the light itself, a material's shader nodes, the
+# render settings…), each with its SETTINGS as plain data, so it can cross to the planning
+# thread. Running a step looks the setting up again, live, by owner key and setting id.
+
+SETTING_CANDIDATES = 12  # how many settings Jev chooses among
+
+_RNA_SKIP = {
+    "rna_type", "name", "type", "show_expanded", "is_active", "is_override_data",
+    "use_pin_to_last", "show_in_editmode", "show_on_cage", "persistent_uid", "execution_time",
+    "is_valid", "is_proxy_local", "show_group_selector", "show_manage_panel", "bake_directory",
+    "bake_target", "active", "select", "use_extra_user", "use_fake_user", "tag", "is_evaluated",
+    "node_group", "node_warnings", "panels", "properties", "bakes",
+}
+_NESTED_SKIP = {"ffmpeg", "bake", "views", "stereo_views", "view_settings", "display_settings",
+                "linear_colorspace_settings", "image_user", "color_mapping", "texture_mapping",
+                "cycles", "eevee", "safe_areas", "animation_data", "override_library",
+                "preview", "asset_data", "library_weak_reference", "stereo",
+                "cycles_visibility", "lightgroup"}
+_KIND_WORDS = {"modifier": "the modifier", "nodes": "the node group of modifier",
+               "constraint": "the constraint", "data": "the light or camera itself",
+               "object": "the object itself", "rigid_body": "the rigid-body physics",
+               "material": "the material", "render": "the render settings",
+               "cycles": "the Cycles settings", "eevee": "the EEVEE settings",
+               "color": "the colour management", "world": "the world"}
+_ID_KINDS = {"Object": "object", "Collection": "collection", "Material": "material",
+             "Image": "image"}
+_OBJECT_PROPS = {"hide_render", "hide_viewport", "hide_select", "display_type", "show_wire",
+                 "show_in_front", "show_name", "show_bounds", "color", "pass_index",
+                 "visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission",
+                 "visible_volume_scatter", "visible_shadow", "is_shadow_catcher", "is_holdout"}
+
+
+def _is_id_type(rna_type):
+    b = rna_type
+    while b is not None:
+        if b.identifier == "ID":
+            return True
+        b = b.base
+    return False
+
+
+def _rna_settings(owner, out, path="", label="", depth=0, only=None, skip=(), max_depth=2):
+    """Append every setting of an RNA struct that can be changed: numbers, on/off switches,
+    options, vectors, colours, text, and links to an object / collection / material / image.
+    Goes into its sub-structures (a camera's depth of field, cloth settings)."""
+    try:
+        props = owner.bl_rna.properties
+    except AttributeError:
+        return out
+    for p in props:
+        ident = p.identifier
+        if ident in _RNA_SKIP or ident in skip or p.is_hidden or \
+                ident.startswith(("open_", "bl_", "ui_", "is_")):
+            continue
+        if only is not None and depth == 0 and ident not in only:
+            continue
+        try:
+            val = getattr(owner, ident)
+        except Exception:
+            continue
+        name = (label + " > " if label else "") + (p.name or ident.replace("_", " ").title())
+        s = {"id": path + ident, "name": name, "desc": (p.description or "").strip(),
+             "sub": getattr(p, "subtype", "NONE")}
+        t = p.type
+        if t == 'POINTER':
+            ft = p.fixed_type
+            if ft is not None and _is_id_type(ft):
+                kind = _ID_KINDS.get(ft.identifier)
+                if kind is None or p.is_readonly:
+                    continue
+                s.update(kind=kind, raw=val.name if val is not None else "")
+            else:
+                if val is not None and depth < max_depth and ident not in _NESTED_SKIP and \
+                        "Curve" not in (ft.identifier if ft is not None else ""):
+                    _rna_settings(val, out, path + ident + ".", name, depth + 1,
+                                  max_depth=max_depth)
+                continue
+        elif p.is_readonly:
+            continue
+        elif t in ('FLOAT', 'INT'):
+            n = getattr(p, "array_length", 0)
+            if n:
+                if n not in (2, 3, 4):
+                    continue
+                s.update(kind="color" if p.subtype in ('COLOR', 'COLOR_GAMMA') else "vector",
+                         raw=[float(x) for x in val], len=n)
+                default = [float(x) for x in p.default_array]
+            else:
+                s.update(kind="integer" if t == 'INT' else "number", raw=val)
+                default = p.default
+            s.update(min=float(p.hard_min), max=float(p.hard_max), default=default,
+                     soft=[float(p.soft_min), float(p.soft_max)])
+        elif t == 'BOOLEAN':
+            if getattr(p, "array_length", 0):
+                continue
+            s.update(kind="bool", raw=bool(val), default=bool(p.default))
+        elif t == 'ENUM':
+            if p.is_enum_flag:
+                continue
+            items = [[e.identifier, e.name or e.identifier] for e in p.enum_items]
+            if not items:
+                continue
+            s.update(kind="enum", raw=val, items=items, default=p.default)
+        elif t == 'STRING':
+            s.update(kind="text", raw=val, default=p.default)
+        else:
+            continue
+        out.append(s)
+    return out
+
+
+_SOCKET_KINDS = {"VALUE": "number", "INT": "integer", "BOOLEAN": "bool", "VECTOR": "vector",
+                 "RGBA": "color", "STRING": "text", "OBJECT": "object",
+                 "COLLECTION": "collection", "MATERIAL": "material", "IMAGE": "image",
+                 "ROTATION": "vector", "MENU": "text"}
+_NODE_BASE = set()
+
+
+def _socket_setting(sock_type, value, s):
+    """Fill kind/raw for a node socket or a geometry-nodes input of this type; False if V12
+    doesn't change that kind of value."""
+    kind = _SOCKET_KINDS.get(sock_type)
+    if kind is None:
+        return False
+    if kind in ("vector", "color"):
+        try:
+            raw = [float(x) for x in value]
+        except TypeError:
+            return False
+        s.update(kind=kind, raw=raw, len=len(raw))
+        if sock_type == "ROTATION":
+            s["sub"] = "EULER"
+    elif kind in _ID_KINDS.values():
+        s.update(kind=kind, raw=value.name if value is not None else "")
+    elif kind == "bool":
+        s.update(kind=kind, raw=bool(value))
+    elif kind == "text":
+        s.update(kind=kind, raw="" if value is None else str(value))
+    else:
+        s.update(kind=kind, raw=value)
+    return True
+
+
+def _node_settings(tree, out):
+    """Every value inside a node tree that isn't driven by a link: the unconnected inputs of
+    each node (a Principled shader's Roughness, a Noise texture's Scale, a scatter's Density)
+    and each node's own options. Changing one never rewires anything."""
+    if not _NODE_BASE:
+        _NODE_BASE.update(bpy.types.Node.bl_rna.properties.keys())
+    for node in tree.nodes:
+        if node.mute or node.type in ('FRAME', 'REROUTE', 'GROUP_INPUT', 'GROUP_OUTPUT'):
+            continue
+        nlabel = node.label or node.name
+        for sock in node.inputs:
+            if sock.is_linked or not sock.enabled or sock.hide_value or \
+                    not hasattr(sock, "default_value"):
+                continue
+            s = {"id": f"node:{node.name}|in:{sock.identifier}", "name": f"{nlabel} > {sock.name}",
+                 "desc": (getattr(sock, "description", "") or "").strip(), "sub": "NONE"}
+            if not _socket_setting(sock.type, sock.default_value, s):
+                continue
+            dv = sock.bl_rna.properties.get("default_value")
+            if dv is not None and s["kind"] in ("number", "integer", "vector", "color"):
+                s.update(min=float(dv.hard_min), max=float(dv.hard_max),
+                         soft=[float(dv.soft_min), float(dv.soft_max)])
+                if s.get("sub") == "NONE":
+                    s["sub"] = dv.subtype
+            out.append(s)
+        own = _rna_settings(node, [], label=nlabel, skip=_NODE_BASE, max_depth=0)
+        for s in own:
+            s["id"] = f"node:{node.name}|prop:{s['id']}"
+        out += own
+    return out
+
+
+# --- geometry-nodes inputs (the values shown on the modifier) -----------------------------------
+
+def _gn_get(mod, ident):
+    ins = getattr(getattr(mod, "properties", None), "inputs", None)
+    if ins is not None:  # Blender 5: typed inputs
+        return getattr(ins, ident).value
+    return mod[ident]    # Blender 4: custom properties
+
+
+def _gn_set(mod, ident, value):
+    ins = getattr(getattr(mod, "properties", None), "inputs", None)
+    if ins is not None:
+        getattr(ins, ident).value = value
+    else:
+        mod[ident] = value
+    mod.id_data.update_tag()
+
+
+def _gn_input_used(mod, ident):
+    try:
+        return bool(mod.is_input_used(ident))
+    except Exception:
+        return True
+
+
+def _gn_inputs(mod, out):
+    ng = mod.node_group
+    if ng is None:
+        return out
+    for it in ng.interface.items_tree:
+        if it.item_type != 'SOCKET' or it.in_out != 'INPUT' or \
+                it.socket_type == 'NodeSocketGeometry' or getattr(it, "hide_in_modifier", False):
+            continue
+        st_ = it.socket_type[len("NodeSocket"):]
+        sock_type = next((k for k, pre in (
+            ("VALUE", "Float"), ("INT", "Int"), ("BOOLEAN", "Bool"), ("VECTOR", "Vector"),
+            ("RGBA", "Color"), ("STRING", "String"), ("OBJECT", "Object"),
+            ("COLLECTION", "Collection"), ("MATERIAL", "Material"), ("IMAGE", "Image"),
+            ("ROTATION", "Rotation"), ("MENU", "Menu")) if st_.startswith(pre)), None)
+        if sock_type is None:
+            continue
+        try:
+            val = _gn_get(mod, it.identifier)
+        except Exception:
+            continue
+        s = {"id": f"input:{it.identifier}", "name": it.name,
+             "desc": (it.description or "").strip(), "sub": getattr(it, "subtype", "NONE"),
+             "used": _gn_input_used(mod, it.identifier)}
+        if not _socket_setting(sock_type, val, s):
+            continue
+        if s["kind"] in ("number", "integer"):
+            s.update(min=float(getattr(it, "min_value", -1e38)),
+                     max=float(getattr(it, "max_value", 1e38)),
+                     default=getattr(it, "default_value", None))
+        out.append(s)
+    return out
+
+
+# --- owners --------------------------------------------------------------------------------
+
+def _find_object(name):
+    o = bpy.data.objects.get(name)
+    if o is None and name:
+        o = next((x for x in bpy.data.objects if x.name.lower() == name.lower()), None)
+    return o
+
+
+def _owner_parts(key):
+    """'Table|modifier:Bevel' -> ('Table', 'modifier', 'Bevel'); '|render' -> ('', 'render', '')."""
+    obj_name, _, rest = key.partition("|")
+    kind, _, name = rest.partition(":")
+    return obj_name, kind, name
+
+
+def _owner_target(key):
+    """The live thing an owner key means: ('rna', struct) | ('gn', modifier) | ('tree', tree).
+    Raises ToolError if it is gone."""
+    obj_name, kind, name = _owner_parts(key)
+    sc = bpy.context.scene
+    if not obj_name:
+        if kind == "render":
+            return "rna", sc.render
+        if kind == "cycles" and hasattr(sc, "cycles"):
+            return "rna", sc.cycles
+        if kind == "eevee":
+            return "rna", sc.eevee
+        if kind == "color":
+            return "rna", sc.view_settings
+        if kind == "world" and sc.world is not None and sc.world.node_tree is not None:
+            return "tree", sc.world.node_tree
+        raise ToolError(f"The scene has no '{kind}' settings")
+    o = _find_object(obj_name)
+    if o is None:
+        raise ToolError(f"Object '{obj_name}' not found")
+    if kind == "object":
+        return "rna", o
+    if kind == "data" and o.data is not None:
+        return "rna", o.data
+    if kind == "rigid_body" and o.rigid_body is not None:
+        return "rna", o.rigid_body
+    if kind in ("modifier", "nodes"):
+        m = o.modifiers.get(name)
+        if m is None:
+            raise ToolError(f"'{o.name}' has no modifier named '{name}' (any more)")
+        if kind == "nodes":
+            if m.type != 'NODES' or m.node_group is None:
+                raise ToolError(f"Modifier '{name}' of '{o.name}' has no node group")
+            return "tree", m.node_group
+        return ("gn" if m.type == 'NODES' else "rna"), m
+    if kind == "constraint":
+        c = o.constraints.get(name)
+        if c is None:
+            raise ToolError(f"'{o.name}' has no constraint named '{name}' (any more)")
+        return "rna", c
+    if kind == "material":
+        mat = bpy.data.materials.get(name)
+        if mat is None or mat.node_tree is None:
+            raise ToolError(f"Material '{name}' has no shader nodes to change")
+        return "tree", mat.node_tree
+    raise ToolError(f"'{o.name}' has no {kind.replace('_', ' ')} settings")
+
+
+def _owner_settings(key):
+    how, target = _owner_target(key)
+    _, kind, _ = _owner_parts(key)
+    if how == "tree":
+        return _node_settings(target, [])
+    if how == "gn":
+        return _gn_inputs(target, _rna_settings(target, [], only={"show_viewport", "show_render"}))
+    if kind == "object":
+        return _rna_settings(target, [], only=_OBJECT_PROPS, max_depth=0)
+    if kind == "render":
+        return _rna_settings(target, [], max_depth=1)
+    return _rna_settings(target, [])
+
+
+def _type_words(rna_struct):
+    return (rna_struct.bl_rna.name or rna_struct.bl_rna.identifier).strip()
+
+
+def _settings_catalog(obj_name=""):
+    """Main thread. Everything on this object — or, with no object, on the scene — that has
+    settings: [{key, label, settings, shared}]. A parent also offers what is on its mesh
+    children, so 'the bevel of Car' works on an imported model. shared: a sentence, when
+    changing this owner changes other objects too (a material or node group they also use)."""
+    owners = []
+
+    def add(key, label, shared=""):
+        try:
+            sets = _owner_settings(key)
+        except ToolError:
+            return
+        except Exception:
+            traceback.print_exc()
+            return
+        if sets:
+            owners.append({"key": key, "label": label, "settings": sets, "shared": shared})
+    if not obj_name:
+        sc = bpy.context.scene
+        add("|render", "the scene's render and output settings (resolution, frame rate, film, "
+                       "file format)")
+        if sc.render.engine == 'CYCLES':
+            add("|cycles", "the Cycles render engine's settings (samples, denoising, light "
+                           "bounces)")
+        elif sc.render.engine.startswith('BLENDER_EEVEE'):
+            add("|eevee", "the EEVEE render engine's settings (samples, shadows, raytracing)")
+        add("|color", "the scene's colour management (view transform, look, exposure, gamma)")
+        add("|world", "the world's shader nodes (background colour and strength)")
+        return owners
+    top = _find_object(obj_name)
+    if top is None:
+        return owners
+    targets = [top] + [c for c in top.children_recursive if c.type == 'MESH'][:12]
+    mats = []
+    for o in targets:
+        of = "" if o is top else f" of its part '{o.name}'"
+        for m in o.modifiers:
+            if m.type == 'NODES':
+                g = m.node_group.name if m.node_group else "none"
+                add(f"{o.name}|modifier:{m.name}",
+                    f"the Geometry Nodes modifier '{m.name}'{of} (node group '{g}'): the "
+                    "inputs shown on the modifier")
+                if m.node_group is not None:
+                    n = m.node_group.users
+                    add(f"{o.name}|nodes:{m.name}",
+                        f"INSIDE the geometry-nodes group '{g}' of modifier '{m.name}'{of}: "
+                        "values on its nodes that aren't exposed as inputs",
+                        f"the node group '{g}' has {n} users; this changes it for all of them"
+                        if n > 1 else "")
+            else:
+                add(f"{o.name}|modifier:{m.name}",
+                    f"the {_type_words(m).replace(' Modifier', '')} modifier '{m.name}'{of}")
+        for c in o.constraints:
+            add(f"{o.name}|constraint:{c.name}", f"the {_type_words(c)} '{c.name}'{of}")
+        if o.type == 'LIGHT':
+            add(f"{o.name}|data", f"the light '{o.name}' itself ({o.data.type.lower()} light: "
+                                  "strength, colour, size, shadows)")
+        elif o.type == 'CAMERA':
+            add(f"{o.name}|data", f"the camera '{o.name}' itself (lens, sensor, clipping, depth "
+                                  "of field)")
+        if o.rigid_body is not None:
+            add(f"{o.name}|rigid_body", f"the rigid-body physics of '{o.name}' (mass, friction, "
+                                        "bounciness)")
+        add(f"{o.name}|object", f"the object '{o.name}' itself (visibility in viewport and "
+                                "renders, display, what rays see it)")
+        if o.type == 'MESH':
+            mats += [sl.material for sl in o.material_slots if sl.material is not None]
+    for mat in list(dict.fromkeys(mats))[:8]:
+        if mat.node_tree is not None:
+            add(f"{top.name}|material:{mat.name}",
+                f"the shader nodes of the material '{mat.name}' (roughness, metallic, colours, "
+                "texture scales…)",
+                f"the material '{mat.name}' is used in {mat.users} places; this changes it in "
+                "all of them" if mat.users > 1 else "")
+    return owners
+
+
+# --- showing and parsing values ----------------------------------------------------------------
+
+def _show_value(s, raw=None):
+    """A setting's value the way a person would say it (angles in degrees, on/off, names)."""
+    v = s["raw"] if raw is None else raw
+    k, sub = s["kind"], s.get("sub", "NONE")
+    if k in ("number", "integer"):
+        if sub == "ANGLE":
+            return f"{math.degrees(v):.4g}°"
+        if sub == "DISTANCE":
+            return f"{v:.4g} m"
+        if sub == "PERCENTAGE":
+            return f"{v:.4g}%"
+        return f"{v:.4g}" if k == "number" else str(int(v))
+    if k == "bool":
+        return "on" if v else "off"
+    if k == "enum":
+        return next((n for i, n in s.get("items", []) if i == v), str(v))
+    if k == "vector":
+        vals = [math.degrees(x) for x in v] if sub in ("EULER", "ANGLE") else v
+        return "(" + ", ".join(f"{x:.4g}" for x in vals) + ")" + \
+            ("°" if sub in ("EULER", "ANGLE") else "")
+    if k == "color":
+        return f"{_color_name(v[:3])} ({', '.join(f'{x:.2f}' for x in v[:3])})"
+    if k in _ID_KINDS.values():
+        return f"'{v}'" if v else "(none)"
+    return repr(v)
+
+
+_NAMED_RGB = {"white": (1, 1, 1), "black": (0, 0, 0), "red": (0.8, 0.02, 0.02),
+              "green": (0.05, 0.6, 0.08), "blue": (0.03, 0.12, 0.8), "yellow": (0.9, 0.8, 0.05),
+              "orange": (0.9, 0.35, 0.03), "purple": (0.4, 0.05, 0.6), "pink": (0.9, 0.3, 0.5),
+              "cyan": (0.05, 0.7, 0.8), "brown": (0.25, 0.12, 0.05), "grey": (0.4, 0.4, 0.4),
+              "gray": (0.4, 0.4, 0.4), "warm white": (1.0, 0.85, 0.7),
+              "cool white": (0.8, 0.9, 1.0)}
+_NUM = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+_LENGTHS = {"mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0, "in": 0.0254, "inch": 0.0254,
+            "inches": 0.0254, "ft": 0.3048, "feet": 0.3048}
+
+
+def _parse_number(s, text, cur):
+    """'0.05', '5 cm', '45 deg', '50%', 'x2', '+10%', 'double', 'half' -> a number in Blender's
+    own unit for this setting. Raises ValueError with a readable reason."""
+    t = text.strip().lower().replace("×", "x")
+    t = re.sub(r"^f\s*/?\s*(?=[\d.])", "", t)  # an f-stop: 'f/2.8'
+    sub = s.get("sub", "NONE")
+    word = {"double": 2.0, "twice": 2.0, "triple": 3.0, "half": 0.5, "halve": 0.5,
+            "quarter": 0.25}.get(t)
+    m = re.fullmatch(rf"(?:x|\*)\s*({_NUM})|({_NUM})\s*x", t)
+    if word is not None or m:
+        f = word if word is not None else float(m.group(1) or m.group(2))
+        return cur * f
+    m = re.fullmatch(rf"([-+])\s*({_NUM})\s*%", t)
+    if m:
+        return cur * (1 + (1 if m.group(1) == "+" else -1) * float(m.group(2)) / 100)
+    m = re.fullmatch(rf"({_NUM})\s*([a-z°%]*)\.?", t)
+    if not m:
+        raise ValueError(f"'{text}' isn't a number")
+    v, unit = float(m.group(1)), m.group(2)
+    if unit in ("deg", "degree", "degrees", "°"):
+        return math.radians(v) if sub in ("ANGLE", "EULER") else v
+    if unit in ("rad", "radians"):
+        return v if sub in ("ANGLE", "EULER") else math.degrees(v)
+    if unit == "%":
+        return v if sub == "PERCENTAGE" else v / 100.0
+    if unit in _LENGTHS:
+        return v * _LENGTHS[unit]
+    if unit and unit not in ("w", "watt", "watts", "px", "pixels", "frames", "fps", "samples",
+                             "kg", "s", "sec", "seconds", "k"):
+        raise ValueError(f"'{text}': don't know the unit '{unit}'")
+    if sub in ("ANGLE", "EULER"):
+        return math.radians(v)  # people say angles in degrees
+    return v
+
+
+def _parse_setting_value(s, text):
+    """The text of a value -> (the Python value Blender takes, how to say it, notes). Checked
+    against what the setting is: its kind, range and options. Raises ValueError."""
+    text = str(text).strip()
+    k, notes = s["kind"], []
+    if text == "":
+        raise ValueError("no value given")
+    low = text.lower()
+    if k in ("number", "integer"):
+        v = _parse_number(s, text, float(s["raw"]))
+        lo, hi = s.get("min", -1e38), s.get("max", 1e38)
+        if v < lo or v > hi:
+            v = min(hi, max(lo, v))
+            notes.append("limited to what Blender allows")
+        slo, shi = s.get("soft") or (lo, hi)
+        if (v < slo or v > shi) and shi > slo:
+            # Blender's sliders stop here for a reason: 11 subdivision levels or a count of a
+            # million is allowed, and freezes Blender. Counts and levels stay in that range.
+            usual = f"{_show_value(s, slo)} to {_show_value(s, shi)}"
+            if k == "integer":
+                v = min(shi, max(slo, v))
+                notes.append(f"kept within Blender's usual range ({usual}); go beyond it by hand")
+            else:
+                notes.append(f"beyond Blender's usual range ({usual})")
+        v = int(round(v)) if k == "integer" else float(v)
+        return v, _show_value(s, v), notes
+    if k == "bool":
+        if low in ("toggle", "switch", "flip", "invert"):
+            v = not s["raw"]
+        elif low in ("on", "true", "yes", "1", "enable", "enabled", "show", "shown"):
+            v = True
+        elif low in ("off", "false", "no", "0", "disable", "disabled", "hide", "hidden", "none"):
+            v = False
+        else:
+            raise ValueError(f"'{text}' isn't on or off")
+        return v, _show_value(s, v), notes
+    if k == "enum":
+        want = re.sub(r"[^a-z0-9]+", " ", low).strip()
+        for ident, name in s["items"]:
+            if want in (ident.lower(), re.sub(r"[^a-z0-9]+", " ", name.lower()).strip(),
+                        ident.lower().replace("_", " ")):
+                return ident, name, notes
+        close = [(i, n) for i, n in s["items"] if want and (want in n.lower() or
+                                                             want in i.lower().replace("_", " "))]
+        if len(close) == 1:
+            return close[0][0], close[0][1], notes
+        raise ValueError(f"'{text}' isn't one of its options: " +
+                         ", ".join(n for _, n in s["items"][:14]))
+    if k in ("vector", "color"):
+        n = s.get("len", 3)
+        if k == "color":
+            hexm = re.fullmatch(r"#?([0-9a-f]{6})", low)
+            if hexm:
+                vals = [int(hexm.group(1)[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+            elif low in _NAMED_RGB:
+                vals = list(_NAMED_RGB[low])
+            else:
+                vals = [float(x) for x in re.findall(_NUM, text)]
+                if len(vals) < 3:
+                    raise ValueError(f"'{text}' isn't a colour (r, g, b from 0 to 1, a hex "
+                                     "code or a plain colour name)")
+                if max(vals[:3]) > 1.0 and max(vals[:3]) <= 255.0:
+                    vals = [x / 255.0 for x in vals]
+            vals = [min(1.0, max(0.0, x)) for x in vals[:3]]
+            if n == 4:
+                vals.append(float(s["raw"][3]) if len(s["raw"]) > 3 else 1.0)
+        else:
+            vals = [float(x) for x in re.findall(_NUM, text)]
+            if len(vals) == 1:
+                vals = vals * n
+            if len(vals) != n:
+                raise ValueError(f"'{text}' isn't {n} numbers")
+            if s.get("sub") in ("EULER", "ANGLE"):
+                vals = [math.radians(x) for x in vals]
+        return vals, _show_value(s, vals), notes
+    if k in _ID_KINDS.values():
+        if low in ("none", "nothing", "empty", "clear", "''", '""'):
+            return None, "(none)", notes
+        coll = {"object": bpy.data.objects, "collection": bpy.data.collections,
+                "material": bpy.data.materials, "image": bpy.data.images}[k]
+        name = text.strip("'\"")
+        hit = coll.get(name) or next((x for x in coll if x.name.lower() == name.lower()), None)
+        if hit is None:
+            raise ValueError(f"there is no {k} named '{name}'")
+        return hit, f"'{hit.name}'", notes
+    return text, repr(text), notes
+
+
+def _apply_setting(key, sid, value):
+    """Set one setting, live. Returns nothing; raises ToolError."""
+    how, target = _owner_target(key)
+    try:
+        if sid.startswith("input:"):
+            _gn_set(target, sid[6:], value)
+        elif sid.startswith("node:"):
+            nname, _, rest = sid[5:].partition("|")
+            node = target.nodes.get(nname)
+            if node is None:
+                raise ToolError(f"The node '{nname}' is gone")
+            what, _, ident = rest.partition(":")
+            if what == "in":
+                sock = next((x for x in node.inputs if x.identifier == ident), None)
+                if sock is None:
+                    raise ToolError(f"The node '{nname}' has no input '{ident}' any more")
+                sock.default_value = value
+            else:
+                setattr(node, ident, value)
+        else:
+            owner = target
+            *walk, last = sid.split(".")
+            for a in walk:
+                owner = getattr(owner, a)
+            setattr(owner, last, value)
+    except (TypeError, ValueError, AttributeError, RuntimeError) as e:
+        raise ToolError(f"Blender refused that value: {e}")
+    idb = getattr(target, "id_data", None)
+    if idb is not None:
+        try:
+            idb.update_tag()
+        except Exception:
+            pass
+    _view_layer().update()
+
+
+# --- which setting do the words mean? ------------------------------------------------------------
+
+_STOP = {"the", "a", "an", "of", "to", "on", "in", "its", "it", "for", "and", "is", "be", "set",
+         "make", "change", "setting", "settings", "value", "option", "input", "modifier", "s",
+         "this", "that", "with", "at", "by", "from", "turn", "use", "more", "less"}
+_SYN = {
+    "strength": "energy power", "power": "energy strength", "energy": "power strength",
+    "brightness": "strength energy power emission", "bright": "strength energy power",
+    "brighter": "strength energy power", "dimmer": "strength energy power",
+    "intensity": "strength energy power", "wattage": "energy power strength",
+    "size": "scale radius size", "bigger": "scale radius size", "smaller": "scale radius size",
+    "thick": "thickness width", "thicker": "thickness width", "thinner": "thickness width",
+    "amount": "count density amount factor", "number": "count number levels segments",
+    "copies": "count", "smooth": "levels segments subdivision", "smoother": "levels segments",
+    "smoothness": "levels segments roughness", "round": "segments width", "rounder": "segments",
+    "glossy": "roughness", "glossier": "roughness", "shiny": "roughness specular",
+    "shinier": "roughness specular", "matte": "roughness", "rough": "roughness",
+    "rougher": "roughness", "metal": "metallic", "metallic": "metallic",
+    "transparent": "transparent alpha transmission film", "transparency": "alpha transmission",
+    "see": "alpha transmission", "blur": "blur dof depth field motion fstop aperture",
+    "focus": "focus dof depth field distance", "zoom": "focal length lens",
+    "lens": "focal length lens", "dense": "density", "denser": "density", "sparser": "density",
+    "sparse": "density", "background": "film transparent world background",
+    "quality": "samples", "noise": "samples denoise denoising noise", "grain": "samples",
+    "hide": "hide viewport render visible disable show", "hidden": "hide viewport render",
+    "visible": "hide viewport render visible show", "shadow": "shadow soft size",
+    "shadows": "shadow soft size", "soft": "shadow soft size radius", "softer": "shadow soft size",
+    "heavy": "mass", "heavier": "mass", "lighter": "mass", "weight": "mass",
+    "bouncy": "restitution bounciness", "bouncier": "restitution bounciness",
+    "slippery": "friction", "colour": "color", "tint": "color", "format": "file format",
+    "resolution": "resolution", "fps": "fps", "rate": "fps", "framerate": "fps",
+    "angle": "angle", "spread": "spot size",
+    "exposure": "exposure", "contrast": "look", "look": "look", "glow": "emission strength",
+}
+
+
+def _tokens(text):
+    out = []
+    for w in re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).split():
+        if w in _STOP:
+            continue
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        out.append(w)
+    return out
+
+
+def _rank_settings(catalog, of_words, setting_words, k=SETTING_CANDIDATES):
+    """The settings whose names fit the words best: [(score, owner, setting)], best first.
+    Plain word matching against Blender's own names and descriptions; Jev does the judging."""
+    words = " " + re.sub(r"[^a-z0-9]+", " ", (setting_words or "").lower()) + " "
+    for phrase, means in _PHRASES.items():
+        ph = " " + re.sub(r"[^a-z0-9]+", " ", phrase) + " "
+        if ph in words:
+            words = words.replace(ph, f" {means} ")
+    q = list(dict.fromkeys(_tokens(words)))
+    syn = [w for t in q for w in _tokens(_SYN.get(t, "")) if w not in q]
+    q_of = _tokens(of_words)
+    ranked = []
+    for owner in catalog:
+        label_t = set(_tokens(owner["label"]))
+        own = sum(1 for t in q_of if t in label_t)
+        for s in owner["settings"]:
+            name_t, id_t = set(_tokens(s["name"])), set(_tokens(s["id"].replace("_", " ")))
+            desc_t = set(_tokens(s["desc"]))
+
+            def hit(t, w):
+                return w * (3 if t in name_t else 2 if t in id_t else 1 if t in desc_t else 0)
+            score = sum(hit(t, 1.0) for t in q) + sum(hit(t, 0.5) for t in syn)
+            score += sum(0.7 for t in q_of if t in name_t)  # 'of' words that name the setting
+            if q and set(q) == set(_tokens(s["name"].split(" > ")[-1])):
+                score += 4  # the words ARE its name
+            if score <= 0:
+                continue
+            score = score * (1 + 0.6 * own) + 0.3 * own
+            if s.get("used") is False:
+                score *= 0.5
+            ranked.append((score, owner, s))
+    ranked.sort(key=lambda x: -x[0])
+    return ranked[:k]
+
+
+def _setting_line(owner, s):
+    desc = s["desc"].rstrip(".")
+    return (f"{owner['label']} — '{s['name']}'" + (f": {desc}" if desc else "") +
+            f". Now {_show_value(s)}" + (" (not used by the node tree)" if s.get("used") is False
+                                         else ""))
+
+
+def _prepare_setting(cfg, request, step, args, usage, report):
+    """Planning: find the setting the step means (Jev chooses among the closest matches) and
+    check the value against it, so the plan shows 'Width: 0.02 m -> 0.05 m' before it runs."""
+    obj = (args.get("object") or "").strip()
+    if obj in ("@last", "@active"):
+        return args, ["which setting is meant will be decided when it runs"]
+    catalog = _call_on_main(_settings_catalog, obj)
+    where = f"'{obj}'" if obj else "the scene"
+    if not catalog:
+        if obj and _call_on_main(_find_object, obj) is None:
+            return args, ["which setting is meant will be decided when it runs"]
+        raise _NoFit(f"{where} has nothing with settings to change")
+    ranked = _rank_settings(catalog, args.get("of", ""), args.get("setting", ""))
+    if not ranked:
+        raise _NoFit(f"nothing on {where} has a setting like '{args.get('setting', '')}'")
+    keys = {f"s{i + 1}": (o, s) for i, (_, o, s) in enumerate(ranked)}
+    crit = {k: _setting_line(o, s) for k, (o, s) in keys.items()}
+    crit["none"] = "None of these is the setting this step means."
+    report("Jev: which setting is meant…")
+    ans = jev_ask(cfg, {"user_request": request, "this_step": step,
+                        "on": obj or "the scene (no object)"},
+                  {"setting": {"type": "choice", "instructions":
+                               f"Which ONE setting does this step change? It calls it "
+                               f"'{args.get('setting', '')}'"
+                               + (f" of '{args.get('of')}'" if args.get("of") else "") +
+                               ". Each choice says what the setting belongs to, its name in "
+                               "Blender, what it does and its value now. Choose 'none' if no "
+                               "choice is that setting.", "criteria": crit}}, usage)
+    choice, conf, top = _choice_result(ans.get("setting", {}))
+    if choice not in keys or conf < cfg["reject"]:
+        near = "; ".join(f"{s['name']}" for _, _, s in ranked[:4])
+        raise StepBlocked(f"Couldn't tell which setting '{args.get('setting', '')}' is on "
+                          f"{where} (closest: {near}). Name it as Blender does.", step_args=args)
+    owner, s = keys[choice]
+    try:
+        _, shown, vnotes = _parse_setting_value(s, args.get("value", ""))
+    except ValueError as e:
+        raise StepBlocked(f"'{s['name']}' can't take that value: {e}", step_args=args)
+    args = dict(args, owner=owner["key"], path=s["id"])
+    notes = [f"'{args.get('setting', '')}' = {owner['label'].split(' (')[0]} > {s['name']}: "
+             f"{_show_value(s)} → {shown} (Jev {conf:.0%})"] + vnotes
+    if owner.get("shared"):
+        notes.append(owner["shared"])
+    if conf < cfg["auto"]:
+        notes.append(f"Jev unsure which setting is meant ({_fmt_top(top)})")
+    if any("beyond Blender's usual range" in n for n in vnotes):
+        notes.append("V12 is unsure that value is meant: check it")
+    return args, notes
+
+
+def _safe_subdivision(target, sid, value, notes):
+    """Subdivision levels multiply the faces by four each: keep the result under a few
+    million faces, whatever was asked for."""
+    if getattr(target, "type", "") not in ('SUBSURF', 'MULTIRES') or \
+            sid not in ("levels", "render_levels"):
+        return value
+    o = target.id_data
+    faces = len(o.data.polygons) if getattr(o, "type", "") == 'MESH' else 0
+    safe = value
+    while safe > 0 and faces * 4 ** safe > 4_000_000:
+        safe -= 1
+    if safe != value:
+        notes.append(f"kept at {safe}: {value} levels would make "
+                     f"{faces * 4 ** value:,} faces from this mesh's {faces:,}")
+    return safe
+
+
+@tool("change_setting", "adjust", "setting",
+      "Change ONE value of something that ALREADY EXISTS, without adding anything: a "
+      "modifier's setting (bevel width, array count, subdivision levels), an input of a "
+      "geometry-nodes modifier or a value inside its node group, a light's or camera's own "
+      "setting (strength, colour, size, focal length, depth of field), a value of an existing "
+      "material's shader nodes (roughness, metallic, a texture's scale), a constraint, "
+      "rigid-body physics (mass, friction), an object's visibility, or a render / output / "
+      "colour-management / world-background setting. Not for adding a new modifier, light, "
+      "camera or material, and not for moving, rotating or scaling.",
+      params={
+          "object": P_obj("the object the setting is on (its modifier, light, camera, "
+                          "material…); \"\" for a scene-wide setting (render, output, colour "
+                          "management, world background)", optional=True),
+          "of": P_str("what the setting belongs to, in the user's words: 'bevel modifier', "
+                      "'geometry nodes', 'the light', 'camera', 'material', 'render settings', "
+                      "'world', 'rigid body'"),
+          "setting": P_str("the setting's name in the user's words: 'width', 'segments', "
+                           "'count', 'density', 'strength', 'focal length', 'roughness', "
+                           "'transparent background', 'samples'"),
+          "value": P_str("the new value as text: a number with its unit if it has one ('0.05', "
+                         "'5 cm', '45 degrees', '3'), 'on' or 'off', an option's name, an "
+                         "object's name, or a colour ('0.8, 0.1, 0.1' or 'red'). For a change "
+                         "relative to now: 'x2', 'x0.5', '+20%', '-20%'"),
+          "owner": P_internal("which thing the setting is on (found while planning)"),
+          "path": P_internal("the setting's identifier (found while planning)"),
+      },
+      prepare=_prepare_setting)
+def t_change_setting(a, st):
+    obj = a["object"]
+    key, sid = a.get("owner", ""), a.get("path", "")
+    if not key or not sid:  # an object made earlier in this plan: go by the words alone
+        catalog = _settings_catalog(obj.name if obj is not None else "")
+        ranked = _rank_settings(catalog, a.get("of", ""), a.get("setting", ""))
+        if not ranked:
+            raise ToolError(f"Nothing here has a setting like '{a.get('setting', '')}'")
+        if len(ranked) > 1 and ranked[1][0] > 0.8 * ranked[0][0]:
+            raise ToolError(f"More than one setting fits '{a.get('setting', '')}' ("
+                            + ", ".join(s["name"] for _, _, s in ranked[:3])
+                            + "); name it as Blender does")
+        key, sid = ranked[0][1]["key"], ranked[0][2]["id"]
+    s = next((x for x in _owner_settings(key) if x["id"] == sid), None)
+    if s is None:
+        raise ToolError(f"That setting ('{sid}') isn't there any more")
+    try:
+        value, shown, notes = _parse_setting_value(s, a.get("value", ""))
+    except ValueError as e:
+        raise ToolError(f"'{s['name']}' can't take that value: {e}")
+    was = _show_value(s)
+    how, target = _owner_target(key)
+    if how == "rna" and s["kind"] == "integer":
+        safe = _safe_subdivision(target, sid, value, notes)
+        if safe != value:
+            value, shown = safe, _show_value(s, safe)
+    _apply_setting(key, sid, value)
+    obj_name, kind, name = _owner_parts(key)
+    what = _KIND_WORDS.get(kind, kind) + (f" '{name}'" if name else "")
+    return (f"'{s['name']}' of {what}" + (f" on '{obj_name}'" if obj_name else "")
+            + f": {was} → {shown}" + (f" ({'; '.join(notes)})" if notes else "")), obj
+
+
+# --- the modifier stack ----------------------------------------------------------------------
+
+def _stack_owners(obj_name):
+    """Main thread: the modifiers and constraints of an object (and of its mesh children)."""
+    return [{"key": o["key"], "label": o["label"]} for o in _settings_catalog(obj_name)
+            if _owner_parts(o["key"])[1] in ("modifier", "constraint")]
+
+
+def _pick_stack_item(cfg, request, step, obj, words, usage, report):
+    """Which modifier or constraint do the words mean? One there, or one whose name or kind
+    fits: that one. Otherwise Jev chooses."""
+    owners = _call_on_main(_stack_owners, obj)
+    if not owners:
+        if _call_on_main(_find_object, obj) is None:
+            return "", ["which modifier is meant will be decided when it runs"]
+        raise _NoFit(f"'{obj}' has no modifiers or constraints")
+    q = set(_tokens(words))
+    fits = [o for o in owners if q and q & set(_tokens(o["label"]))]
+    if len(owners) == 1 and (not q or fits):
+        return owners[0]["key"], [f"'{words}' = {owners[0]['label'].split(' (')[0]}"]
+    if len(fits) == 1:
+        return fits[0]["key"], [f"'{words}' = {fits[0]['label'].split(' (')[0]}"]
+    keys = {f"m{i + 1}": o for i, o in enumerate(owners[:12])}
+    crit = {k: o["label"] for k, o in keys.items()}
+    crit["none"] = "None of these is what this step means."
+    report("Jev: which modifier is meant…")
+    ans = jev_ask(cfg, {"user_request": request, "this_step": step, "on": obj},
+                  {"which": {"type": "choice", "instructions":
+                             f"Which ONE of the object's modifiers or constraints does this "
+                             f"step mean by '{words}'? They are listed in stack order.",
+                             "criteria": crit}}, usage)
+    choice, conf, top = _choice_result(ans.get("which", {}))
+    if choice not in keys or conf < cfg["reject"]:
+        raise StepBlocked(f"Couldn't tell which modifier '{words}' is on '{obj}' (it has: "
+                          + ", ".join(o["label"].split(" (")[0] for o in owners[:6]) + ")")
+    notes = [f"'{words}' = {keys[choice]['label'].split(' (')[0]} (Jev {conf:.0%})"]
+    if conf < cfg["auto"]:
+        notes.append(f"Jev unsure which modifier is meant ({_fmt_top(top)})")
+    return keys[choice]["key"], notes
+
+
+def _prepare_stack(cfg, request, step, args, usage, report):
+    obj = (args.get("object") or "").strip()
+    if obj in ("@last", "@active", ""):
+        return args, []
+    key, notes = _pick_stack_item(cfg, request, step, obj, args.get("modifier", ""), usage,
+                                  report)
+    return dict(args, owner=key), notes
+
+
+def _stack_item(a):
+    """(object, 'modifier' | 'constraint', the live modifier or constraint) for a stack tool."""
+    key = a.get("owner", "")
+    if not key:
+        owners = _stack_owners(a["object"].name)
+        q = set(_tokens(a.get("modifier", "")))
+        fits = [o for o in owners if q & set(_tokens(o["label"]))] or \
+            (owners if len(owners) == 1 else [])
+        if len(fits) != 1:
+            raise ToolError(f"Can't tell which modifier '{a.get('modifier', '')}' is on "
+                            f"'{a['object'].name}'")
+        key = fits[0]["key"]
+    obj_name, kind, name = _owner_parts(key)
+    _, target = _owner_target(key)
+    return _find_object(obj_name), kind, target
+
+
+_STACK_PARAMS = {
+    "object": P_obj("the object the modifier is on"),
+    "modifier": P_str("which modifier, in the user's words: its kind or its name ('bevel', "
+                      "'the subdivision', 'geometry nodes', 'Mirror.001')"),
+    "owner": P_internal("which modifier (found while planning)"),
+}
+
+
+@tool("remove_modifier", "adjust", "modifier_stack",
+      "Remove ONE modifier (or constraint) from an object: take off the bevel, delete the "
+      "subdivision, remove the geometry nodes. The mesh itself is not changed.",
+      params=dict(_STACK_PARAMS), destructive="remove a modifier or constraint",
+      prepare=_prepare_stack)
+def t_remove_modifier(a, st):
+    o, kind, item = _stack_item(a)
+    name = item.name
+    words = _type_words(item)
+    (o.modifiers if kind == "modifier" else o.constraints).remove(item)
+    _view_layer().update()
+    return f"Removed the {words} '{name}' from '{o.name}'", a["object"]
+
+
+@tool("apply_modifier", "adjust", "modifier_stack",
+      "APPLY one modifier: make its effect a permanent part of the mesh and take the modifier "
+      "off (bake in the bevel, apply the mirror, make the geometry-nodes result real mesh).",
+      params=dict(_STACK_PARAMS),
+      confirm="Applying a modifier is permanent: the mesh changes and the modifier is gone",
+      prepare=_prepare_stack)
+def t_apply_modifier(a, st):
+    o, kind, item = _stack_item(a)
+    if kind != "modifier":
+        raise ToolError("Only modifiers can be applied, not constraints")
+    name, words = item.name, _type_words(item)
+    if o.data is not None and o.data.users > 1:
+        raise ToolError(f"'{o.name}' shares its mesh with {o.data.users - 1} other object(s); "
+                        "Blender can't apply a modifier to shared mesh data")
+    ensure_object_mode()
+    before = len(o.data.polygons) if o.type == 'MESH' else 0
+    try:
+        with _override(active=o, selected=[o]):
+            bpy.ops.object.modifier_apply(modifier=name)
+    except RuntimeError as e:
+        raise ToolError(f"Blender couldn't apply '{name}': {str(e).strip().splitlines()[-1]}")
+    after = len(o.data.polygons) if o.type == 'MESH' else 0
+    return (f"Applied the {words} '{name}' to '{o.name}' ({before:,} → {after:,} faces); it is "
+            "now part of the mesh"), a["object"]
+
+
+@tool("move_modifier", "adjust", "modifier_stack",
+      "Change the ORDER of an object's modifiers: move one to the top (first), to the bottom "
+      "(last), or one place up or down. Order matters: each modifier works on the result of "
+      "the ones above it.",
+      params=dict(_STACK_PARAMS, where=P_choice(
+          "where the modifier goes in the stack",
+          {"first": "To the top: it works first, on the original mesh.",
+           "last": "To the bottom: it works last, on the result of all the others.",
+           "up": "One place up (earlier).", "down": "One place down (later)."}, "first")),
+      prepare=_prepare_stack)
+def t_move_modifier(a, st):
+    o, kind, item = _stack_item(a)
+    if kind != "modifier":
+        raise ToolError("Only modifiers have an order to change")
+    mods = list(o.modifiers)
+    i = mods.index(item)
+    j = {"first": 0, "last": len(mods) - 1, "up": max(0, i - 1),
+         "down": min(len(mods) - 1, i + 1)}[a["where"]]
+    if i != j:
+        o.modifiers.move(i, j)
+    _view_layer().update()
+    return (f"'{item.name}' is now modifier {j + 1} of {len(mods)} on '{o.name}': "
+            + " → ".join(m.name for m in o.modifiers)), a["object"]
+
+
+# --- geometry nodes: what a setup is, what it produces, what is wrong with it -------------------
+
+def _evaluated_summary(o):
+    """What the object IS after all its modifiers, measured: mesh faces, loose points, curves,
+    instances and what they are instances of, and whether the mesh ended up with materials
+    and UVs. None if it can't be evaluated."""
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        dg.update()
+        ev = o.evaluated_get(dg)
+    except Exception:
+        return None
+    out = {"faces": 0, "points": 0, "curves": 0, "instances": 0, "hollow": 0, "of": [],
+           "bare_faces": False, "uv": True}
+    gs = None
+    try:
+        gs = ev.evaluated_geometry()
+    except Exception:
+        pass
+    mesh = gs.mesh if gs is not None else (ev.data if ev.type == 'MESH' else None)
+    if mesh is not None:
+        out["faces"] = len(mesh.polygons)
+        out["verts"] = len(mesh.vertices)
+        if out["faces"]:
+            mats = list(mesh.materials)
+            out["bare_faces"] = not any(m is not None for m in mats)
+            out["uv"] = bool(len(mesh.uv_layers))
+    if gs is not None:
+        try:
+            if gs.pointcloud is not None:
+                out["points"] = len(gs.pointcloud.points)
+            if gs.curves is not None:
+                out["curves"] = len(gs.curves.curves)
+            ip = gs.instances_pointcloud()
+            if ip is not None:
+                def hollow(r):  # an instance of nothing: e.g. an object input left empty
+                    if not hasattr(r, "instances_pointcloud"):
+                        return False  # a real object or collection
+                    return (r.mesh is None or not len(r.mesh.vertices)) and \
+                        r.pointcloud is None and r.curves is None and \
+                        r.instances_pointcloud() is None
+                refs = list(gs.instance_references())
+                real = [r for r in refs if not hollow(r)]
+                if real or not refs:
+                    out["instances"] = len(ip.points)
+                    out["of"] = [getattr(r, "name", "") or "unnamed geometry"
+                                 for r in real][:4]
+                else:
+                    out["hollow"] = len(ip.points)
+        except Exception:
+            traceback.print_exc()
+    else:
+        try:
+            out["instances"] = sum(1 for i in dg.object_instances
+                                   if i.is_instance and i.parent is not None
+                                   and i.parent.original == o)
+        except Exception:
+            pass
+    return out
+
+
+def _gn_output_link(ng):
+    """(the Group Output node, the link into its geometry socket) — either may be None."""
+    out = next((n for n in ng.nodes if n.type == 'GROUP_OUTPUT' and
+                getattr(n, "is_active_output", True)), None)
+    if out is None:
+        return None, None
+    for sock in out.inputs:
+        if sock.type == 'GEOMETRY' and sock.is_linked:
+            return out, sock.links[0]
+    return out, None
+
+
+def _gn_report(o, mod, summary=None):
+    """One geometry-nodes modifier, read and measured: what it is, its inputs, what the
+    object ends up as, facts worth knowing and PROBLEMS (each with whether V12 can repair it).
+    Main thread."""
+    ng = mod.node_group
+    rep = {"modifier": mod.name, "group": ng.name if ng else "", "inputs": [], "facts": [],
+           "problems": []}
+
+    def problem(code, text, fix=False):
+        rep["problems"].append({"code": code, "text": text, "fix": fix})
+    if ng is None:
+        problem("no_group", "it has no node group, so it does nothing")
+        return rep
+    rep["nodes"] = len(ng.nodes)
+    rep["users"] = ng.users
+    rep["inputs"] = _gn_inputs(mod, [])
+    if not mod.show_viewport:
+        rep["facts"].append("switched off in the viewport")
+    if not mod.show_render:
+        rep["facts"].append("switched off in renders")
+    out_node, link = _gn_output_link(ng)
+    if out_node is None:
+        problem("no_output", "its node group has no Group Output node, so nothing comes out")
+    elif link is None:
+        problem("nothing_connected", "nothing is connected to the Group Output's geometry "
+                                     "socket, so nothing comes out")
+    for s in rep["inputs"]:
+        if s["kind"] in _ID_KINDS.values() and not s["raw"] and s.get("used", True):
+            problem(f"input_empty:{s['name']}",
+                    f"its input '{s['name']}' ({s['kind']}) is empty")
+    if any(n.bl_idname == 'NodeUndefined' or (n.type == 'GROUP' and n.node_tree is None)
+           for n in ng.nodes):
+        problem("missing_nodes", "it contains nodes Blender can't find (a missing node group or "
+                                 "a node from another Blender version)")
+    try:
+        seen = []
+        for w in mod.node_warnings:
+            if w.message and w.message not in seen:
+                seen.append(w.message)
+        for msg in seen[:4]:
+            problem("warning", f"Blender warns: {msg}")
+    except Exception:
+        pass
+    setters = [n for n in ng.nodes if n.bl_idname == 'GeometryNodeSetMaterial' and not n.mute]
+    if setters:
+        names = [n.inputs["Material"].default_value.name for n in setters
+                 if not n.inputs["Material"].is_linked and
+                 n.inputs["Material"].default_value is not None]
+        rep["facts"].append("it sets materials itself (" + (", ".join(
+            f"'{x}'" for x in dict.fromkeys(names)) or "from an input") + "), which wins over "
+            "materials assigned to the object")
+    rep["sets_material"] = bool(setters)
+    summary = summary if summary is not None else _evaluated_summary(o)
+    rep["result"] = summary
+    if summary and mod.show_viewport:
+        later = [m for m in list(o.modifiers)[list(o.modifiers).index(mod) + 1:]
+                 if m.show_viewport]
+        nothing = not (summary["faces"] or summary["points"] or summary["curves"]
+                       or summary["instances"])
+        if nothing and o.type == 'MESH' and len(o.data.polygons) and \
+                not any(p["code"] in ("no_output", "nothing_connected") for p in rep["problems"]):
+            problem("empty_result", "the object ends up with no geometry at all")
+        if summary.get("hollow") and not any(p["code"].startswith("input_empty")
+                                              for p in rep["problems"]):
+            problem("hollow_instances", f"it places {summary['hollow']:,} instances of nothing "
+                                        "(whatever it should copy is empty), so they are "
+                                        "invisible")
+        if summary["instances"] and later:
+            problem("instances_then_modifiers",
+                    f"it outputs {summary['instances']:,} instances, and the modifier"
+                    f"{'s' if len(later) > 1 else ''} after it ("
+                    + ", ".join(m.name for m in later[:3]) + ") can't change instances, only "
+                    "real mesh", fix=True)
+        base_has_mat = o.type == 'MESH' and any(m is not None for m in o.data.materials)
+        if summary["faces"] and summary["bare_faces"] and base_has_mat:
+            problem("no_material", "the mesh it produces has lost the object's material (new "
+                                   "geometry starts without one)", fix=True)
+        if summary["instances"] > 500_000 or summary["faces"] > 5_000_000:
+            problem("heavy", f"it produces {summary['instances']:,} instances and "
+                             f"{summary['faces']:,} faces, which is heavy to display and render")
+    return rep
+
+
+def _gn_result_words(summary):
+    if not summary:
+        return ""
+    bits = []
+    if summary["instances"]:
+        bits.append(f"{summary['instances']:,} instances" + (
+            " of " + ", ".join(f"'{n}'" for n in summary["of"]) if summary["of"] else ""))
+    if summary.get("hollow"):
+        bits.append(f"{summary['hollow']:,} instances of nothing (invisible)")
+    if summary["faces"]:
+        bits.append(f"{summary['faces']:,} mesh face{'s' if summary['faces'] != 1 else ''}")
+    if summary["points"]:
+        bits.append(f"{summary['points']:,} points")
+    if summary["curves"]:
+        bits.append(f"{summary['curves']:,} curves")
+    return " + ".join(bits) or "nothing"
+
+
+# the values worth saying about the common modifiers even when they are Blender's defaults
+_KEY_SETTINGS = {
+    'BEVEL': ("width", "segments"), 'SUBSURF': ("levels", "render_levels"),
+    'ARRAY': ("count",), 'SOLIDIFY': ("thickness",), 'BOOLEAN': ("operation", "object"),
+    'DECIMATE': ("ratio",), 'DISPLACE': ("strength",), 'SCREW': ("angle", "steps"),
+    'SIMPLE_DEFORM': ("deform_method", "angle"), 'WELD': ("merge_threshold",),
+    'REMESH': ("mode", "voxel_size"), 'SHRINKWRAP': ("target",), 'ARMATURE': ("object",),
+    'CURVE': ("object",), 'LATTICE': ("object",), 'MIRROR': ("mirror_object",),
+    'WIREFRAME': ("thickness",), 'CAST': ("factor",), 'SMOOTH': ("factor", "iterations"),
+}
+
+
+def _modifier_words(o, m, summary=None):
+    """One modifier in a sentence, for the planner: what it is and the values that matter."""
+    if m.type == 'NODES':
+        rep = _gn_report(o, m, summary)
+        ins = "; ".join(f"{s['name']} = {_show_value(s)}"
+                        + (" (unused)" if s.get("used") is False else "")
+                        for s in rep["inputs"][:10])
+        text = (f"Geometry Nodes '{m.name}' (node group '{rep['group'] or 'none'}'"
+                + (f", {rep['nodes']} nodes" if rep.get("nodes") else "")
+                + (f", shared by {rep['users']} users" if rep.get("users", 1) > 1 else "") + ")"
+                + (f": inputs {ins}" if ins else ": no inputs on the modifier"))
+        if rep["facts"]:
+            text += "; " + "; ".join(rep["facts"])
+        for p in rep["problems"]:
+            text += f". PROBLEM: {p['text']}" + (" (V12 can repair this)" if p["fix"] else "")
+        return text
+    sets = _rna_settings(m, [])
+    keys = _KEY_SETTINGS.get(m.type, ())
+    shown = [f"{s['name']} {_show_value(s)}" for k in keys for s in sets if s["id"] == k]
+    for s in sets:  # then whatever else was changed from Blender's defaults
+        if "default" not in s or s["id"] in keys or s["id"] in ("show_viewport", "show_render"):
+            continue
+        d, v = s["default"], s["raw"]
+        same = (abs(v - d) <= 1e-6 * max(1.0, abs(d)) if s["kind"] in ("number", "integer")
+                and isinstance(d, (int, float)) else v == d)
+        if not same:
+            shown.append(f"{s['name']} {_show_value(s)}")
+    off = [w for w, on in (("viewport", m.show_viewport), ("renders", m.show_render)) if not on]
+    return (f"{_type_words(m).replace(' Modifier', '')} '{m.name}'"
+            + (" (" + ", ".join(shown[:6]) + ")" if shown else "")
+            + (f", switched off in {' and '.join(off)}" if off else ""))
+
+
+def _modifier_lines(meshes):
+    """Dossier lines: every modifier of these meshes, in stack order, with what it is set to;
+    for geometry nodes also what the object ends up as."""
+    lines = []
+    for o in meshes[:5]:
+        mods = list(o.modifiers)
+        if not mods:
+            continue
+        summary = _evaluated_summary(o) if any(m.type == 'NODES' for m in mods) else None
+        words = []
+        for i, m in enumerate(mods[:6]):
+            try:
+                words.append(f"{i + 1}. " + _modifier_words(o, m, summary))
+            except Exception:
+                traceback.print_exc()
+                words.append(f"{i + 1}. {m.type.lower()} '{m.name}'")
+        line = f"  Modifiers of {o.name}, in order: " + " | ".join(words)
+        if len(mods) > 6:
+            line += f" | … {len(mods) - 6} more"
+        if summary is not None:
+            n = len(o.data.polygons)
+            line += (f". After them the object is: {_gn_result_words(summary)} (its own mesh "
+                     f"has {n:,} face{'s' if n != 1 else ''}; V12's part finding, painting of "
+                     "parts and UV tools work on that mesh, not on what the nodes generate)")
+        lines.append(line)
+    return lines
+
+
+def _gn_single_user(o, mod, done):
+    """Before V12 edits a node group that other objects share: give this modifier its own
+    copy, so only this object changes."""
+    ng = mod.node_group
+    if ng.users > 1:
+        others = ng.users - 1
+        mod.node_group = ng.copy()
+        done.append(f"gave '{o.name}' its own copy of the node group ('{mod.node_group.name}'), "
+                    f"because {others} other user{'s' if others != 1 else ''} share"
+                    f"{'' if others != 1 else 's'} '{ng.name}'")
+    return mod.node_group
+
+
+def _gn_insert_before_output(ng, node_type):
+    """Put one node between whatever feeds the Group Output's geometry and the Group Output."""
+    out_node, link = _gn_output_link(ng)
+    if out_node is None or link is None:
+        return None
+    src, dst = link.from_socket, link.to_socket
+    node = ng.nodes.new(node_type)
+    node.location = (out_node.location.x, out_node.location.y - 140)
+    out_node.location.x += 220
+    ng.links.remove(link)
+    ng.links.new(src, next(s for s in node.inputs if s.type == 'GEOMETRY'))
+    ng.links.new(next(s for s in node.outputs if s.type == 'GEOMETRY'), dst)
+    return node
+
+
+@tool("repair_geometry_nodes", "adjust", "geometry_nodes",
+      "CHECK an object's geometry-nodes setup for known problems and REPAIR the ones that have "
+      "a safe fix: nothing coming out, an empty object or collection input, instances that "
+      "later modifiers can't affect (adds Realize Instances), generated mesh that lost its "
+      "material (adds Set Material), missing nodes, Blender's own node warnings. Says what it "
+      "found, what it changed and what is left for you. Not for building a new node tree.",
+      params={"object": P_obj("the object whose geometry nodes to check and repair")})
+def t_repair_geometry_nodes(a, st):
+    top = a["object"]
+    targets = [top] + [c for c in top.children_recursive if c.type == 'MESH'][:12]
+    found, done, left = 0, [], []
+    seen_any = False
+    for o in targets:
+        for mod in [m for m in o.modifiers if m.type == 'NODES']:
+            seen_any = True
+            rep = _gn_report(o, mod)
+            found += len(rep["problems"])
+            for p in rep["problems"]:
+                if p["code"] == "instances_then_modifiers":
+                    ng = _gn_single_user(o, mod, done)
+                    if _gn_insert_before_output(ng, "GeometryNodeRealizeInstances"):
+                        done.append(f"added Realize Instances at the end of '{ng.name}', so the "
+                                    "modifiers after it work on real mesh")
+                    else:
+                        left.append(p["text"])
+                elif p["code"] == "no_material":
+                    mat = next((m for m in o.data.materials if m is not None), None)
+                    ng = _gn_single_user(o, mod, done)
+                    node = _gn_insert_before_output(ng, "GeometryNodeSetMaterial")
+                    if node is not None and mat is not None:
+                        node.inputs["Material"].default_value = mat
+                        done.append(f"added Set Material ('{mat.name}') at the end of "
+                                    f"'{ng.name}', so what it generates has the object's "
+                                    "material")
+                    else:
+                        left.append(p["text"])
+                else:
+                    advice = ""
+                    if p["code"].startswith("input_empty:"):
+                        advice = (" — set it: \"Set the " + p["code"].split(":", 1)[1] +
+                                  f" input of the geometry nodes of {o.name} to <name>\"")
+                    elif p["code"] == "heavy":
+                        advice = " — lower its density or count input"
+                    left.append(f"'{mod.name}' on '{o.name}': {p['text']}{advice}")
+    if not seen_any:
+        raise ToolError(f"'{top.name}' has no geometry-nodes modifier")
+    _view_layer().update()
+    if not found:
+        o = next(x for x in targets if any(m.type == 'NODES' for m in x.modifiers))
+        return (f"Geometry nodes of '{top.name}': no known problem found. It ends up as "
+                f"{_gn_result_words(_evaluated_summary(o))}"), top
+    after = ""
+    if done:
+        o = next(x for x in targets if any(m.type == 'NODES' for m in x.modifiers))
+        after = f" It now ends up as {_gn_result_words(_evaluated_summary(o))}."
+    return (f"Geometry nodes of '{top.name}': {found} problem{'s' if found != 1 else ''} found. "
+            + ("Repaired: " + "; ".join(done) + "." if done else "Nothing V12 could repair "
+               "safely.") + after
+            + (" Left for you: " + "; ".join(left) + "." if left else "")), top
+
 
 
 # --- what an object is made of: a dossier for the planner -------------------------------------
@@ -8094,6 +9443,10 @@ def _object_dossier(top):
         lines.append(f"  One piece that doesn't split into parts; currently {look}")
     lines.append("  Mesh data: " + " | ".join(_mesh_data_line(o) for o in meshes[:5])
                  + (f" | … {len(meshes) - 5} more" if len(meshes) > 5 else ""))
+    try:
+        lines += _modifier_lines(meshes)
+    except Exception:
+        traceback.print_exc()
     return "\n".join(lines)
 
 
@@ -8778,9 +10131,13 @@ def _resolve_parts(cfg, prompt, instr, tdef, args, scene, usage, step, report, i
                     return _part_candidates(t, rid) if t is not None else []
                 subs[(top_name, rid)] = _call_on_main(make)
             return subs[(top_name, rid)]
-        ids, conf, top3, how, unsure, trail = resolve_part_deep(
-            cfg, prompt, instr, words, cands, usage, views, sub,
-            lambda cs, rid: _marks_for(cfg, top_name, cs, cache, only=rid), report)
+        usage["_part_maybe"] = []
+        try:
+            ids, conf, top3, how, unsure, trail = resolve_part_deep(
+                cfg, prompt, instr, words, cands, usage, views, sub,
+                lambda cs, rid: _marks_for(cfg, top_name, cs, cache, only=rid), report)
+        finally:
+            maybe = usage.pop("_part_maybe", [])
         args["region"] = _region_string(ids)
         picked = trail[-1][1] if trail else [c for c in cands if set(c["ids"]) & set(ids)]
         desc = "; ".join(f"{c['color']}: {c['desc'].split('; currently')[0]}"
@@ -8794,7 +10151,13 @@ def _resolve_parts(cfg, prompt, instr, tdef, args, scene, usage, step, report, i
                              f"  [{_fmt_top(top3)}]")
         notes.append(f"'{words}' = {desc} (Jev {conf:.0%}, from {how})")
         if conf < cfg["auto"] or unsure:
-            notes.append(f"Jev unsure which part is '{words}'")
+            also = "; ".join(
+                (f"{c['color']}: " if how == "pictures" else "") +
+                c["desc"].split("; currently")[0].split("; each ")[0].split(" (")[0]
+                + f" (Jev {p:.0%})" for c, p in maybe[:2])
+            notes.append(f"Jev unsure which part is '{words}'"
+                         + (f" — it may also mean {also}; if so, name it in the request"
+                            if also else ""))
     return notes
 
 
@@ -11706,6 +13069,215 @@ class V12_OT_part_benchmark(bpy.types.Operator):
 
 
 # -----------------------------------------------------------------------------
+# Routing benchmark: does Jev send each kind of step to the right tool?
+# -----------------------------------------------------------------------------
+# One step for every tool, worded the way the planner words steps, plus the borders between
+# tools that are easy to mix up (ADD a bevel / make the bevel WIDER / REMOVE the bevel), a few
+# steps two tools could both do, and a few nothing should take. Only the routing questions
+# are asked: nothing is planned or run, and no Blender data is read or changed.
+ROUTE_BENCH_TEXT = "V12 Routing Benchmark"
+ROUTE_SCENE = {
+    "objects": [{"name": n, "type": t, **({"parts": k} if k else {})} for n, t, k in (
+        ("Table", "mesh", 0), ("Crate", "mesh", 0), ("Vase", "mesh", 0), ("Ground", "mesh", 0),
+        ("Ball", "mesh", 0), ("Flag", "mesh", 0), ("Tank", "mesh", 0), ("Figure", "mesh", 0),
+        ("Armature", "armature", 0), ("Key Light", "light", 0), ("Shot Camera", "camera", 0),
+        ("Car", "empty", 14), ("Car Rig", "armature", 0))],
+    "vehicle_rigs": [{"rig": "Car Rig", "vehicle": "Car",
+                      "wheels": ["Wheel FL", "Wheel FR", "Wheel RL", "Wheel RR"]}],
+}
+ROUTE_CASES = [
+    ("Add a cube named Crate", "add_primitive"),
+    ("Move Crate 2 m up", "move_object"),
+    ("Rotate Crate 45 degrees around Z", "rotate_object"),
+    ("Scale Crate to twice its size", "scale_object"),
+    ("Make Crate exactly 1 m wide, 2 m long and 0.5 m tall", "set_dimensions"),
+    ("Add a bevel to the edges of Crate", "add_bevel"),
+    ("Smooth Vase with a subdivision surface", "add_subdivision"),
+    ("Make Table symmetric with a mirror modifier", "add_mirror"),
+    ("Repeat Crate 5 times in a row", "add_array"),
+    ("Give Ground a thickness of 0.1 m", "add_solidify"),
+    ("Shade Vase smooth", "set_shading"),
+    ("Place Vase on top of Table", "place_relative"),
+    ("Duplicate Crate as Crate Copy", "duplicate_object"),
+    ("Parent Vase to Table", "parent_object"),
+    ("Join Crate into Table", "join_objects"),
+    ("Cut a hole through Table with Crate", "boolean_cut"),
+    ("Build a red toy car from parts named Toy Car", "build_assembly"),
+    ("Paint Vase glossy red", "set_material"),
+    ("Give Table a procedural wood grain pattern", "set_procedural_material"),
+    ("Add black twin racing stripes to Car", "add_stripes"),
+    ("Restore the original materials of Car", "restore_materials"),
+    ("Put the image C:/textures/label.png on Crate", "apply_image_texture"),
+    ("Cover Ground with a realistic cobblestone texture", "apply_library_texture"),
+    ("UV-unwrap Vase", "uv_unwrap"),
+    ("Add a chain of 4 bones fitted to Figure", "add_bone_chain"),
+    ("Bind Figure to Armature with automatic weights", "bind_to_armature"),
+    ("Rig Car as a vehicle", "rig_vehicle"),
+    ("Keyframe Crate at position 0, 0, 2 on frame 24", "keyframe_transform"),
+    ("Set the frame range to 1-120", "set_frame_range"),
+    ("Animate Car Rig steering left, then right, holding each turn 1 second",
+     "animate_steering"),
+    ("Drive Car Rig 10 m forward over 4 seconds", "animate_drive"),
+    ("Reset all animation and transforms of Car Rig", "reset_object"),
+    ("Make Ball a rigid body that falls", "add_rigid_body"),
+    ("Make Flag simulate as cloth", "add_cloth"),
+    ("Make Ground a collision obstacle", "add_collision"),
+    ("Make Tank a fluid domain for liquid", "fluid_domain"),
+    ("Make Ball a fluid source that emits water", "fluid_flow"),
+    ("Make Crate an obstacle the fluid flows around", "fluid_effector"),
+    ("Add a sun light named Sun", "add_light"),
+    ("Add a camera named Wide Camera with a 24 mm lens", "add_camera"),
+    ("Frame Shot Camera on Crate from the front", "frame_camera"),
+    ("Arrange all cameras around Crate", "arrange_cameras"),
+    ("Arrange the lights around Crate", "light_around"),
+    ("Set the render to Cycles at high quality, 1920x1080", "render_settings"),
+    ("Render the current frame", "render"),
+    ("Delete Crate", "delete_object"),
+    ("Export the scene to scene.glb", "export_gltf"),
+    ("Find a free model of a wooden chair named Chair", "import_asset"),
+    # changing what is already there (the 'adjust' area, 0.19)
+    ("Set the width of the Bevel modifier of Table to 0.05 m", "change_setting"),
+    ("Make the bevel of Table twice as wide", "change_setting"),
+    ("Set the levels of the Subdivision modifier of Vase to 3", "change_setting"),
+    ("Set the Density input of the geometry nodes of Ground to 12", "change_setting"),
+    ("Set the strength of Key Light to 500", "change_setting"),
+    ("Change the colour of Key Light to warm white", "change_setting"),
+    ("Set the focal length of Shot Camera to 85 mm", "change_setting"),
+    ("Turn on depth of field on Shot Camera", "change_setting"),
+    ("Set the roughness of the material of Vase to 0.2", "change_setting"),
+    ("Turn on transparent background in the render settings", "change_setting"),
+    ("Set the output file format to JPEG", "change_setting"),
+    ("Turn on motion blur in the render settings", "change_setting"),
+    ("Set the mass of Ball to 10 kg", "change_setting"),
+    ("Hide Crate in renders", "change_setting"),
+    ("Set the world background strength to 2", "change_setting"),
+    ("Remove the Subdivision modifier from Vase", "remove_modifier"),
+    ("Apply the Mirror modifier of Table", "apply_modifier"),
+    ("Move the Bevel modifier of Table to the top of the stack", "move_modifier"),
+    ("Check and repair the geometry nodes of Ground", "repair_geometry_nodes"),
+    # two tools can do these: either is right
+    ("Make Vase a bit glossier", ("change_setting", "set_material")),
+    ("Set the scene to 30 fps", ("set_frame_range", "change_setting")),
+    ("Use 256 render samples", ("render_settings", "change_setting")),
+    # nothing should take these
+    ("Sculpt wrinkles into the forehead of Figure", "unsupported"),
+    ("Add a glow to the render in the compositor", "unsupported"),
+    ("Paint vertex weights on the arm of Figure", "unsupported"),
+    ("Write a short poem about Crate", "unsupported"),
+]
+
+
+def run_route_benchmark(cfg, report):
+    """Background thread. Asks Jev to route every case; returns rows + usage."""
+    usage = {"jev_calls": 0, "jev_tokens": 0}
+    rows, errors = [], 0
+    for i, (step, want) in enumerate(ROUTE_CASES):
+        report(f"Routing benchmark: step {i + 1}/{len(ROUTE_CASES)}…")
+        wants = [want] if isinstance(want, str) else list(want)
+        row = {"step": step, "expected": wants}
+        try:
+            tname, conf, route = jev_route(cfg, step, step, ROUTE_SCENE, usage)
+            row.update(got=tname, conf=round(conf, 3), route=route)
+        except StepBlocked as e:
+            row.update(got="unsupported", conf=1.0, route=[str(e)])
+        except ServiceError as e:
+            errors += 1
+            row.update(got="error", conf=0.0, route=[str(e)[:160]])
+            if errors > 4:
+                raise ServiceError(f"Benchmark stopped after repeated Jev errors: {e}")
+        row["right"] = row["got"] in wants
+        row["auto"] = bool(row["got"] not in ("unsupported", "error")
+                           and row["conf"] >= cfg.get("auto", 0.9))
+        rows.append(row)
+    return {"rows": rows, "usage": usage, "auto_threshold": cfg.get("auto", 0.9),
+            "version": ".".join(str(x) for x in bl_info["version"])}
+
+
+def _route_report(result):
+    rows = result["rows"]
+    done = [r for r in rows if r["got"] != "error"]
+    right = sum(1 for r in done if r["right"])
+    auto = [r for r in done if r["auto"]]
+    auto_bad = [r for r in auto if not r["right"]]
+    u = result["usage"]
+    lines = ["V12 ROUTING BENCHMARK — does Jev send each kind of step to the right tool?",
+             f"V12 {result.get('version', '?')}; {len(rows)} steps, one or more for every tool, "
+             "worded the way the planner words them. Nothing was planned or run.", "",
+             f"Right tool: {right} of {len(done)} ({right / max(1, len(done)):.0%})",
+             f"Would have run without asking (confidence ≥ "
+             f"{result.get('auto_threshold', 0.9):.0%}): {len(auto)}, of which wrong: "
+             f"{len(auto_bad)}",
+             f"Jev: {u['jev_calls']} calls, {u['jev_tokens']:,} tokens, "
+             f"≈${u.get('jev_cost', 0.0):.4f}", "", "By area (of the expected tool):"]
+    areas = {}
+    for r in done:
+        want = r["expected"][0]
+        area = TOOLS[want]["subsystem"] if want in TOOLS else "not supported"
+        a = areas.setdefault(area, [0, 0])
+        a[0] += 1
+        a[1] += r["right"]
+    for area, (n, ok) in areas.items():
+        lines.append(f"  {area:<14} {ok}/{n}")
+    wrong = [r for r in done if not r["right"]]
+    if wrong:
+        lines += ["", "Not right — expected, what Jev chose, and its answers at each level:"]
+        for r in wrong:
+            lines.append(f"  \"{r['step']}\": expected {' or '.join(r['expected'])}, got "
+                         f"{r['got']} ({r['conf']:.0%})"
+                         + ("  — WOULD HAVE RUN WITHOUT ASKING" if r["auto"] else ""))
+            lines += [f"      {ln}" for ln in r["route"][:5]]
+    else:
+        lines += ["", "Every step went to the right tool."]
+    errs = [r for r in rows if r["got"] == "error"]
+    if errs:
+        lines += ["", f"{len(errs)} steps could not be asked (Jev errors)."]
+    return "\n".join(lines), {"right": right, "of": len(done), "auto": len(auto),
+                              "auto_wrong": len(auto_bad)}
+
+
+class V12_OT_route_benchmark(bpy.types.Operator):
+    bl_idname = "v12.route_benchmark"
+    bl_label = "Run routing benchmark"
+    bl_description = ("Measure whether Jev sends each kind of step to the right tool: 74 steps "
+                      "covering every tool, the borders between similar tools, and steps "
+                      "nothing should take. About 230 Jev calls (about two cents). Nothing is "
+                      "planned or run and your scene isn't read; the report goes to the Text "
+                      "Editor ('V12 Routing Benchmark')")
+
+    @classmethod
+    def poll(cls, context):
+        return not context.window_manager.v12.busy
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        cfg = cfg_from_prefs()
+        if not cfg.get("jev_key"):
+            self.report({'WARNING'}, "Add your Jev / OpenRouter key in the preferences first")
+            return {'CANCELLED'}
+
+        def done(result):
+            text, summ = _route_report(result)
+            txt = bpy.data.texts.get(ROUTE_BENCH_TEXT) or bpy.data.texts.new(ROUTE_BENCH_TEXT)
+            txt.clear()
+            txt.write(text)
+            try:
+                with open(os.path.join(_views_dir(), "route_benchmark.json"), "w",
+                          encoding="utf-8") as f:
+                    json.dump(result, f, indent=1)
+            except OSError:
+                pass
+            st.status = (f"Routing benchmark: {summ['right']}/{summ['of']} steps went to the "
+                         f"right tool; {summ['auto_wrong']} wrong ones would have run without "
+                         f"asking. Full report: Text Editor › '{ROUTE_BENCH_TEXT}'; "
+                         "route_benchmark.json is in the views folder.")
+            log("BENCHMARK " + st.status)
+        _start_job(run_route_benchmark, (cfg,), done,
+                   on_error=lambda m: f"Routing benchmark failed: {m}")
+        return {'FINISHED'}
+
+
+
+# -----------------------------------------------------------------------------
 # Planner benchmark: which local model plans best on THIS computer
 # -----------------------------------------------------------------------------
 # Fixed requests taken from real failures (a left-out rig step, steering and driving merged,
@@ -12412,6 +13984,8 @@ class V12_PT_panel(bpy.types.Panel):
         row = tb.row(align=True)
         row.operator("v12.part_benchmark", text="Part benchmark", icon='EXPERIMENTAL')
         row.operator("v12.planner_benchmark", text="Planner benchmark", icon='TIME')
+        row = tb.row(align=True)
+        row.operator("v12.route_benchmark", text="Routing benchmark", icon='TRACKING')
         if st.test_result:
             for kind, msg in json.loads(st.test_result):
                 _wrap(tb, msg, width - 20, icon={"OK": 'CHECKMARK', "INFO": 'INFO'}.get(
@@ -12425,7 +13999,7 @@ class V12_PT_panel(bpy.types.Panel):
 classes = (V12Preferences, V12Step, V12Check, V12State, V12_OT_plan, V12_OT_run,
            V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_fix, V12_OT_pick_asset,
            V12_OT_open_views, V12_OT_update_vehicle, V12_OT_part_benchmark,
-           V12_OT_planner_benchmark,
+           V12_OT_planner_benchmark, V12_OT_route_benchmark,
            V12_OT_test,
            V12_PT_panel)
 
