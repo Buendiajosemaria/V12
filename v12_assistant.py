@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 19, 0),
+    "version": (0, 19, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -6882,7 +6882,9 @@ _STOPWORDS = {"a", "an", "the", "of", "free", "model", "models", "3d", "with", "
               "find", "get", "some", "one", "that", "is", "in", "on"}
 
 
-_PHRASES = {"frame rate": "fps", "frames per second": "fps", "depth of field": "dof depth field",
+_PHRASES = {"how many": "count density number amount", "how much": "amount factor strength",
+            "how big": "scale size radius", "how strong": "strength influence factor",
+            "frame rate": "fps", "frames per second": "fps", "depth of field": "dof depth field",
             "f stop": "fstop aperture", "f-stop": "fstop aperture", "fstop": "fstop aperture",
             "focal length": "lens focal length", "field of view": "lens angle field view",
             "transparent background": "film transparent", "see through": "alpha transmission",
@@ -8014,7 +8016,7 @@ def _is_top(o):
 SETTING_CANDIDATES = 12  # how many settings Jev chooses among
 
 _RNA_SKIP = {
-    "rna_type", "name", "type", "show_expanded", "is_active", "is_override_data",
+    "rna_type", "name", "show_expanded", "is_active", "is_override_data",
     "use_pin_to_last", "show_in_editmode", "show_on_cage", "persistent_uid", "execution_time",
     "is_valid", "is_proxy_local", "show_group_selector", "show_manage_panel", "bake_directory",
     "bake_target", "active", "select", "use_extra_user", "use_fake_user", "tag", "is_evaluated",
@@ -8516,10 +8518,18 @@ def _parse_setting_value(s, text):
             if want in (ident.lower(), re.sub(r"[^a-z0-9]+", " ", name.lower()).strip(),
                         ident.lower().replace("_", " ")):
                 return ident, name, notes
-        close = [(i, n) for i, n in s["items"] if want and (want in n.lower() or
-                                                             want in i.lower().replace("_", " "))]
-        if len(close) == 1:
-            return close[0][0], close[0][1], notes
+        # 'high contrast' among 'AgX - High Contrast', 'AgX - Very High Contrast', 'AgX - Medium
+        # High Contrast': the option that says those words and the fewest others
+        wt = set(want.split())
+        close = []
+        for ident, name in s["items"]:
+            ot = set(re.sub(r"[^a-z0-9]+", " ", f"{name} {ident}".lower()).split())
+            if wt and wt <= ot:
+                close.append((len(set(re.sub(r"[^a-z0-9]+", " ", name.lower()).split())),
+                              ident, name))
+        close.sort()
+        if close and (len(close) == 1 or close[0][0] < close[1][0]):
+            return close[0][1], close[0][2], notes
         raise ValueError(f"'{text}' isn't one of its options: " +
                          ", ".join(n for _, n in s["items"][:14]))
     if k in ("vector", "color"):
@@ -8614,7 +8624,14 @@ _SYN = {
     "copies": "count", "smooth": "levels segments subdivision", "smoother": "levels segments",
     "smoothness": "levels segments roughness", "round": "segments width", "rounder": "segments",
     "glossy": "roughness", "glossier": "roughness", "shiny": "roughness specular",
-    "shinier": "roughness specular", "matte": "roughness", "rough": "roughness",
+    "shinier": "roughness specular", "shininess": "roughness specular",
+    "glossiness": "roughness specular", "gloss": "roughness specular",
+    "roundness": "segments", "many": "count density", "stronger": "influence strength factor",
+    "weaker": "influence strength factor", "strong": "influence strength factor",
+    "stiff": "stiffness tension bending", "stiffer": "stiffness tension bending",
+    "far": "clip end distance", "farther": "clip end distance", "wider": "width angle size",
+    "narrow": "angle size spot", "narrower": "angle size spot", "contrasty": "look contrast",
+    "matte": "roughness", "rough": "roughness",
     "rougher": "roughness", "metal": "metallic", "metallic": "metallic",
     "transparent": "transparent alpha transmission film", "transparency": "alpha transmission",
     "see": "alpha transmission", "blur": "blur dof depth field motion fstop aperture",
@@ -8646,8 +8663,14 @@ def _tokens(text):
 
 
 def _rank_settings(catalog, of_words, setting_words, k=SETTING_CANDIDATES):
-    """The settings whose names fit the words best: [(score, owner, setting)], best first.
-    Plain word matching against Blender's own names and descriptions; Jev does the judging."""
+    """The shortlist Jev chooses from: [(score, owner, setting)], best first.
+
+    First the settings whose own names or descriptions fit the words (plain word matching
+    against what Blender calls them; Jev does the judging). Then, while there is room, the
+    other settings of the thing the step names ('the bevel', 'the light', 'the material'), in
+    Blender's own order — so a step that describes an EFFECT ('rounder', 'shinier', 'three
+    times as many') still puts the setting behind it in front of Jev, though no word of it
+    matches."""
     words = " " + re.sub(r"[^a-z0-9]+", " ", (setting_words or "").lower()) + " "
     for phrase, means in _PHRASES.items():
         ph = " " + re.sub(r"[^a-z0-9]+", " ", phrase) + " "
@@ -8656,28 +8679,61 @@ def _rank_settings(catalog, of_words, setting_words, k=SETTING_CANDIDATES):
     q = list(dict.fromkeys(_tokens(words)))
     syn = [w for t in q for w in _tokens(_SYN.get(t, "")) if w not in q]
     q_of = _tokens(of_words)
-    ranked = []
+    kinds = {"colour": "color", "color": "color", "object": "object", "material": "material",
+             "collection": "collection", "image": "image"}
+    scored, owners = [], []
     for owner in catalog:
-        label_t = set(_tokens(owner["label"]))
+        label_t = set(_tokens(owner["label"].split(": ")[0]))
         own = sum(1 for t in q_of if t in label_t)
+        if own:
+            owners.append((own, owner))
         for s in owner["settings"]:
             name_t, id_t = set(_tokens(s["name"])), set(_tokens(s["id"].replace("_", " ")))
             desc_t = set(_tokens(s["desc"]))
 
             def hit(t, w):
                 return w * (3 if t in name_t else 2 if t in id_t else 1 if t in desc_t else 0)
-            score = sum(hit(t, 1.0) for t in q) + sum(hit(t, 0.5) for t in syn)
-            score += sum(0.7 for t in q_of if t in name_t)  # 'of' words that name the setting
-            if q and set(q) == set(_tokens(s["name"].split(" > ")[-1])):
-                score += 4  # the words ARE its name
+            by_syn = sum(hit(t, 0.5) for t in syn)
+            score = sum(hit(t, 1.0) for t in q) + by_syn
+            if not q:  # the step put everything into what it belongs to
+                score = sum(hit(t, 0.7) for t in q_of)
             if score <= 0:
                 continue
+            score += sum(0.7 for t in q_of if t in name_t)  # 'of' words that name the setting
+            score += sum(1.0 for t in q if kinds.get(t) == s["kind"])  # 'the rock OBJECT'
+            if q and set(q) == set(_tokens(s["name"].split(" > ")[-1])):
+                score += 4  # the words ARE its name
             score = score * (1 + 0.6 * own) + 0.3 * own
             if s.get("used") is False:
                 score *= 0.5
-            ranked.append((score, owner, s))
+            scored.append([score, by_syn * (1 + 0.6 * own), owner, s, own])
+    if owners:  # the step named the thing: the same word on OTHER things counts for much less
+        for x in scored:
+            if not x[4]:
+                x[0] *= 0.4
+                x[1] *= 0.4
+    scored.sort(key=lambda x: -x[0])
+    # A word that fits a dozen settings literally ('weight' on cloth: twelve 'Effector
+    # Weights') must not push out the one it MEANS ('Mass'): a few places are kept for the
+    # best matches by meaning.
+    keep = max(1, k - 3)
+    ranked = [(x[0], x[2], x[3]) for x in scored[:keep]]
+    rest = sorted(scored[keep:], key=lambda x: -x[1])
+    ranked += [(x[0], x[2], x[3]) for x in rest[:3] if x[1] > 0]
+    ranked += [(x[0], x[2], x[3]) for x in scored[keep:] if x not in rest[:3] or x[1] <= 0][
+        :max(0, k - len(ranked))]
     ranked.sort(key=lambda x: -x[0])
-    return ranked[:k]
+    have = {(o["key"], s["id"]) for _, o, s in ranked}
+    for _, owner in sorted(owners, key=lambda x: -x[0]):
+        # modifier inputs before the inside of their node group; switches last
+        for s in sorted(owner["settings"],
+                        key=lambda s: s["id"] in ("show_viewport", "show_render")):
+            if len(ranked) >= k:
+                break
+            if (owner["key"], s["id"]) not in have:
+                have.add((owner["key"], s["id"]))
+                ranked.append((0.01, owner, s))
+    return ranked
 
 
 def _setting_line(owner, s):
@@ -8685,6 +8741,24 @@ def _setting_line(owner, s):
     return (f"{owner['label']} — '{s['name']}'" + (f": {desc}" if desc else "") +
             f". Now {_show_value(s)}" + (" (not used by the node tree)" if s.get("used") is False
                                          else ""))
+
+
+def _ask_which_setting(cfg, request, step, obj, of, setting, ranked, usage):
+    """Jev chooses among the shortlisted settings (or 'none'). Returns (choice key, confidence,
+    the top choices, {key: (owner, setting)})."""
+    keys = {f"s{i + 1}": (o, s) for i, (_, o, s) in enumerate(ranked)}
+    crit = {k: _setting_line(o, s) for k, (o, s) in keys.items()}
+    crit["none"] = "None of these is the setting this step means."
+    ans = jev_ask(cfg, {"user_request": request, "this_step": step,
+                        "on": obj or "the scene (no object)"},
+                  {"setting": {"type": "choice", "instructions":
+                               f"Which ONE setting does this step change? It calls it "
+                               f"'{setting}'" + (f" of '{of}'" if of else "") +
+                               ". Each choice says what the setting belongs to, its name in "
+                               "Blender, what it does and its value now. Choose 'none' if no "
+                               "choice is that setting.", "criteria": crit}}, usage)
+    choice, conf, top = _choice_result(ans.get("setting", {}))
+    return choice, conf, top, keys
 
 
 def _prepare_setting(cfg, request, step, args, usage, report):
@@ -8702,20 +8776,9 @@ def _prepare_setting(cfg, request, step, args, usage, report):
     ranked = _rank_settings(catalog, args.get("of", ""), args.get("setting", ""))
     if not ranked:
         raise _NoFit(f"nothing on {where} has a setting like '{args.get('setting', '')}'")
-    keys = {f"s{i + 1}": (o, s) for i, (_, o, s) in enumerate(ranked)}
-    crit = {k: _setting_line(o, s) for k, (o, s) in keys.items()}
-    crit["none"] = "None of these is the setting this step means."
     report("Jev: which setting is meant…")
-    ans = jev_ask(cfg, {"user_request": request, "this_step": step,
-                        "on": obj or "the scene (no object)"},
-                  {"setting": {"type": "choice", "instructions":
-                               f"Which ONE setting does this step change? It calls it "
-                               f"'{args.get('setting', '')}'"
-                               + (f" of '{args.get('of')}'" if args.get("of") else "") +
-                               ". Each choice says what the setting belongs to, its name in "
-                               "Blender, what it does and its value now. Choose 'none' if no "
-                               "choice is that setting.", "criteria": crit}}, usage)
-    choice, conf, top = _choice_result(ans.get("setting", {}))
+    choice, conf, top, keys = _ask_which_setting(cfg, request, step, obj, args.get("of", ""),
+                                                 args.get("setting", ""), ranked, usage)
     if choice not in keys or conf < cfg["reject"]:
         near = "; ".join(f"{s['name']}" for _, _, s in ranked[:4])
         raise StepBlocked(f"Couldn't tell which setting '{args.get('setting', '')}' is on "
@@ -13121,7 +13184,10 @@ ROUTE_CASES = [
     ("Reset all animation and transforms of Car Rig", "reset_object"),
     ("Make Ball a rigid body that falls", "add_rigid_body"),
     ("Make Flag simulate as cloth", "add_cloth"),
-    ("Make Ground a collision obstacle", "add_collision"),
+    # (0.19.0 asked "Make Ground a collision obstacle" and expected add_collision; Jev chose a
+    # passive rigid body at 56%. Both are collision obstacles: the step didn't say for what.)
+    ("Make Ground a collision obstacle for the cloth", "add_collision"),
+    ("Make Ground a static floor that the falling crates land on", "add_rigid_body"),
     ("Make Tank a fluid domain for liquid", "fluid_domain"),
     ("Make Ball a fluid source that emits water", "fluid_flow"),
     ("Make Crate an obstacle the fluid flows around", "fluid_effector"),
@@ -13238,7 +13304,7 @@ def _route_report(result):
 class V12_OT_route_benchmark(bpy.types.Operator):
     bl_idname = "v12.route_benchmark"
     bl_label = "Run routing benchmark"
-    bl_description = ("Measure whether Jev sends each kind of step to the right tool: 74 steps "
+    bl_description = ("Measure whether Jev sends each kind of step to the right tool: 75 steps "
                       "covering every tool, the borders between similar tools, and steps "
                       "nothing should take. About 230 Jev calls (about two cents). Nothing is "
                       "planned or run and your scene isn't read; the report goes to the Text "
@@ -13273,6 +13339,377 @@ class V12_OT_route_benchmark(bpy.types.Operator):
             log("BENCHMARK " + st.status)
         _start_job(run_route_benchmark, (cfg,), done,
                    on_error=lambda m: f"Routing benchmark failed: {m}")
+        return {'FINISHED'}
+
+
+
+# -----------------------------------------------------------------------------
+# Settings benchmark: does V12 find the setting a step means?
+# -----------------------------------------------------------------------------
+# The settings layer decides in two stages, and they fail differently: V12's own word matching
+# shortlists 12 settings (if the right one isn't among them, Jev can't choose it), then Jev
+# chooses. This measures both, on throwaway things built for the purpose plus the scene's
+# render and colour settings, which are only READ. Nothing is changed anywhere.
+SETTING_BENCH_TEXT = "V12 Settings Benchmark"
+# (the thing, 'of' words, setting words, value, the step, the settings that are right).
+# A right answer: (owner kind:name, setting id); 'input:Name' = a geometry-nodes input.
+# Several = any of them is right. None = no such setting exists: 'none' is the right answer.
+SETTING_CASES = [
+    ("table", "bevel modifier", "width", "0.05 m",
+     "Set the width of the Bevel modifier of {table} to 0.05 m", [("modifier:Bevel", "width")]),
+    ("table", "bevel", "roundness", "x2", "Make the bevel of {table} rounder",
+     [("modifier:Bevel", "segments")]),
+    ("table", "bevel", "segments", "4", "Set the bevel segments of {table} to 4",
+     [("modifier:Bevel", "segments")]),
+    ("table", "bevel", "limit method", "angle",
+     "Limit the bevel of {table} to sharp edges, by angle", [("modifier:Bevel", "limit_method")]),
+    ("table", "subdivision", "smoothness", "3", "Make {table} smoother by raising its "
+     "subdivision", [("modifier:Subdivision", "levels"), ("modifier:Subdivision",
+                                                           "render_levels")]),
+    ("table", "subdivision modifier", "render levels", "3",
+     "Set the render levels of the Subdivision modifier of {table} to 3",
+     [("modifier:Subdivision", "render_levels")]),
+    ("table", "subdivision modifier", "show in viewport", "off",
+     "Switch off the Subdivision modifier of {table} in the viewport",
+     [("modifier:Subdivision", "show_viewport")]),
+    ("table", "array", "number of copies", "8", "Make 8 copies in the array of {table}",
+     [("modifier:Array", "count")]),
+    ("table", "array modifier", "spacing between copies", "x2",
+     "Space the copies of the array of {table} twice as far apart",
+     [("modifier:Array", "relative_offset_displace"),
+      ("modifier:Array", "constant_offset_displace")]),
+    ("table", "solidify", "thickness", "x2", "Make the solidify of {table} twice as thick",
+     [("modifier:Solidify", "thickness")]),
+    ("table", "material", "roughness", "0.2",
+     "Set the roughness of the material of {table} to 0.2",
+     [("material:Bench Oak", "node:Principled BSDF|in:Roughness")]),
+    ("table", "material", "shininess", "x0.5", "Make the material of {table} shinier",
+     [("material:Bench Oak", "node:Principled BSDF|in:Roughness"),
+      ("material:Bench Oak", "node:Principled BSDF|in:Specular IOR Level")]),
+    ("table", "material", "metallic", "1", "Make the material of {table} fully metallic",
+     [("material:Bench Oak", "node:Principled BSDF|in:Metallic")]),
+    ("table", "material", "base colour", "0.02, 0.2, 0.05",
+     "Change the base colour of the material of {table} to dark green",
+     [("material:Bench Oak", "node:Principled BSDF|in:Base Color")]),
+    ("table", "material", "glow strength", "0.5", "Make the material of {table} glow faintly",
+     [("material:Bench Oak", "node:Principled BSDF|in:Emission Strength")]),
+    ("ground", "geometry nodes", "Density", "12",
+     "Set the Density input of the geometry nodes of {ground} to 12",
+     [("modifier:Scatter", "input:Density")]),
+    ("ground", "geometry nodes", "how many rocks", "x3",
+     "Scatter three times as many rocks on {ground}", [("modifier:Scatter", "input:Density")]),
+    ("ground", "geometry nodes", "random seed", "7",
+     "Give the scatter on {ground} a different random layout",
+     [("modifier:Scatter", "input:Seed")]),
+    ("ground", "geometry nodes", "rock size", "x0.5",
+     "Make the scattered rocks on {ground} half as big",
+     [("modifier:Scatter", "input:Rock Scale")]),
+    ("ground", "geometry nodes", "rock object", "{vase}",
+     "Use {vase} as the rock in the geometry nodes of {ground}",
+     [("modifier:Scatter", "input:Rock")]),
+    ("key", "light", "strength", "500", "Set the strength of {key} to 500",
+     [("data", "energy")]),
+    ("key", "light", "brightness", "x2", "Make {key} twice as bright", [("data", "energy")]),
+    ("key", "light", "colour", "warm white", "Change the colour of {key} to warm white",
+     [("data", "color")]),
+    ("key", "light", "size", "x2", "Make {key} bigger so its shadows are softer",
+     [("data", "size"), ("data", "size_y"), ("data", "shadow_soft_size")]),
+    ("spot", "spot light", "cone angle", "30 degrees", "Narrow the cone of {spot} to 30 degrees",
+     [("data", "spot_size")]),
+    ("spot", "spot light", "edge softness", "0.5", "Soften the edge of the cone of {spot}",
+     [("data", "spot_blend")]),
+    ("cam", "camera", "focal length", "85 mm", "Set the focal length of {cam} to 85 mm",
+     [("data", "lens")]),
+    ("cam", "camera", "zoom", "x1.5", "Zoom {cam} in", [("data", "lens")]),
+    ("cam", "camera", "depth of field", "on", "Turn on depth of field on {cam}",
+     [("data", "dof.use_dof")]),
+    ("cam", "camera", "aperture f-stop", "1.8",
+     "Blur the background more on {cam} with a wider aperture",
+     [("data", "dof.aperture_fstop")]),
+    ("cam", "camera", "far clipping distance", "1000 m",
+     "Let {cam} see farther before things are cut off", [("data", "clip_end")]),
+    ("cam", "camera", "projection type", "orthographic", "Make {cam} orthographic",
+     [("data", "type")]),
+    ("flag", "cloth", "mass", "x2", "Make the cloth of {flag} twice as heavy",
+     [("modifier:Cloth", "settings.mass")]),
+    ("flag", "cloth", "stiffness", "x2", "Make the cloth of {flag} stiffer",
+     [("modifier:Cloth", "settings.tension_stiffness"),
+      ("modifier:Cloth", "settings.compression_stiffness"),
+      ("modifier:Cloth", "settings.bending_stiffness"),
+      ("modifier:Cloth", "settings.shear_stiffness")]),
+    ("vase", "track to constraint", "influence", "0.5",
+     "Make the Track To constraint of {vase} half as strong",
+     [("constraint:Track To", "influence")]),
+    ("vase", "object", "visibility in renders", "on", "Hide {vase} in renders",
+     [("object", "hide_render")]),
+    ("vase", "object", "viewport display", "wire", "Show {vase} as wireframe in the viewport",
+     [("object", "display_type")]),
+    ("", "render settings", "transparent background", "on",
+     "Turn on transparent background in the render settings", [("render", "film_transparent")]),
+    ("", "output", "file format", "png", "Save renders as PNG",
+     [("render", "image_settings.file_format")]),
+    ("", "render settings", "resolution scale", "50%", "Render at half resolution",
+     [("render", "resolution_percentage")]),
+    ("", "render settings", "frame rate", "30", "Set the frame rate to 30",
+     [("render", "fps")]),
+    ("", "colour management", "look", "high contrast",
+     "Use a more contrasty look in colour management", [("color", "look")]),
+    ("", "colour management", "exposure", "1", "Raise the exposure by one stop",
+     [("color", "exposure")]),
+    ("table", "", "flux capacitor", "5", "Set the flux capacitor of {table} to 5", None),
+    ("table", "bevel modifier", "tyre pressure", "2", "Set the tyre pressure of the bevel of "
+     "{table} to 2 bar", None),
+]
+
+
+def _setbench_prepare():
+    """Main thread: build a few things with settings in a throwaway scene, read what settings
+    they (and the scene) have, and delete them again. Returns plain data for the background
+    job: {catalogs, cases}."""
+    import bmesh
+    kinds = ("objects", "meshes", "lights", "cameras", "materials", "node_groups")
+    before = {k: set(getattr(bpy.data, k)) for k in kinds}
+    sc = bpy.data.scenes.new("V12 Settings Benchmark")
+    out = {"catalogs": {}, "cases": [], "skipped": []}
+    try:
+        def mesh(name, grid=False):
+            me = bpy.data.meshes.new(name)
+            bm = bmesh.new()
+            if grid:
+                bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=1.0)
+            else:
+                bmesh.ops.create_cube(bm, size=1.0)
+            bm.to_mesh(me)
+            bm.free()
+            o = bpy.data.objects.new(name, me)
+            sc.collection.objects.link(o)
+            return o
+        obj = {}
+        t = obj["table"] = mesh("Bench Table")
+        for name, kind in (("Bevel", 'BEVEL'), ("Subdivision", 'SUBSURF'), ("Array", 'ARRAY'),
+                           ("Solidify", 'SOLIDIFY')):
+            t.modifiers.new(name, kind)
+        mat = bpy.data.materials.new("Bench Oak")
+        try:
+            mat.use_nodes = True
+        except Exception:
+            pass
+        t.data.materials.append(mat)
+        v = obj["vase"] = mesh("Bench Vase")
+        v.constraints.new('TRACK_TO').name = "Track To"
+        f = obj["flag"] = mesh("Bench Flag", grid=True)
+        f.modifiers.new("Cloth", 'CLOTH')
+        for key, name, kind in (("key", "Bench Key Light", 'AREA'), ("spot", "Bench Spot", 'SPOT')):
+            lo = obj[key] = bpy.data.objects.new(name, bpy.data.lights.new(name, kind))
+            sc.collection.objects.link(lo)
+        co = obj["cam"] = bpy.data.objects.new("Bench Camera", bpy.data.cameras.new("Bench Camera"))
+        sc.collection.objects.link(co)
+        g = obj["ground"] = mesh("Bench Ground", grid=True)
+        try:
+            ng = bpy.data.node_groups.new("Bench Scatter", "GeometryNodeTree")
+            new = ng.interface.new_socket
+            new("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+            new("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+            new("Density", in_out='INPUT', socket_type='NodeSocketFloat').default_value = 5.0
+            new("Seed", in_out='INPUT', socket_type='NodeSocketInt')
+            new("Rock Scale", in_out='INPUT', socket_type='NodeSocketFloat').default_value = 1.0
+            new("Rock", in_out='INPUT', socket_type='NodeSocketObject')
+            n_in, n_out = ng.nodes.new("NodeGroupInput"), ng.nodes.new("NodeGroupOutput")
+            pts = ng.nodes.new("GeometryNodeDistributePointsOnFaces")
+            inst = ng.nodes.new("GeometryNodeInstanceOnPoints")
+            info = ng.nodes.new("GeometryNodeObjectInfo")
+            join = ng.nodes.new("GeometryNodeJoinGeometry")
+            link = ng.links.new
+            link(n_in.outputs["Geometry"], pts.inputs["Mesh"])
+            link(n_in.outputs["Density"], pts.inputs["Density"])
+            link(n_in.outputs["Seed"], pts.inputs["Seed"])
+            link(pts.outputs["Points"], inst.inputs["Points"])
+            link(n_in.outputs["Rock Scale"], inst.inputs["Scale"])
+            link(n_in.outputs["Rock"], info.inputs["Object"])
+            link(info.outputs["Geometry"], inst.inputs["Instance"])
+            link(n_in.outputs["Geometry"], join.inputs[0])
+            link(inst.outputs["Instances"], join.inputs[0])
+            link(join.outputs[0], n_out.inputs["Geometry"])
+            g.modifiers.new("Scatter", 'NODES').node_group = ng
+            inputs = {it.name: it.identifier for it in ng.interface.items_tree
+                      if it.item_type == 'SOCKET' and it.in_out == 'INPUT'}
+        except Exception:
+            traceback.print_exc()
+            inputs = {}
+        names = {k: o.name for k, o in obj.items()}
+        for k in list(names) + [""]:
+            out["catalogs"][names.get(k, "")] = _settings_catalog(names.get(k, ""))
+        for key, of, setting, value, step, want in SETTING_CASES:
+            oname = names.get(key, "")
+            have = {(o["key"], s["id"]) for o in out["catalogs"][oname] for s in o["settings"]}
+            expected = []
+            for owner, sid in want or []:
+                if sid.startswith("input:"):
+                    sid = "input:" + inputs.get(sid[6:], "?")
+                pair = (f"{oname}|{owner}", sid)
+                if pair in have:
+                    expected.append(list(pair))
+            case = {"object": oname, "of": of, "setting": setting,
+                    "value": value.format(**names), "step": step.format(**names),
+                    "expected": expected, "none": want is None}
+            # a setting this Blender version names differently: don't count the step
+            (out["cases"] if expected or want is None else out["skipped"]).append(case)
+    finally:
+        for k in kinds:
+            coll = getattr(bpy.data, k)
+            for block in set(coll) - before[k]:
+                try:
+                    coll.remove(block)
+                except Exception:
+                    pass
+        bpy.data.scenes.remove(sc)
+    return out
+
+
+def run_setting_benchmark(cfg, prep, report):
+    """Background: for every step, shortlist by words, let Jev choose, and score both stages."""
+    usage = {"jev_calls": 0, "jev_tokens": 0}
+    rows, errors = [], 0
+    for i, c in enumerate(prep["cases"]):
+        report(f"Settings benchmark: step {i + 1}/{len(prep['cases'])}…")
+        ranked = _rank_settings(prep["catalogs"][c["object"]], c["of"], c["setting"])
+        ids = [[o["key"], s["id"]] for _, o, s in ranked]
+        rank = next((k + 1 for k, x in enumerate(ids) if x in c["expected"]), 0)
+
+        def label(pair):
+            o, s = next((o, s) for _, o, s in ranked if [o["key"], s["id"]] == pair)
+            return f"{o['label'].split(' (')[0].split(': ')[0]} > {s['name']}"
+        row = {"step": c["step"], "words": f"{c['setting']}" + (f" of {c['of']}" if c["of"] else ""),
+               "expected": [e[1] for e in c["expected"]] or ["none"],
+               "shortlisted": bool(rank) or c["none"], "rank": rank, "candidates": len(ranked)}
+        if not ranked:
+            row.update(chosen="none", conf=1.0, top=[])
+            got = None
+        else:
+            try:
+                choice, conf, top, keys = _ask_which_setting(
+                    cfg, c["step"], c["step"], c["object"], c["of"], c["setting"], ranked, usage)
+            except ServiceError as e:
+                errors += 1
+                row.update(chosen="error", conf=0.0, top=[], right=False, auto=False,
+                           note=str(e)[:160])
+                rows.append(row)
+                if errors > 4:
+                    raise ServiceError(f"Benchmark stopped after repeated Jev errors: {e}")
+                continue
+            got = [keys[choice][0]["key"], keys[choice][1]["id"]] if choice in keys else None
+            if got is not None and conf < cfg["reject"]:
+                got = None  # too unsure: in real use the step is blocked, like 'none'
+            row.update(chosen=label(got) if got else "none", conf=round(conf, 3),
+                       top=[[label([keys[k][0]["key"], keys[k][1]["id"]]) if k in keys else k,
+                             round(p, 2)] for k, p in top])
+            if got is not None and keys[choice][1]["kind"] not in _ID_KINDS.values():
+                # (a link to an object can't be checked here: the test objects are gone)
+                try:
+                    _parse_setting_value(keys[choice][1], c["value"])
+                    row["value_ok"] = True
+                except ValueError as e:
+                    row["value_ok"] = False
+                    row["value_note"] = str(e)[:120]
+        row["right"] = (got is None) if c["none"] else (got in c["expected"])
+        row["auto"] = bool(got is not None and row["conf"] >= cfg.get("auto", 0.9))
+        rows.append(row)
+    return {"rows": rows, "usage": usage, "skipped": [c["step"] for c in prep["skipped"]],
+            "auto_threshold": cfg.get("auto", 0.9),
+            "version": ".".join(str(x) for x in bl_info["version"])}
+
+
+def _setting_report(result):
+    rows = [r for r in result["rows"] if r["chosen"] != "error"]
+    right = sum(1 for r in rows if r["right"])
+    listed = sum(1 for r in rows if r["shortlisted"])
+    auto = [r for r in rows if r["auto"]]
+    auto_bad = [r for r in auto if not r["right"]]
+    u = result["usage"]
+    first = sum(1 for r in rows if r["rank"] == 1)
+    lines = ["V12 SETTINGS BENCHMARK — does V12 find the setting a step means?",
+             f"V12 {result.get('version', '?')}; {len(rows)} steps on throwaway objects and the "
+             "scene's render and colour settings. Nothing was changed.", "",
+             f"Right setting: {right} of {len(rows)} ({right / max(1, len(rows)):.0%})",
+             f"  Stage 1, V12's word matching: the right setting was among the "
+             f"{SETTING_CANDIDATES} shown to Jev in {listed} of {len(rows)} steps "
+             f"(first on the list in {first})",
+             f"  Stage 2, Jev's choice: right in {right} of those {listed}",
+             f"Would have run without asking (confidence ≥ "
+             f"{result.get('auto_threshold', 0.9):.0%}): {len(auto)}, of which wrong: "
+             f"{len(auto_bad)}",
+             f"Jev: {u['jev_calls']} calls, {u['jev_tokens']:,} tokens, "
+             f"≈${u.get('jev_cost', 0.0):.4f}"]
+    wrong = [r for r in rows if not r["right"]]
+    if wrong:
+        lines += ["", "Not right:"]
+        for r in wrong:
+            why = ("there is no such setting: the right answer was 'none'"
+                   if r["expected"] == ["none"] else
+                   "the right setting was NOT on the list Jev saw (V12's word matching)"
+                   if not r["shortlisted"] else
+                   f"it was on the list (place {r['rank']}) and Jev chose otherwise")
+            lines.append(f"  \"{r['step']}\" [{r['words']}]: expected "
+                         f"{' or '.join(r['expected'])}, got {r['chosen']} ({r['conf']:.0%}); "
+                         f"{why}" + ("  — WOULD HAVE RUN WITHOUT ASKING" if r["auto"] else ""))
+            if r.get("top"):
+                lines.append("      Jev: " + ", ".join(f"{n} {p:.0%}" for n, p in r["top"]))
+    else:
+        lines += ["", "Every step found its setting."]
+    bad_values = [r for r in rows if r.get("value_ok") is False and r["right"]]
+    if bad_values:
+        lines += ["", "Right setting, but the value wasn't understood:"]
+        lines += [f"  \"{r['step']}\": {r.get('value_note', '')}" for r in bad_values]
+    if result.get("skipped"):
+        lines += ["", f"Not asked ({len(result['skipped'])}): this Blender version names the "
+                      "setting differently: " + "; ".join(result["skipped"])]
+    errs = [r for r in result["rows"] if r["chosen"] == "error"]
+    if errs:
+        lines += ["", f"{len(errs)} steps could not be asked (Jev errors)."]
+    return "\n".join(lines), {"right": right, "of": len(rows), "shortlisted": listed,
+                              "auto": len(auto), "auto_wrong": len(auto_bad)}
+
+
+class V12_OT_setting_benchmark(bpy.types.Operator):
+    bl_idname = "v12.setting_benchmark"
+    bl_label = "Run settings benchmark"
+    bl_description = ("Measure whether V12 finds the setting a step means: 45 steps on "
+                      "throwaway objects (modifiers, geometry-nodes inputs, a material, lights, "
+                      "a camera, cloth, a constraint) and your scene's render and colour "
+                      "settings, which are only read. About 45 Jev calls (well under a cent). "
+                      "Nothing is changed; the report goes to the Text Editor ('V12 Settings "
+                      "Benchmark')")
+
+    @classmethod
+    def poll(cls, context):
+        return not context.window_manager.v12.busy
+
+    def execute(self, context):
+        st = context.window_manager.v12
+        cfg = cfg_from_prefs()
+        if not cfg.get("jev_key"):
+            self.report({'WARNING'}, "Add your Jev / OpenRouter key in the preferences first")
+            return {'CANCELLED'}
+        prep = _setbench_prepare()
+
+        def done(result):
+            text, summ = _setting_report(result)
+            txt = bpy.data.texts.get(SETTING_BENCH_TEXT) or bpy.data.texts.new(SETTING_BENCH_TEXT)
+            txt.clear()
+            txt.write(text)
+            try:
+                with open(os.path.join(_views_dir(), "setting_benchmark.json"), "w",
+                          encoding="utf-8") as f:
+                    json.dump(result, f, indent=1)
+            except OSError:
+                pass
+            st.status = (f"Settings benchmark: {summ['right']}/{summ['of']} steps found their "
+                         f"setting; {summ['auto_wrong']} wrong ones would have run without "
+                         f"asking. Full report: Text Editor › '{SETTING_BENCH_TEXT}'; "
+                         "setting_benchmark.json is in the views folder.")
+            log("BENCHMARK " + st.status)
+        _start_job(run_setting_benchmark, (cfg, prep), done,
+                   on_error=lambda m: f"Settings benchmark failed: {m}")
         return {'FINISHED'}
 
 
@@ -13986,6 +14423,7 @@ class V12_PT_panel(bpy.types.Panel):
         row.operator("v12.planner_benchmark", text="Planner benchmark", icon='TIME')
         row = tb.row(align=True)
         row.operator("v12.route_benchmark", text="Routing benchmark", icon='TRACKING')
+        row.operator("v12.setting_benchmark", text="Settings benchmark", icon='PREFERENCES')
         if st.test_result:
             for kind, msg in json.loads(st.test_result):
                 _wrap(tb, msg, width - 20, icon={"OK": 'CHECKMARK', "INFO": 'INFO'}.get(
@@ -13999,7 +14437,7 @@ class V12_PT_panel(bpy.types.Panel):
 classes = (V12Preferences, V12Step, V12Check, V12State, V12_OT_plan, V12_OT_run,
            V12_OT_remove_step, V12_OT_clear, V12_OT_check, V12_OT_fix, V12_OT_pick_asset,
            V12_OT_open_views, V12_OT_update_vehicle, V12_OT_part_benchmark,
-           V12_OT_planner_benchmark, V12_OT_route_benchmark,
+           V12_OT_planner_benchmark, V12_OT_route_benchmark, V12_OT_setting_benchmark,
            V12_OT_test,
            V12_PT_panel)
 
