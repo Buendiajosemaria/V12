@@ -24,13 +24,14 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 19, 1),
+    "version": (0, 19, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
     "category": "3D View",
 }
 
+import ast
 import base64
 import colorsys
 import hashlib
@@ -8050,6 +8051,53 @@ def _is_id_type(rna_type):
     return False
 
 
+_NO_SUCH_OPTION = "__v12_no_such_option__"
+
+
+def _enum_items(owner, p, now):
+    """The options of an option list as they can be chosen NOW: [[identifier, name]].
+
+    The list's own description is not enough. Blender fills some lists in while it runs (the
+    render engines that are installed, the view transforms of the display, the looks of the
+    view transform in use: their description holds one stub), and offers fewer options than
+    described for others (a constraint's spaces on an object, a file format's colour depths).
+    Asking for an option that cannot exist changes nothing and makes Blender name the ones
+    that do."""
+    described = [[e.identifier, e.name or e.identifier] for e in p.enum_items]
+    live = []
+    try:
+        setattr(owner, p.identifier, _NO_SUCH_OPTION)
+    except TypeError as e:
+        m = re.search(r"not found in \((.*)\)\s*$", str(e), re.S)
+        if m and m.group(1).strip():
+            try:
+                live = [str(x) for x in ast.literal_eval("(" + m.group(1) + ",)")]
+            except (ValueError, SyntaxError):
+                live = []
+    except Exception:
+        return described
+    else:  # (never seen: an option list that takes any text) put it back
+        try:
+            setattr(owner, p.identifier, now)
+        except Exception:
+            pass
+        return described
+    if not live:
+        return described
+    names = dict(described)
+    out = []
+    for ident in live:
+        name = names.get(ident)
+        if not name:
+            try:
+                name = bpy.types.UILayout.enum_item_name(owner, p.identifier, ident)
+            except Exception:
+                name = ""
+            name = name or (ident.replace("_", " ").title() if ident.isupper() else ident)
+        out.append([ident, name])
+    return out
+
+
 def _rna_settings(owner, out, path="", label="", depth=0, only=None, skip=(), max_depth=2):
     """Append every setting of an RNA struct that can be changed: numbers, on/off switches,
     options, vectors, colours, text, and links to an object / collection / material / image.
@@ -8108,7 +8156,7 @@ def _rna_settings(owner, out, path="", label="", depth=0, only=None, skip=(), ma
         elif t == 'ENUM':
             if p.is_enum_flag:
                 continue
-            items = [[e.identifier, e.name or e.identifier] for e in p.enum_items]
+            items = _enum_items(owner, p, val)
             if not items:
                 continue
             s.update(kind="enum", raw=val, items=items, default=p.default)
@@ -8251,6 +8299,9 @@ def _find_object(name):
     return o
 
 
+_SETTINGS_SCENE = [None]  # the Settings benchmark reads its own throwaway scene, not the user's
+
+
 def _owner_parts(key):
     """'Table|modifier:Bevel' -> ('Table', 'modifier', 'Bevel'); '|render' -> ('', 'render', '')."""
     obj_name, _, rest = key.partition("|")
@@ -8262,7 +8313,7 @@ def _owner_target(key):
     """The live thing an owner key means: ('rna', struct) | ('gn', modifier) | ('tree', tree).
     Raises ToolError if it is gone."""
     obj_name, kind, name = _owner_parts(key)
-    sc = bpy.context.scene
+    sc = _SETTINGS_SCENE[0] or bpy.context.scene
     if not obj_name:
         if kind == "render":
             return "rna", sc.render
@@ -8331,7 +8382,9 @@ def _settings_catalog(obj_name=""):
     changing this owner changes other objects too (a material or node group they also use)."""
     owners = []
 
-    def add(key, label, shared=""):
+    def add(key, label, short, shared=""):
+        # label: with hints, for matching the step's words. short: what Jev and the plan are
+        # shown, and it always says which object the thing is on.
         try:
             sets = _owner_settings(key)
         except ToolError:
@@ -8340,62 +8393,76 @@ def _settings_catalog(obj_name=""):
             traceback.print_exc()
             return
         if sets:
-            owners.append({"key": key, "label": label, "settings": sets, "shared": shared})
+            owners.append({"key": key, "label": label, "short": short, "settings": sets,
+                           "shared": shared})
     if not obj_name:
-        sc = bpy.context.scene
+        sc = _SETTINGS_SCENE[0] or bpy.context.scene
         add("|render", "the scene's render and output settings (resolution, frame rate, film, "
-                       "file format)")
+                       "file format)", "the scene's render and output settings")
         if sc.render.engine == 'CYCLES':
             add("|cycles", "the Cycles render engine's settings (samples, denoising, light "
-                           "bounces)")
+                           "bounces)", "the Cycles render engine")
         elif sc.render.engine.startswith('BLENDER_EEVEE'):
-            add("|eevee", "the EEVEE render engine's settings (samples, shadows, raytracing)")
-        add("|color", "the scene's colour management (view transform, look, exposure, gamma)")
-        add("|world", "the world's shader nodes (background colour and strength)")
+            add("|eevee", "the EEVEE render engine's settings (samples, shadows, raytracing)",
+                "the EEVEE render engine")
+        add("|color", "the scene's colour management (view transform, look, exposure, gamma)",
+            "the scene's colour management")
+        add("|world", "the world's shader nodes (background colour and strength)",
+            "the world background")
         return owners
     top = _find_object(obj_name)
     if top is None:
         return owners
     targets = [top] + [c for c in top.children_recursive if c.type == 'MESH'][:12]
-    mats = []
+    mats = {}
     for o in targets:
         of = "" if o is top else f" of its part '{o.name}'"
+        on = f" of '{o.name}'" + ("" if o is top else f" (a part of '{top.name}')")
         for m in o.modifiers:
             if m.type == 'NODES':
                 g = m.node_group.name if m.node_group else "none"
                 add(f"{o.name}|modifier:{m.name}",
                     f"the Geometry Nodes modifier '{m.name}'{of} (node group '{g}'): the "
-                    "inputs shown on the modifier")
+                    "inputs shown on the modifier",
+                    f"the geometry-nodes modifier '{m.name}'{on}")
                 if m.node_group is not None:
                     n = m.node_group.users
                     add(f"{o.name}|nodes:{m.name}",
                         f"INSIDE the geometry-nodes group '{g}' of modifier '{m.name}'{of}: "
                         "values on its nodes that aren't exposed as inputs",
+                        f"the inside of the node group '{g}' (geometry-nodes modifier "
+                        f"'{m.name}'{on})",
                         f"the node group '{g}' has {n} users; this changes it for all of them"
                         if n > 1 else "")
             else:
-                add(f"{o.name}|modifier:{m.name}",
-                    f"the {_type_words(m).replace(' Modifier', '')} modifier '{m.name}'{of}")
+                kind = _type_words(m).replace(' Modifier', '')
+                add(f"{o.name}|modifier:{m.name}", f"the {kind} modifier '{m.name}'{of}",
+                    f"the {kind} modifier '{m.name}'{on}")
         for c in o.constraints:
-            add(f"{o.name}|constraint:{c.name}", f"the {_type_words(c)} '{c.name}'{of}")
+            add(f"{o.name}|constraint:{c.name}", f"the {_type_words(c)} '{c.name}'{of}",
+                f"the {_type_words(c)} '{c.name}'{on}")
         if o.type == 'LIGHT':
             add(f"{o.name}|data", f"the light '{o.name}' itself ({o.data.type.lower()} light: "
-                                  "strength, colour, size, shadows)")
+                                  "strength, colour, size, shadows)",
+                f"the {o.data.type.lower()} light '{o.name}'")
         elif o.type == 'CAMERA':
             add(f"{o.name}|data", f"the camera '{o.name}' itself (lens, sensor, clipping, depth "
-                                  "of field)")
+                                  "of field)", f"the camera '{o.name}'")
         if o.rigid_body is not None:
             add(f"{o.name}|rigid_body", f"the rigid-body physics of '{o.name}' (mass, friction, "
-                                        "bounciness)")
+                                        "bounciness)", f"the rigid-body physics of '{o.name}'")
         add(f"{o.name}|object", f"the object '{o.name}' itself (visibility in viewport and "
-                                "renders, display, what rays see it)")
+                                "renders, display, what rays see it)",
+            f"the object '{o.name}' itself")
         if o.type == 'MESH':
-            mats += [sl.material for sl in o.material_slots if sl.material is not None]
-    for mat in list(dict.fromkeys(mats))[:8]:
+            for sl in o.material_slots:
+                if sl.material is not None:
+                    mats.setdefault(sl.material, on)
+    for mat, on in list(mats.items())[:8]:
         if mat.node_tree is not None:
             add(f"{top.name}|material:{mat.name}",
                 f"the shader nodes of the material '{mat.name}' (roughness, metallic, colours, "
-                "texture scales…)",
+                "texture scales…)", f"the material '{mat.name}'{on}",
                 f"the material '{mat.name}' is used in {mat.users} places; this changes it in "
                 "all of them" if mat.users > 1 else "")
     return owners
@@ -8530,6 +8597,16 @@ def _parse_setting_value(s, text):
         close.sort()
         if close and (len(close) == 1 or close[0][0] < close[1][0]):
             return close[0][1], close[0][2], notes
+        # 'wireframe' for 'Wire', 'ortho' for 'Orthographic': one option's name begins the
+        # word, or the word begins one option's name — and only one option does
+        if len(want) >= 4:
+            begins = [(ident, name) for ident, name in s["items"]
+                      for n in [re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()]
+                      if len(n) >= 4 and (want.startswith(n) or n.startswith(want))]
+            if len(begins) == 1:
+                return begins[0][0], begins[0][1], notes
+        if len(s["items"]) == 1:
+            raise ValueError(f"it has only one option here ({s['items'][0][1]})")
         raise ValueError(f"'{text}' isn't one of its options: " +
                          ", ".join(n for _, n in s["items"][:14]))
     if k in ("vector", "color"):
@@ -8648,6 +8725,9 @@ _SYN = {
     "resolution": "resolution", "fps": "fps", "rate": "fps", "framerate": "fps",
     "angle": "angle", "spread": "spot size",
     "exposure": "exposure", "contrast": "look", "look": "look", "glow": "emission strength",
+    # (0.19.2, after 'the render width' missed 'Resolution X' on a step never tried before)
+    "width": "x horizontal", "wide": "x horizontal", "height": "y vertical",
+    "tall": "y vertical height", "taller": "y vertical height", "high": "y vertical height",
 }
 
 
@@ -8736,29 +8816,138 @@ def _rank_settings(catalog, of_words, setting_words, k=SETTING_CANDIDATES):
     return ranked
 
 
+def _takes_words(s):
+    """What kind of value a setting takes, in a few words: Jev can't tell that 'wireframe' is
+    an option of 'Display As', or that 'warm white' can't be a temperature, unless it is told."""
+    k, sub = s["kind"], s.get("sub", "NONE")
+    if k in ("number", "integer"):
+        what = ("an angle" if sub == "ANGLE" else "a length" if sub == "DISTANCE" else
+                "a percentage" if sub == "PERCENTAGE" else
+                "a whole number" if k == "integer" else "a number")
+        lo, hi = s.get("soft") or (s.get("min", -1e38), s.get("max", 1e38))
+        if lo < hi and abs(lo) < 1e5 and abs(hi) < 1e5:
+            what += f", usually {_show_value(s, lo)} to {_show_value(s, hi)}"
+        return what
+    if k == "bool":
+        return "on or off"
+    if k == "enum":
+        names = [n for _, n in s.get("items", [])]
+        return "one of: " + ", ".join(names[:8]) + (f" and {len(names) - 8} more"
+                                                    if len(names) > 8 else "")
+    if k == "color":
+        return "a colour"
+    if k == "vector":
+        return f"{s.get('len', 3)} numbers"
+    if k in _ID_KINDS.values():
+        return ("an " if k[0] in "aeiou" else "a ") + k
+    return "text"
+
+
 def _setting_line(owner, s):
+    """One candidate, as Jev reads it: the setting's own name first (twelve lines that all
+    begin with the same owner are hard to tell apart), then what it is on — always down to
+    the object, so 'the material of Table' can be recognised in the material 'Oak' — then
+    what it does, what it takes and its value now."""
+    *under, leaf = s["name"].split(" > ")
+    where = ""
+    if under:
+        where = (f" (on the node {under[-1]})" if s["id"].startswith("node:") else
+                 f" (under {' > '.join(under)})")
     desc = s["desc"].rstrip(".")
-    return (f"{owner['label']} — '{s['name']}'" + (f": {desc}" if desc else "") +
-            f". Now {_show_value(s)}" + (" (not used by the node tree)" if s.get("used") is False
-                                         else ""))
+    return (f"'{leaf}'{where} of {owner.get('short') or owner['label']}" +
+            (f": {desc}" if desc else "") + f". Takes {_takes_words(s)}; now {_show_value(s)}" +
+            (" (the node tree doesn't use it)" if s.get("used") is False else ""))
 
 
-def _ask_which_setting(cfg, request, step, obj, of, setting, ranked, usage):
+def _value_words(value):
+    """'x2' -> '2 times what it is now': the value as the step means it, for Jev."""
+    t = str(value or "").strip()
+    low = t.lower().replace("×", "x")
+    m = re.fullmatch(rf"(?:x|\*)\s*({_NUM})|({_NUM})\s*x", low)
+    if m:
+        return f"{m.group(1) or m.group(2)} times what it is now"
+    m = re.fullmatch(rf"([-+])\s*({_NUM})\s*%", low)
+    if m:
+        return f"{m.group(2)}% {'more' if m.group(1) == '+' else 'less'} than it is now"
+    return t
+
+
+def _ask_which_setting(cfg, request, step, obj, of, setting, ranked, usage, value=""):
     """Jev chooses among the shortlisted settings (or 'none'). Returns (choice key, confidence,
-    the top choices, {key: (owner, setting)})."""
+    the top choices, {key: (owner, setting)}, {key: probability})."""
     keys = {f"s{i + 1}": (o, s) for i, (_, o, s) in enumerate(ranked)}
     crit = {k: _setting_line(o, s) for k, (o, s) in keys.items()}
-    crit["none"] = "None of these is the setting this step means."
-    ans = jev_ask(cfg, {"user_request": request, "this_step": step,
-                        "on": obj or "the scene (no object)"},
+    crit["none"] = "No setting listed here could do what this step asks."
+    state = {"user_request": request, "this_step": step, "on": obj or "the scene (no object)"}
+    if str(value or "").strip():
+        state["new_value"] = _value_words(value)
+    ans = jev_ask(cfg, state,
                   {"setting": {"type": "choice", "instructions":
-                               f"Which ONE setting does this step change? It calls it "
-                               f"'{setting}'" + (f" of '{of}'" if of else "") +
-                               ". Each choice says what the setting belongs to, its name in "
-                               "Blender, what it does and its value now. Choose 'none' if no "
-                               "choice is that setting.", "criteria": crit}}, usage)
-    choice, conf, top = _choice_result(ans.get("setting", {}))
-    return choice, conf, top, keys
+                               "Which ONE setting has to change to do what this step asks? The "
+                               f"step calls it '{setting}'" + (f" of '{of}'" if of else "") +
+                               ". Each choice gives a setting's name in Blender, what it is on, "
+                               "what it does, what kind of value it takes and its value now. "
+                               "The step may use everyday words where Blender has its own name, "
+                               "or describe the effect it wants instead of naming the setting: "
+                               "choose the setting that produces that effect and can take the "
+                               "new value. Choose 'none' only if no setting listed could do "
+                               "what the step asks.", "criteria": crit}}, usage)
+    a = ans.get("setting", {})
+    choice, conf, top = _choice_result(a)
+    probs = {k: float(v) for k, v in (a.get("probabilities") or {}).items()}
+    return choice, conf, top, keys, probs
+
+
+def _named_top(top, keys):
+    """Jev's leading answers with the settings' names in place of 's3'."""
+    return [(keys[k][1]["name"].split(" > ")[-1] if k in keys else "none of them", v)
+            for k, v in top]
+
+
+def _can_take(s, value, check_links=True):
+    """Can this setting take the step's value? True / False, or None when that can't be told
+    (no value given, or a link to an object that can't be looked up from here)."""
+    if not str(value or "").strip():
+        return None
+    if s["kind"] in _ID_KINDS.values() and not check_links:
+        return None
+    try:
+        _parse_setting_value(s, value)
+        return True
+    except ValueError:
+        return False
+
+
+# When Jev doesn't commit to a setting, V12 may still PROPOSE the real setting that leads its
+# answer, and wait for approval. It must hold this share of the answer, and this many times the
+# share of the next setting that could also take the value.
+SETTING_CLOSEST_SHARE = 0.25
+SETTING_CLOSEST_LEAD = 1.5
+
+
+def _settle_setting(cfg, choice, conf, probs, keys, value, check_links=True):
+    """What V12 does with Jev's answer -> (key or None, how, share).
+
+    'chosen'   Jev chose a setting, sure enough, and it can take the value.
+    'closest'  Jev didn't commit ('none' led, or it was too unsure, or the setting it chose
+               can't take this value), but ONE setting that can take the value clearly leads
+               the rest of its answer. First real run (0.19.1, 45 steps): Jev never chose a
+               wrong setting, but it refused nine steps it should have taken, and in every one
+               the leading real setting was the right one (or, for a colour, the leading one
+               that could hold a colour). So V12 proposes it — and it always waits for
+               approval, because Jev did not vouch for it.
+    'value'    Jev chose a setting, it can't take the value, and nothing else stands out.
+    'none'     no setting: the step is turned down."""
+    fits = {k: _can_take(s, value, check_links) for k, (_, s) in keys.items()}
+    committed = choice in keys and conf >= cfg["reject"]
+    if committed and fits[choice] is not False:
+        return choice, "chosen", conf
+    real = sorted(((float(probs.get(k, 0.0)), k) for k in keys if fits[k] is not False),
+                  key=lambda x: -x[0])
+    if real and real[0][0] >= SETTING_CLOSEST_SHARE and \
+            (len(real) == 1 or real[0][0] >= SETTING_CLOSEST_LEAD * real[1][0]):
+        return real[0][1], "closest", real[0][0]
+    return None, ("value" if committed else "none"), conf
 
 
 def _prepare_setting(cfg, request, step, args, usage, report):
@@ -8773,28 +8962,43 @@ def _prepare_setting(cfg, request, step, args, usage, report):
         if obj and _call_on_main(_find_object, obj) is None:
             return args, ["which setting is meant will be decided when it runs"]
         raise _NoFit(f"{where} has nothing with settings to change")
-    ranked = _rank_settings(catalog, args.get("of", ""), args.get("setting", ""))
+    words, value = args.get("setting", ""), args.get("value", "")
+    ranked = _rank_settings(catalog, args.get("of", ""), words)
     if not ranked:
-        raise _NoFit(f"nothing on {where} has a setting like '{args.get('setting', '')}'")
+        raise _NoFit(f"nothing on {where} has a setting like '{words}'")
     report("Jev: which setting is meant…")
-    choice, conf, top, keys = _ask_which_setting(cfg, request, step, obj, args.get("of", ""),
-                                                 args.get("setting", ""), ranked, usage)
-    if choice not in keys or conf < cfg["reject"]:
+    choice, conf, top, keys, probs = _ask_which_setting(
+        cfg, request, step, obj, args.get("of", ""), words, ranked, usage, value)
+    # (on the main thread: a value that names an object is looked up in Blender's data)
+    pick, how, share = _call_on_main(_settle_setting, cfg, choice, conf, probs, keys, value)
+    if pick is None:
+        if how == "value":
+            s = keys[choice][1]
+            try:
+                _parse_setting_value(s, value)
+                why = "it can't take that value"
+            except ValueError as e:
+                why = str(e)
+            raise StepBlocked(f"'{s['name']}' can't take that value: {why}", step_args=args)
         near = "; ".join(f"{s['name']}" for _, _, s in ranked[:4])
-        raise StepBlocked(f"Couldn't tell which setting '{args.get('setting', '')}' is on "
-                          f"{where} (closest: {near}). Name it as Blender does.", step_args=args)
-    owner, s = keys[choice]
+        raise StepBlocked(f"Couldn't tell which setting '{words}' is on {where} (closest: "
+                          f"{near}). Name it as Blender does.", step_args=args)
+    owner, s = keys[pick]
     try:
-        _, shown, vnotes = _parse_setting_value(s, args.get("value", ""))
+        _, shown, vnotes = _parse_setting_value(s, value)
     except ValueError as e:
         raise StepBlocked(f"'{s['name']}' can't take that value: {e}", step_args=args)
     args = dict(args, owner=owner["key"], path=s["id"])
-    notes = [f"'{args.get('setting', '')}' = {owner['label'].split(' (')[0]} > {s['name']}: "
-             f"{_show_value(s)} → {shown} (Jev {conf:.0%})"] + vnotes
+    notes = [f"'{words}' = {owner.get('short') or owner['label'].split(' (')[0]} > "
+             f"{s['name']}: {_show_value(s)} → {shown} (Jev {share:.0%})"] + vnotes
     if owner.get("shared"):
         notes.append(owner["shared"])
-    if conf < cfg["auto"]:
-        notes.append(f"Jev unsure which setting is meant ({_fmt_top(top)})")
+    if how == "closest":
+        notes.append("Jev is unsure this is the setting meant "
+                     f"({_fmt_top(_named_top(top, keys))}): it is the closest one that can take "
+                     "this value, so check it before approving")
+    elif conf < cfg["auto"]:
+        notes.append(f"Jev unsure which setting is meant ({_fmt_top(_named_top(top, keys))})")
     if any("beyond Blender's usual range" in n for n in vnotes):
         notes.append("V12 is unsure that value is meant: check it")
     return args, notes
@@ -8914,7 +9118,9 @@ def _pick_stack_item(cfg, request, step, obj, words, usage, report):
                           + ", ".join(o["label"].split(" (")[0] for o in owners[:6]) + ")")
     notes = [f"'{words}' = {keys[choice]['label'].split(' (')[0]} (Jev {conf:.0%})"]
     if conf < cfg["auto"]:
-        notes.append(f"Jev unsure which modifier is meant ({_fmt_top(top)})")
+        named = [(keys[k]["label"].split(" (")[0] if k in keys else "none of them", v)
+                 for k, v in top]
+        notes.append(f"Jev unsure which modifier is meant ({_fmt_top(named)})")
     return keys[choice]["key"], notes
 
 
@@ -13348,8 +13554,9 @@ class V12_OT_route_benchmark(bpy.types.Operator):
 # -----------------------------------------------------------------------------
 # The settings layer decides in two stages, and they fail differently: V12's own word matching
 # shortlists 12 settings (if the right one isn't among them, Jev can't choose it), then Jev
-# chooses. This measures both, on throwaway things built for the purpose plus the scene's
-# render and colour settings, which are only READ. Nothing is changed anywhere.
+# chooses, and V12 settles what to do with the answer (use it, propose the closest setting and
+# wait for approval, or turn the step down). This measures all three, on throwaway things in a
+# throwaway scene. Nothing of the user's is read or changed.
 SETTING_BENCH_TEXT = "V12 Settings Benchmark"
 # (the thing, 'of' words, setting words, value, the step, the settings that are right).
 # A right answer: (owner kind:name, setting id); 'input:Name' = a geometry-nodes input.
@@ -13460,6 +13667,47 @@ SETTING_CASES = [
     ("table", "bevel modifier", "tyre pressure", "2", "Set the tyre pressure of the bevel of "
      "{table} to 2 bar", None),
 ]
+# Added in 0.19.2, after the first real run, and reported apart from the steps above: none of
+# these was used to adjust V12's word lists, the question or the rule for proposing the
+# closest setting. Thirteen with a right answer, in words Blender doesn't use; five that name a
+# real thing and ask for something it doesn't have (where proposing "the closest" would be
+# wrong).
+SETTING_CASES_NEW = [
+    ("table", "array modifier", "merge copies", "on",
+     "Merge the touching copies of the array of {table}",
+     [("modifier:Array", "use_merge_vertices")]),
+    ("table", "solidify modifier", "direction", "1",
+     "Make the solidify of {table} grow outwards only", [("modifier:Solidify", "offset")]),
+    ("table", "material", "transparency", "0.5", "Make the material of {table} half see-through",
+     [("material:Bench Oak", "node:Principled BSDF|in:Alpha"),
+      ("material:Bench Oak", "node:Principled BSDF|in:Transmission Weight")]),
+    ("key", "light", "shadows", "off", "Stop {key} from casting shadows",
+     [("data", "use_shadow")]),
+    ("spot", "spot light", "brightness", "x0.5", "Dim {spot} to half", [("data", "energy")]),
+    ("cam", "camera", "sensor width", "36 mm", "Set the sensor width of {cam} to 36 mm",
+     [("data", "sensor_width")]),
+    ("cam", "camera", "focus distance", "3 m", "Focus {cam} at 3 m",
+     [("data", "dof.focus_distance")]),
+    ("flag", "cloth", "simulation accuracy", "10",
+     "Make the cloth simulation of {flag} more accurate", [("modifier:Cloth", "settings.quality")]),
+    ("vase", "object", "selectable", "on", "Make {vase} unselectable",
+     [("object", "hide_select")]),
+    ("vase", "object", "shadow", "off", "Stop {vase} from casting shadows in renders",
+     [("object", "visible_shadow")]),
+    ("", "render settings", "width", "1920", "Set the render width to 1920 pixels",
+     [("render", "resolution_x")]),
+    ("", "render settings", "render engine", "cycles", "Switch the render engine to Cycles",
+     [("render", "engine")]),
+    ("", "colour management", "view transform", "filmic", "Use the Filmic view transform",
+     [("color", "view_transform")]),
+    ("key", "light", "focal length", "50 mm", "Set the focal length of {key} to 50 mm", None),
+    ("cam", "camera", "roughness", "0.3", "Set the roughness of {cam} to 0.3", None),
+    ("flag", "cloth", "waterproofing", "on", "Make the cloth of {flag} waterproof", None),
+    ("vase", "track to constraint", "wattage", "60",
+     "Set the wattage of the Track To constraint of {vase} to 60 W", None),
+    ("", "render settings", "number of wheels", "6",
+     "Set the number of wheels in the render settings to 6", None),
+]
 
 
 def _setbench_prepare():
@@ -13537,9 +13785,13 @@ def _setbench_prepare():
             traceback.print_exc()
             inputs = {}
         names = {k: o.name for k, o in obj.items()}
+        _SETTINGS_SCENE[0] = sc  # render and colour settings: the throwaway scene's, so the
+        #                          benchmark is the same in every file and reads nothing of yours
         for k in list(names) + [""]:
             out["catalogs"][names.get(k, "")] = _settings_catalog(names.get(k, ""))
-        for key, of, setting, value, step, want in SETTING_CASES:
+        first = len(SETTING_CASES)
+        for i, (key, of, setting, value, step, want) in enumerate(SETTING_CASES +
+                                                                  SETTING_CASES_NEW):
             oname = names.get(key, "")
             have = {(o["key"], s["id"]) for o in out["catalogs"][oname] for s in o["settings"]}
             expected = []
@@ -13551,10 +13803,11 @@ def _setbench_prepare():
                     expected.append(list(pair))
             case = {"object": oname, "of": of, "setting": setting,
                     "value": value.format(**names), "step": step.format(**names),
-                    "expected": expected, "none": want is None}
+                    "expected": expected, "none": want is None, "new": i >= first}
             # a setting this Blender version names differently: don't count the step
             (out["cases"] if expected or want is None else out["skipped"]).append(case)
     finally:
+        _SETTINGS_SCENE[0] = None
         for k in kinds:
             coll = getattr(bpy.data, k)
             for block in set(coll) - before[k]:
@@ -13567,118 +13820,168 @@ def _setbench_prepare():
 
 
 def run_setting_benchmark(cfg, prep, report):
-    """Background: for every step, shortlist by words, let Jev choose, and score both stages."""
+    """Background: for every step, shortlist by words, let Jev choose, settle it the way
+    planning does, and score each stage."""
     usage = {"jev_calls": 0, "jev_tokens": 0}
     rows, errors = [], 0
+    auto_at = cfg.get("auto", 0.9)
     for i, c in enumerate(prep["cases"]):
         report(f"Settings benchmark: step {i + 1}/{len(prep['cases'])}…")
         ranked = _rank_settings(prep["catalogs"][c["object"]], c["of"], c["setting"])
         ids = [[o["key"], s["id"]] for _, o, s in ranked]
         rank = next((k + 1 for k, x in enumerate(ids) if x in c["expected"]), 0)
 
-        def label(pair):
-            o, s = next((o, s) for _, o, s in ranked if [o["key"], s["id"]] == pair)
+        def label(o, s):
             return f"{o['label'].split(' (')[0].split(': ')[0]} > {s['name']}"
         row = {"step": c["step"], "words": f"{c['setting']}" + (f" of {c['of']}" if c["of"] else ""),
+               "value": c["value"], "new": bool(c.get("new")),
                "expected": [e[1] for e in c["expected"]] or ["none"],
                "shortlisted": bool(rank) or c["none"], "rank": rank, "candidates": len(ranked)}
+        got, how, conf = None, "none", 1.0
         if not ranked:
-            row.update(chosen="none", conf=1.0, top=[])
-            got = None
+            row.update(chosen="none", jev="none", how="none", conf=1.0, top=[])
         else:
             try:
-                choice, conf, top, keys = _ask_which_setting(
-                    cfg, c["step"], c["step"], c["object"], c["of"], c["setting"], ranked, usage)
+                choice, conf, top, keys, probs = _ask_which_setting(
+                    cfg, c["step"], c["step"], c["object"], c["of"], c["setting"], ranked,
+                    usage, c["value"])
             except ServiceError as e:
                 errors += 1
-                row.update(chosen="error", conf=0.0, top=[], right=False, auto=False,
-                           note=str(e)[:160])
+                row.update(chosen="error", jev="error", how="error", conf=0.0, top=[],
+                           right=False, auto=False, note=str(e)[:160])
                 rows.append(row)
                 if errors > 4:
                     raise ServiceError(f"Benchmark stopped after repeated Jev errors: {e}")
                 continue
-            got = [keys[choice][0]["key"], keys[choice][1]["id"]] if choice in keys else None
-            if got is not None and conf < cfg["reject"]:
-                got = None  # too unsure: in real use the step is blocked, like 'none'
-            row.update(chosen=label(got) if got else "none", conf=round(conf, 3),
-                       top=[[label([keys[k][0]["key"], keys[k][1]["id"]]) if k in keys else k,
-                             round(p, 2)] for k, p in top])
-            if got is not None and keys[choice][1]["kind"] not in _ID_KINDS.values():
-                # (a link to an object can't be checked here: the test objects are gone)
+            # (a link to an object can't be checked here: the test objects are gone)
+            pick, how, share = _settle_setting(cfg, choice, conf, probs, keys, c["value"],
+                                               check_links=False)
+            if pick is not None:
+                got = [keys[pick][0]["key"], keys[pick][1]["id"]]
+            row.update(chosen=label(*keys[pick]) if pick else "none",
+                       jev=label(*keys[choice]) if choice in keys else "none",
+                       how=how, conf=round(conf, 3), share=round(share, 3),
+                       top=[[label(*keys[k]) if k in keys else k, round(p, 2)] for k, p in top],
+                       cands=[[label(o, s), s["kind"], round(probs.get(k, 0.0), 3),
+                               _can_take(s, c["value"], False)] for k, (o, s) in keys.items()],
+                       p_none=round(probs.get("none", 0.0), 3))
+            if how == "value":
+                row["jev_right"] = [keys[choice][0]["key"], keys[choice][1]["id"]] in c["expected"]
                 try:
                     _parse_setting_value(keys[choice][1], c["value"])
-                    row["value_ok"] = True
                 except ValueError as e:
-                    row["value_ok"] = False
-                    row["value_note"] = str(e)[:120]
+                    row["value_note"] = str(e)[:160]
         row["right"] = (got is None) if c["none"] else (got in c["expected"])
-        row["auto"] = bool(got is not None and row["conf"] >= cfg.get("auto", 0.9))
+        row["auto"] = bool(how == "chosen" and conf >= auto_at)
         rows.append(row)
     return {"rows": rows, "usage": usage, "skipped": [c["step"] for c in prep["skipped"]],
-            "auto_threshold": cfg.get("auto", 0.9),
+            "auto_threshold": auto_at, "closest_share": SETTING_CLOSEST_SHARE,
+            "closest_lead": SETTING_CLOSEST_LEAD,
             "version": ".".join(str(x) for x in bl_info["version"])}
+
+
+SETTING_FIRST_RUN = "0.19.1, 16 Nov 2026: 36 of its 45 steps right, 18 without asking, none wrong"
 
 
 def _setting_report(result):
     rows = [r for r in result["rows"] if r["chosen"] != "error"]
-    right = sum(1 for r in rows if r["right"])
-    listed = sum(1 for r in rows if r["shortlisted"])
+    right = [r for r in rows if r["right"]]
+    have = [r for r in rows if r["expected"] != ["none"]]   # steps that have a right setting
+    nones = [r for r in rows if r["expected"] == ["none"]]
+    listed = sum(1 for r in have if r["shortlisted"])
+    first = sum(1 for r in have if r["rank"] == 1)
     auto = [r for r in rows if r["auto"]]
     auto_bad = [r for r in auto if not r["right"]]
+    closest = [r for r in rows if r.get("how") == "closest"]
+    closest_bad = [r for r in closest if not r["right"]]
+    chosen_ok = [r for r in right if r.get("how") == "chosen"]
     u = result["usage"]
-    first = sum(1 for r in rows if r["rank"] == 1)
+
+    def part(new):
+        rs = [r for r in rows if bool(r.get("new")) == new]
+        return sum(1 for r in rs if r["right"]), len(rs)
+    old_r, old_n = part(False)
+    new_r, new_n = part(True)
     lines = ["V12 SETTINGS BENCHMARK — does V12 find the setting a step means?",
-             f"V12 {result.get('version', '?')}; {len(rows)} steps on throwaway objects and the "
-             "scene's render and colour settings. Nothing was changed.", "",
-             f"Right setting: {right} of {len(rows)} ({right / max(1, len(rows)):.0%})",
-             f"  Stage 1, V12's word matching: the right setting was among the "
-             f"{SETTING_CANDIDATES} shown to Jev in {listed} of {len(rows)} steps "
-             f"(first on the list in {first})",
-             f"  Stage 2, Jev's choice: right in {right} of those {listed}",
-             f"Would have run without asking (confidence ≥ "
-             f"{result.get('auto_threshold', 0.9):.0%}): {len(auto)}, of which wrong: "
-             f"{len(auto_bad)}",
-             f"Jev: {u['jev_calls']} calls, {u['jev_tokens']:,} tokens, "
-             f"≈${u.get('jev_cost', 0.0):.4f}"]
+             f"V12 {result.get('version', '?')}; {len(rows)} steps on throwaway objects in a "
+             "throwaway scene. Nothing of yours was read or changed.", "",
+             f"Right: {len(right)} of {len(rows)} ({len(right) / max(1, len(rows)):.0%})",
+             f"  the steps of the first run: {old_r} of {old_n}   (first run: "
+             f"{SETTING_FIRST_RUN})"]
+    if new_n:
+        lines.append(f"  steps added since, never run before: {new_r} of {new_n}")
+    lines += ["How the right ones were reached:",
+              f"  Jev chose the setting: {len(chosen_ok)} "
+              f"({sum(1 for r in chosen_ok if r['auto'])} would have run without asking)",
+              f"  V12 proposed the closest setting that can take the value (it waits for "
+              f"approval): {len(closest) - len(closest_bad)}",
+              f"  rightly turned down, there is no such setting: "
+              f"{sum(1 for r in nones if r['right'])} of {len(nones)}",
+              f"Stage 1, V12's word matching: the right setting was among the "
+              f"{SETTING_CANDIDATES} shown to Jev in {listed} of the {len(have)} steps that "
+              f"have one (first on the list in {first})",
+              f"Would have run without asking (confidence ≥ "
+              f"{result.get('auto_threshold', 0.9):.0%}): {len(auto)}, of which wrong: "
+              f"{len(auto_bad)}",
+              f"Proposed as the closest, waiting for approval: {len(closest)}, of which wrong: "
+              f"{len(closest_bad)}",
+              f"Jev: {u['jev_calls']} calls, {u['jev_tokens']:,} tokens, "
+              f"≈${u.get('jev_cost', 0.0):.4f}"]
     wrong = [r for r in rows if not r["right"]]
     if wrong:
         lines += ["", "Not right:"]
         for r in wrong:
-            why = ("there is no such setting: the right answer was 'none'"
-                   if r["expected"] == ["none"] else
-                   "the right setting was NOT on the list Jev saw (V12's word matching)"
-                   if not r["shortlisted"] else
-                   f"it was on the list (place {r['rank']}) and Jev chose otherwise")
-            lines.append(f"  \"{r['step']}\" [{r['words']}]: expected "
-                         f"{' or '.join(r['expected'])}, got {r['chosen']} ({r['conf']:.0%}); "
-                         f"{why}" + ("  — WOULD HAVE RUN WITHOUT ASKING" if r["auto"] else ""))
+            how = r.get("how", "")
+            got = (f"proposed {r['chosen']} ({r.get('share', 0):.0%}; it would wait for "
+                   "approval)" if how == "closest" else
+                   f"chose {r['chosen']} ({r['conf']:.0%})" if how == "chosen" else
+                   "turned the step down")
+            if r["expected"] == ["none"]:
+                why = f"there is no such setting, and V12 {got}"
+            elif not r["shortlisted"]:
+                why = (f"the right setting ({' or '.join(r['expected'])}) was NOT on the list "
+                       f"Jev saw (V12's word matching); V12 {got}")
+            elif how == "value":
+                why = ("Jev chose " + ("the right setting" if r.get("jev_right") else r["jev"])
+                       + f", but the value '{r.get('value', '')}' wasn't understood: "
+                       f"{r.get('value_note', '')}")
+            else:
+                why = (f"expected {' or '.join(r['expected'])} (place {r['rank']} on the "
+                       f"list); V12 {got}")
+            lines.append(f"  \"{r['step']}\" [{r['words']}]: {why}"
+                         + ("  — WOULD HAVE RUN WITHOUT ASKING" if r["auto"] else ""))
             if r.get("top"):
                 lines.append("      Jev: " + ", ".join(f"{n} {p:.0%}" for n, p in r["top"]))
     else:
         lines += ["", "Every step found its setting."]
-    bad_values = [r for r in rows if r.get("value_ok") is False and r["right"]]
-    if bad_values:
-        lines += ["", "Right setting, but the value wasn't understood:"]
-        lines += [f"  \"{r['step']}\": {r.get('value_note', '')}" for r in bad_values]
+    if closest:
+        lines += ["", "Proposed as the closest (Jev didn't commit; each waits for approval):"]
+        lines += [f"  {'right' if r['right'] else 'WRONG'}: \"{r['step']}\" → {r['chosen']} "
+                  f"({r.get('share', 0):.0%}; 'none' {r.get('p_none', 0):.0%})" for r in closest]
+    asks = [r for r in chosen_ok if not r["auto"]]
+    if asks:
+        lines += ["", f"Right, but would ask first ({len(asks)}): "
+                  + "; ".join(f"\"{r['step']}\" {r['conf']:.0%}" for r in asks)]
     if result.get("skipped"):
         lines += ["", f"Not asked ({len(result['skipped'])}): this Blender version names the "
                       "setting differently: " + "; ".join(result["skipped"])]
     errs = [r for r in result["rows"] if r["chosen"] == "error"]
     if errs:
         lines += ["", f"{len(errs)} steps could not be asked (Jev errors)."]
-    return "\n".join(lines), {"right": right, "of": len(rows), "shortlisted": listed,
-                              "auto": len(auto), "auto_wrong": len(auto_bad)}
+    return "\n".join(lines), {"right": len(right), "of": len(rows), "shortlisted": listed,
+                              "auto": len(auto), "auto_wrong": len(auto_bad),
+                              "closest": len(closest), "closest_wrong": len(closest_bad)}
 
 
 class V12_OT_setting_benchmark(bpy.types.Operator):
     bl_idname = "v12.setting_benchmark"
     bl_label = "Run settings benchmark"
-    bl_description = ("Measure whether V12 finds the setting a step means: 45 steps on "
-                      "throwaway objects (modifiers, geometry-nodes inputs, a material, lights, "
-                      "a camera, cloth, a constraint) and your scene's render and colour "
-                      "settings, which are only read. About 45 Jev calls (well under a cent). "
-                      "Nothing is changed; the report goes to the Text Editor ('V12 Settings "
-                      "Benchmark')")
+    bl_description = ("Measure whether V12 finds the setting a step means: 63 steps on "
+                      "throwaway objects in a throwaway scene (modifiers, geometry-nodes inputs, "
+                      "a material, lights, a camera, cloth, a constraint, render and colour "
+                      "settings), seven of which ask for a setting that doesn't exist. About 62 "
+                      "Jev calls (well under a cent). Nothing of yours is read or changed; the "
+                      "report goes to the Text Editor ('V12 Settings Benchmark')")
 
     @classmethod
     def poll(cls, context):
@@ -13703,10 +14006,12 @@ class V12_OT_setting_benchmark(bpy.types.Operator):
                     json.dump(result, f, indent=1)
             except OSError:
                 pass
-            st.status = (f"Settings benchmark: {summ['right']}/{summ['of']} steps found their "
-                         f"setting; {summ['auto_wrong']} wrong ones would have run without "
-                         f"asking. Full report: Text Editor › '{SETTING_BENCH_TEXT}'; "
-                         "setting_benchmark.json is in the views folder.")
+            st.status = (f"Settings benchmark: {summ['right']}/{summ['of']} steps right; "
+                         f"{summ['auto_wrong']} wrong ones would have run without asking; "
+                         f"{summ['closest_wrong']} of {summ['closest']} proposals of the "
+                         f"closest setting were wrong. Full report: Text Editor › "
+                         f"'{SETTING_BENCH_TEXT}'; setting_benchmark.json is in the views "
+                         "folder.")
             log("BENCHMARK " + st.status)
         _start_job(run_setting_benchmark, (cfg, prep), done,
                    on_error=lambda m: f"Settings benchmark failed: {m}")
