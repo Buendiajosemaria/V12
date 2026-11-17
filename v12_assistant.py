@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 19, 2),
+    "version": (0, 19, 3),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -8357,6 +8357,35 @@ def _owner_target(key):
     raise ToolError(f"'{o.name}' has no {kind.replace('_', ' ')} settings")
 
 
+def _mark_switched_off(sets):
+    """Mark the settings that do nothing while the switch that turns them on is off:
+    s['off_by'] = that switch's name. Blender names those switches 'use_…' after what they
+    turn on: 'use_constant_offset' for 'constant_offset_displace', 'use_dof' for everything
+    in 'dof.'. (Found in the second real Settings run: Jev doubled the array's Constant Offset,
+    which is off on a new Array modifier, so nothing would have moved.) Only settings that
+    take a value are marked: among on/off settings the names mislead too often."""
+    groups = {}
+    for s in sets:
+        if s["id"].startswith(("input:", "node:")):
+            continue
+        st, _, leaf = s["id"].rpartition(".")
+        groups.setdefault(st, []).append((leaf, s))
+    for st, items in groups.items():
+        whole = st.rpartition(".")[2]
+        switches = [(leaf[4:], s) for leaf, s in items
+                    if s["kind"] == "bool" and leaf.startswith("use_")]
+        for leaf, s in items:
+            if s["kind"] == "bool":
+                continue
+            for p, sw in switches:
+                if (len(p) >= 4 and set(p.split("_")) <= set(leaf.split("_"))) or \
+                        (whole and p == whole):
+                    if not sw["raw"]:
+                        s["off_by"] = sw["name"]
+                    break
+    return sets
+
+
 def _owner_settings(key):
     how, target = _owner_target(key)
     _, kind, _ = _owner_parts(key)
@@ -8367,8 +8396,8 @@ def _owner_settings(key):
     if kind == "object":
         return _rna_settings(target, [], only=_OBJECT_PROPS, max_depth=0)
     if kind == "render":
-        return _rna_settings(target, [], max_depth=1)
-    return _rna_settings(target, [])
+        return _mark_switched_off(_rna_settings(target, [], max_depth=1))
+    return _mark_switched_off(_rna_settings(target, []))
 
 
 def _type_words(rna_struct):
@@ -8479,6 +8508,8 @@ def _show_value(s, raw=None):
             return f"{math.degrees(v):.4g}°"
         if sub == "DISTANCE":
             return f"{v:.4g} m"
+        if sub == "DISTANCE_CAMERA":
+            return f"{v:.4g} mm"
         if sub == "PERCENTAGE":
             return f"{v:.4g}%"
         return f"{v:.4g}" if k == "number" else str(int(v))
@@ -8508,21 +8539,31 @@ _LENGTHS = {"mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0, "in": 0.0254, "inch
             "inches": 0.0254, "ft": 0.3048, "feet": 0.3048}
 
 
+def _relative_factor(text):
+    """'x2', '2x', 'double', 'half', '+20%', '-5%' -> the factor to multiply by; else None."""
+    t = str(text).strip().lower().replace("×", "x")
+    word = {"double": 2.0, "twice": 2.0, "triple": 3.0, "half": 0.5, "halve": 0.5,
+            "quarter": 0.25}.get(t)
+    if word is not None:
+        return word
+    m = re.fullmatch(rf"(?:x|\*)\s*({_NUM})|({_NUM})\s*x", t)
+    if m:
+        return float(m.group(1) or m.group(2))
+    m = re.fullmatch(rf"([-+])\s*({_NUM})\s*%", t)
+    if m:
+        return 1 + (1 if m.group(1) == "+" else -1) * float(m.group(2)) / 100
+    return None
+
+
 def _parse_number(s, text, cur):
     """'0.05', '5 cm', '45 deg', '50%', 'x2', '+10%', 'double', 'half' -> a number in Blender's
     own unit for this setting. Raises ValueError with a readable reason."""
     t = text.strip().lower().replace("×", "x")
     t = re.sub(r"^f\s*/?\s*(?=[\d.])", "", t)  # an f-stop: 'f/2.8'
     sub = s.get("sub", "NONE")
-    word = {"double": 2.0, "twice": 2.0, "triple": 3.0, "half": 0.5, "halve": 0.5,
-            "quarter": 0.25}.get(t)
-    m = re.fullmatch(rf"(?:x|\*)\s*({_NUM})|({_NUM})\s*x", t)
-    if word is not None or m:
-        f = word if word is not None else float(m.group(1) or m.group(2))
+    f = _relative_factor(t)
+    if f is not None:
         return cur * f
-    m = re.fullmatch(rf"([-+])\s*({_NUM})\s*%", t)
-    if m:
-        return cur * (1 + (1 if m.group(1) == "+" else -1) * float(m.group(2)) / 100)
     m = re.fullmatch(rf"({_NUM})\s*([a-z°%]*)\.?", t)
     if not m:
         raise ValueError(f"'{text}' isn't a number")
@@ -8534,9 +8575,14 @@ def _parse_number(s, text, cur):
     if unit == "%":
         return v if sub == "PERCENTAGE" else v / 100.0
     if unit in _LENGTHS:
-        return v * _LENGTHS[unit]
+        # a camera's focal length and sensor size are kept in millimetres, not metres
+        return v * (_LENGTHS[unit] * (1000.0 if sub == "DISTANCE_CAMERA" else 1.0))
+    if unit in ("s", "sec", "secs", "second", "seconds") and sub == "TIME":
+        # a setting kept in frames: '2 seconds' is 2 x the frame rate, not frame 2
+        r = (_SETTINGS_SCENE[0] or bpy.context.scene).render
+        return v * r.fps / (r.fps_base or 1.0)
     if unit and unit not in ("w", "watt", "watts", "px", "pixels", "frames", "fps", "samples",
-                             "kg", "s", "sec", "seconds", "k"):
+                             "kg", "s", "sec", "secs", "second", "seconds", "k"):
         raise ValueError(f"'{text}': don't know the unit '{unit}'")
     if sub in ("ANGLE", "EULER"):
         return math.radians(v)  # people say angles in degrees
@@ -8628,6 +8674,10 @@ def _parse_setting_value(s, text):
             if n == 4:
                 vals.append(float(s["raw"][3]) if len(s["raw"]) > 3 else 1.0)
         else:
+            f = _relative_factor(text)
+            if f is not None:   # 'twice as far apart': (1, 0, 0) -> (2, 0, 0), not (2, 2, 2)
+                return ([float(x) * f for x in s["raw"]],
+                        _show_value(s, [float(x) * f for x in s["raw"]]), notes)
             vals = [float(x) for x in re.findall(_NUM, text)]
             if len(vals) == 1:
                 vals = vals * n
@@ -8635,6 +8685,10 @@ def _parse_setting_value(s, text):
                 raise ValueError(f"'{text}' isn't {n} numbers")
             if s.get("sub") in ("EULER", "ANGLE"):
                 vals = [math.radians(x) for x in vals]
+            else:
+                um = re.search(r"\b(mm|cm|km|m|inches|inch|in|feet|ft)\b", low)
+                if um:
+                    vals = [x * _LENGTHS[um.group(1)] for x in vals]
         return vals, _show_value(s, vals), notes
     if k in _ID_KINDS.values():
         if low in ("none", "nothing", "empty", "clear", "''", '""'):
@@ -8822,6 +8876,7 @@ def _takes_words(s):
     k, sub = s["kind"], s.get("sub", "NONE")
     if k in ("number", "integer"):
         what = ("an angle" if sub == "ANGLE" else "a length" if sub == "DISTANCE" else
+                "a length in millimetres" if sub == "DISTANCE_CAMERA" else
                 "a percentage" if sub == "PERCENTAGE" else
                 "a whole number" if k == "integer" else "a number")
         lo, hi = s.get("soft") or (s.get("min", -1e38), s.get("max", 1e38))
@@ -8856,7 +8911,8 @@ def _setting_line(owner, s):
     desc = s["desc"].rstrip(".")
     return (f"'{leaf}'{where} of {owner.get('short') or owner['label']}" +
             (f": {desc}" if desc else "") + f". Takes {_takes_words(s)}; now {_show_value(s)}" +
-            (" (the node tree doesn't use it)" if s.get("used") is False else ""))
+            (" (the node tree doesn't use it)" if s.get("used") is False else "") +
+            (f" (does nothing now: '{s['off_by']}' is off)" if s.get("off_by") else ""))
 
 
 def _value_words(value):
@@ -8904,18 +8960,21 @@ def _named_top(top, keys):
             for k, v in top]
 
 
-def _can_take(s, value, check_links=True):
+def _can_take(s, value, check_links=True, strict=False):
     """Can this setting take the step's value? True / False, or None when that can't be told
-    (no value given, or a link to an object that can't be looked up from here)."""
+    (no value given, or a link to an object that can't be looked up from here).
+    strict: a number Blender would have to cut down to its limits doesn't fit (60 for a 0-1
+    Influence). A setting Jev chose may still be limited that way; one V12 only proposes may
+    not, because the value is then the best evidence it is the wrong setting."""
     if not str(value or "").strip():
         return None
     if s["kind"] in _ID_KINDS.values() and not check_links:
         return None
     try:
-        _parse_setting_value(s, value)
-        return True
+        _, _, notes = _parse_setting_value(s, value)
     except ValueError:
         return False
+    return not (strict and "limited to what Blender allows" in notes)
 
 
 # When Jev doesn't commit to a setting, V12 may still PROPOSE the real setting that leads its
@@ -8938,10 +8997,13 @@ def _settle_setting(cfg, choice, conf, probs, keys, value, check_links=True):
                approval, because Jev did not vouch for it.
     'value'    Jev chose a setting, it can't take the value, and nothing else stands out.
     'none'     no setting: the step is turned down."""
-    fits = {k: _can_take(s, value, check_links) for k, (_, s) in keys.items()}
     committed = choice in keys and conf >= cfg["reject"]
-    if committed and fits[choice] is not False:
+    if committed and _can_take(keys[choice][1], value, check_links) is not False:
         return choice, "chosen", conf
+    # (second real run, 0.19.2: of the steps that ask for a setting that doesn't exist, the
+    # nearest to being proposed was "the wattage of the Track To constraint" -> Influence, 19%
+    # against the 25% line; 60 only fits a 0-1 Influence by being cut down to 1)
+    fits = {k: _can_take(s, value, check_links, strict=True) for k, (_, s) in keys.items()}
     real = sorted(((float(probs.get(k, 0.0)), k) for k in keys if fits[k] is not False),
                   key=lambda x: -x[0])
     if real and real[0][0] >= SETTING_CLOSEST_SHARE and \
@@ -8993,6 +9055,9 @@ def _prepare_setting(cfg, request, step, args, usage, report):
              f"{s['name']}: {_show_value(s)} → {shown} (Jev {share:.0%})"] + vnotes
     if owner.get("shared"):
         notes.append(owner["shared"])
+    if s.get("off_by"):
+        notes.append(f"'{s['name']}' does nothing while '{s['off_by']}' is off, so you won't "
+                     "see a change until that is on: this step waits for your approval")
     if how == "closest":
         notes.append("Jev is unsure this is the setting meant "
                      f"({_fmt_top(_named_top(top, keys))}): it is the closest one that can take "
@@ -9075,8 +9140,14 @@ def t_change_setting(a, st):
         if safe != value:
             value, shown = safe, _show_value(s, safe)
     _apply_setting(key, sid, value)
+    if s.get("off_by"):
+        notes.append(f"it does nothing while '{s['off_by']}' is off")
     obj_name, kind, name = _owner_parts(key)
     what = _KIND_WORDS.get(kind, kind) + (f" '{name}'" if name else "")
+    if kind == "data":
+        held = _find_object(obj_name)
+        if held is not None and held.type in ('LIGHT', 'CAMERA'):
+            what = f"the {held.type.lower()}"
     return (f"'{s['name']}' of {what}" + (f" on '{obj_name}'" if obj_name else "")
             + f": {was} → {shown}" + (f" ({'; '.join(notes)})" if notes else "")), obj
 
@@ -13583,8 +13654,9 @@ SETTING_CASES = [
      [("modifier:Array", "count")]),
     ("table", "array modifier", "spacing between copies", "x2",
      "Space the copies of the array of {table} twice as far apart",
-     [("modifier:Array", "relative_offset_displace"),
-      ("modifier:Array", "constant_offset_displace")]),
+     # (0.19.3: Constant Offset was also counted right until here; it is off on a new Array,
+     # so changing it moves nothing — the answer key was wrong)
+     [("modifier:Array", "relative_offset_displace")]),
     ("table", "solidify", "thickness", "x2", "Make the solidify of {table} twice as thick",
      [("modifier:Solidify", "thickness")]),
     ("table", "material", "roughness", "0.2",
@@ -13858,12 +13930,26 @@ def run_setting_benchmark(cfg, prep, report):
                                                check_links=False)
             if pick is not None:
                 got = [keys[pick][0]["key"], keys[pick][1]["id"]]
+                ps = keys[pick][1]
+                try:   # what V12 would set (a link to an object can't be checked here)
+                    _, shown, vnotes = _parse_setting_value(ps, c["value"])
+                    row.update(was=_show_value(ps), becomes=shown)
+                    if "limited to what Blender allows" in vnotes:
+                        row["value_cut"] = True
+                except ValueError as e:
+                    if ps["kind"] not in _ID_KINDS.values():
+                        row["value_note"] = str(e)[:160]
+                if ps.get("off_by"):
+                    row["off_by"] = ps["off_by"]
             row.update(chosen=label(*keys[pick]) if pick else "none",
                        jev=label(*keys[choice]) if choice in keys else "none",
                        how=how, conf=round(conf, 3), share=round(share, 3),
                        top=[[label(*keys[k]) if k in keys else k, round(p, 2)] for k, p in top],
+                       # [setting, kind, Jev's share, can take the value, could be proposed]
                        cands=[[label(o, s), s["kind"], round(probs.get(k, 0.0), 3),
-                               _can_take(s, c["value"], False)] for k, (o, s) in keys.items()],
+                               _can_take(s, c["value"], False),
+                               _can_take(s, c["value"], False, strict=True)]
+                              for k, (o, s) in keys.items()],
                        p_none=round(probs.get("none", 0.0), 3))
             if how == "value":
                 row["jev_right"] = [keys[choice][0]["key"], keys[choice][1]["id"]] in c["expected"]
@@ -13871,8 +13957,13 @@ def run_setting_benchmark(cfg, prep, report):
                     _parse_setting_value(keys[choice][1], c["value"])
                 except ValueError as e:
                     row["value_note"] = str(e)[:160]
-        row["right"] = (got is None) if c["none"] else (got in c["expected"])
-        row["auto"] = bool(how == "chosen" and conf >= auto_at)
+        # right: the right setting, AND a value that does what the step asks — not cut down by
+        # Blender's limits (how 0.19.2 set an 85 mm lens to 1 mm). A setting whose switch is
+        # off is not wrong by itself (focusing a camera whose depth of field is off): planning
+        # says so and waits for approval, so it doesn't count as running unasked.
+        row["right"] = (got is None) if c["none"] else (
+            got in c["expected"] and not row.get("value_cut") and not row.get("value_note"))
+        row["auto"] = bool(how == "chosen" and conf >= auto_at and not row.get("off_by"))
         rows.append(row)
     return {"rows": rows, "usage": usage, "skipped": [c["step"] for c in prep["skipped"]],
             "auto_threshold": auto_at, "closest_share": SETTING_CLOSEST_SHARE,
@@ -13880,7 +13971,13 @@ def run_setting_benchmark(cfg, prep, report):
             "version": ".".join(str(x) for x in bl_info["version"])}
 
 
-SETTING_FIRST_RUN = "0.19.1, 16 Nov 2026: 36 of its 45 steps right, 18 without asking, none wrong"
+# The real runs, scored as this benchmark scores now (the right setting AND a value that does
+# what the step asks). Before 0.19.3 only the setting was scored; the numbers it gave then are
+# in brackets.
+SETTING_FIRST_RUN = ("0.19.1, 16 Nov 2026: 33 of 45 (reported then: 36); one wrong would have "
+                     "run without asking: 85 mm set as 1 mm")
+SETTING_LAST_RUN = ("0.19.2, 17 Nov 2026: 60 of 63 (reported then: 63); two wrong would have "
+                    "run without asking: 85 mm and 36 mm set as 1 mm")
 
 
 def _setting_report(result):
@@ -13907,9 +14004,10 @@ def _setting_report(result):
              "throwaway scene. Nothing of yours was read or changed.", "",
              f"Right: {len(right)} of {len(rows)} ({len(right) / max(1, len(rows)):.0%})",
              f"  the steps of the first run: {old_r} of {old_n}   (first run: "
-             f"{SETTING_FIRST_RUN})"]
+             f"{SETTING_FIRST_RUN})",
+             f"  (last run: {SETTING_LAST_RUN})"]
     if new_n:
-        lines.append(f"  steps added since, never run before: {new_r} of {new_n}")
+        lines.append(f"  steps added in 0.19.2: {new_r} of {new_n}")
     lines += ["How the right ones were reached:",
               f"  Jev chose the setting: {len(chosen_ok)} "
               f"({sum(1 for r in chosen_ok if r['auto'])} would have run without asking)",
@@ -13945,6 +14043,15 @@ def _setting_report(result):
                 why = ("Jev chose " + ("the right setting" if r.get("jev_right") else r["jev"])
                        + f", but the value '{r.get('value', '')}' wasn't understood: "
                        f"{r.get('value_note', '')}")
+            elif r.get("value_cut"):
+                why = (f"the right setting, but '{r.get('value', '')}' would be cut down to "
+                       f"{r.get('becomes', '?')} by Blender's limits (was {r.get('was', '?')})")
+            elif r.get("off_by"):
+                why = (f"V12 {got}, which does nothing while '{r['off_by']}' is off; expected "
+                       f"{' or '.join(r['expected'])} (place {r['rank']} on the list)")
+            elif r.get("value_note") and how in ("chosen", "closest"):
+                why = (f"the right setting, but the value '{r.get('value', '')}' wasn't "
+                       f"understood: {r['value_note']}")
             else:
                 why = (f"expected {' or '.join(r['expected'])} (place {r['rank']} on the "
                        f"list); V12 {got}")
@@ -13958,6 +14065,11 @@ def _setting_report(result):
         lines += ["", "Proposed as the closest (Jev didn't commit; each waits for approval):"]
         lines += [f"  {'right' if r['right'] else 'WRONG'}: \"{r['step']}\" → {r['chosen']} "
                   f"({r.get('share', 0):.0%}; 'none' {r.get('p_none', 0):.0%})" for r in closest]
+    off = [r for r in rows if r.get("off_by")]
+    if off:
+        lines += ["", "Settings that do nothing until a switch is on (V12 says so and waits for "
+                      "approval): " + "; ".join(f"\"{r['step']}\" ({r['off_by']} is off)"
+                                                for r in off)]
     asks = [r for r in chosen_ok if not r["auto"]]
     if asks:
         lines += ["", f"Right, but would ask first ({len(asks)}): "
