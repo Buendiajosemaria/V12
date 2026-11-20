@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 19, 3),
+    "version": (0, 20, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -183,7 +183,9 @@ CATEGORIES = {
                     "together, or merging two objects into a single mesh.",
         "modifiers": "Non-destructive geometry modifiers on one object: rounded/bevelled edges, "
                      "smoothing subdivision, making the mesh itself symmetric, repeating copies "
-                     "in a row, adding thickness, cutting a hole with another object (boolean).",
+                     "in a row, adding thickness, cutting a hole with another object (boolean), "
+                     "pressing another object softly into its surface (soft dents or grooves "
+                     "where it rests).",
         "shading": "Making an object's surface look smooth or faceted (smooth/flat shading). "
                    "Not color or material.",
     },
@@ -736,6 +738,39 @@ def _place_delta(lo, hi, anchor, ref_box, vertical="same_floor", gap=0.0, inset_
     return t - c_o
 
 
+def _top_of(o):
+    while o.parent is not None:
+        o = o.parent
+    return o
+
+
+def _place_check(obj_name, ref_name, anchor, vertical, gap, inset_fb, inset_lr, offset):
+    """Main thread, while planning: moving one part of a model relative to another part of
+    the same model takes it out of place (0.19.3: a fix step put a donut's sprinkles 'on top
+    of' its glaze, which lifted them off it)."""
+    o, r = _find_object(obj_name), _find_object(ref_name)
+    if o is None or r is None or o == r or _top_of(o) != _top_of(r) or _top_of(o) in (o, r):
+        return []
+    lo, hi = _hierarchy_bbox(o)
+    d = _place_delta(lo, hi, anchor, _hierarchy_bbox(r), vertical, gap, inset_fb, inset_lr,
+                     offset)
+    if d.length < 1e-4:
+        return []
+    return [f"'{o.name}' and '{r.name}' are both parts of '{_top_of(o).name}': this moves "
+            f"'{o.name}' {d.length:.3g} m out of its place in the model, so this step waits "
+            "for your approval"]
+
+
+def _prepare_place(cfg, request, step, args, usage, report):
+    return args, _call_on_main(_place_check, args.get("object", ""), args.get("reference", ""),
+                               args.get("anchor", "on_top_of"), args.get("vertical",
+                                                                         "same_floor"),
+                               float(args.get("gap") or 0.0),
+                               float(args.get("inset_front_back") or 0.0),
+                               float(args.get("inset_left_right") or 0.0),
+                               tuple(args.get("offset") or (0, 0, 0)))
+
+
 @tool("place_relative", "modeling", "placement",
       "Place an object relative to another object (on top, under, beside, in front, behind, "
       "at a corner, centered) or on the ground. Positions come from the real sizes of both "
@@ -760,7 +795,7 @@ def _place_delta(lo, hi, anchor, ref_box, vertical="same_floor", gap=0.0, inset_
                                     "center along left-right", 0.0, -100.0, 100.0),
           "offset": P_vec("final nudge [x, y, z] in meters (+X right, -Y front, +Z up)",
                           (0, 0, 0)),
-      })
+      }, prepare=_prepare_place)
 def t_place_relative(a, st):
     obj, ref, anchor = a["object"], a["reference"], a["anchor"]
     if ref is None and anchor != "on_ground":
@@ -900,15 +935,37 @@ def _evaluated_mesh_info(obj):
         ev.to_mesh_clear()
 
 
+def _boolean_cutter_check(obj_name, cutter_name, hide):
+    """Main thread: a cutter with its own material looks like a real part of a model (a
+    donut's sprinkles), not a throwaway shape; hiding it is then probably not what is meant."""
+    c = _find_object(cutter_name)
+    if not hide or c is None or c.type != 'MESH':
+        return []
+    if any(sl.material is not None for sl in c.material_slots):
+        return [f"'{c.name}' has its own material, so it looks like a real part, but the cut "
+                "shows it as a wireframe and leaves it out of renders. If it should stay "
+                "visible (sprinkles sitting in grooves, a peg in its hole), pressing it in is "
+                "the better step: this step waits for your approval"]
+    return []
+
+
+def _prepare_boolean(cfg, request, step, args, usage, report):
+    return args, _call_on_main(_boolean_cutter_check, args.get("object", ""),
+                               args.get("cutter", ""), bool(args.get("hide_cutter", True)))
+
+
 @tool("boolean_cut", "modeling", "modifiers",
       "Cut the shape of one object out of another (Boolean difference): holes, windows, "
-      "wheel arches. The cutter stays editable.",
+      "wheel arches — sharp-edged, and the cutter is usually just a shape that is hidden. The "
+      "cutter stays editable. For soft dents or grooves where one object rests in another, "
+      "use pressing in instead.",
       params={
           "object": P_obj("object to cut into"),
           "cutter": P_obj("object whose shape is removed"),
-          "hide_cutter": P_bool("show the cutter as a wireframe and leave it out of renders",
-                                True),
-      })
+          "hide_cutter": P_bool("true when the cutter is only a shape for the hole (shown as "
+                                "a wireframe, left out of renders); false when it is a real "
+                                "part that stays visible", True),
+      }, prepare=_prepare_boolean)
 def t_boolean(a, st):
     obj, cutter = a["object"], a["cutter"]
     if obj == cutter:
@@ -956,6 +1013,414 @@ def t_boolean(a, st):
     order = " (placed before smoothing)" if first_heavy is not None else ""
     return (f"'{cutter.name}' cuts into '{obj.name}' — {solver.lower()} solver ({why}), "
             f"{total:,} faces{order}"), obj
+
+
+# --- MODELING: pressing one object softly into another ------------------------------------
+# Sprinkles settled into icing, pebbles pressed into sand, a ball resting in a cushion: soft
+# dents in the surface wherever the other object touches or nearly touches it. Done with a
+# Geometry Nodes modifier on the surface (Depth, Softness, Detail stay editable inputs), and
+# each piece of the pressing object lowered into its dent once, as plain mesh edits, so the
+# two objects never depend on each other's result (that would be a dependency cycle).
+PRESS_FACE_LIMIT = 2_000_000
+PRESS_GROUP = "V12 Press In"
+
+
+def _press_group():
+    ng = bpy.data.node_groups.get(PRESS_GROUP)
+    if ng is not None and ng.get("v12_press") == 1:
+        return ng
+    ng = bpy.data.node_groups.new(PRESS_GROUP, "GeometryNodeTree")
+    ng["v12_press"] = 1
+    try:
+        ng.is_modifier = True
+    except AttributeError:
+        pass
+    it = ng.interface
+    it.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    it.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    s = it.new_socket("Presser", in_out='INPUT', socket_type='NodeSocketObject')
+    s.description = "The object pressed into this surface"
+    s = it.new_socket("Depth", in_out='INPUT', socket_type='NodeSocketFloat')
+    s.subtype, s.default_value, s.min_value = 'DISTANCE', 0.005, 0.0
+    s.description = "How deep the dents are"
+    s = it.new_socket("Softness", in_out='INPUT', socket_type='NodeSocketFloat')
+    s.subtype, s.default_value, s.min_value = 'DISTANCE', 0.01, 0.0
+    s.description = "How far the dents' soft edges reach beyond the pressing object"
+    s = it.new_socket("Detail", in_out='INPUT', socket_type='NodeSocketInt')
+    s.default_value, s.min_value, s.max_value = 2, 0, 6
+    s.description = "Smooth subdivision levels of the surface, so small dents have the points " \
+                    "to show (each level makes four times the faces)"
+    N, L = ng.nodes.new, ng.links.new
+    gi, go = N("NodeGroupInput"), N("NodeGroupOutput")
+    sub = N("GeometryNodeSubdivisionSurface")
+    info = N("GeometryNodeObjectInfo")
+    info.transform_space = 'RELATIVE'
+    real = N("GeometryNodeRealizeInstances")
+    prox = N("GeometryNodeProximity")
+    prox.target_element = 'FACES'
+    # a point INSIDE the pressing object counts as touching it (distance 0): otherwise the
+    # floor of a groove is shallower in its middle, where the nearest side is farther away
+    side = N("GeometryNodeSampleNearestSurface")
+    try:
+        side.data_type = 'FLOAT_VECTOR'
+    except (AttributeError, TypeError):
+        pass
+    side_n = N("GeometryNodeInputNormal")
+    pos = N("GeometryNodeInputPosition")
+    away = N("ShaderNodeVectorMath")
+    away.operation = 'SUBTRACT'
+    signed = N("ShaderNodeVectorMath")
+    signed.operation = 'DOT_PRODUCT'
+    behind = N("ShaderNodeMath")      # the point is behind the side it is nearest to...
+    behind.operation = 'LESS_THAN'
+    behind.inputs[1].default_value = -1e-7
+    close = N("ShaderNodeMath")       # ...and close to it: a point inside a piece can't be
+    close.operation = 'LESS_THAN'     # farther from its side than the soft edge reaches
+    inside = N("ShaderNodeMath")      # (pieces that overlap each other confuse the first test
+    inside.operation = 'MULTIPLY'     # alone, far from either)
+    outside = N("ShaderNodeMath")
+    outside.operation = 'SUBTRACT'
+    outside.inputs[0].default_value = 1.0
+    eff = N("ShaderNodeMath")
+    eff.operation = 'MULTIPLY'
+    fall = N("ShaderNodeMapRange")
+    fall.interpolation_type, fall.clamp = 'SMOOTHSTEP', True
+    fall.inputs["From Min"].default_value = 0.0
+    fall.inputs["To Min"].default_value = 1.0
+    fall.inputs["To Max"].default_value = 0.0
+    deep = N("ShaderNodeMath")
+    deep.operation = 'MULTIPLY'
+    inward = N("ShaderNodeMath")
+    inward.operation = 'MULTIPLY'
+    inward.inputs[1].default_value = -1.0
+    normal = N("GeometryNodeInputNormal")
+    scale = N("ShaderNodeVectorMath")
+    scale.operation = 'SCALE'
+    setp = N("GeometryNodeSetPosition")
+    L(gi.outputs["Geometry"], sub.inputs[0])
+    L(gi.outputs["Detail"], sub.inputs["Level"])
+    L(gi.outputs["Presser"], info.inputs["Object"])
+    L(info.outputs["Geometry"], real.inputs[0])
+    L(real.outputs[0], prox.inputs[0])
+    vec_in = next((i for i in side.inputs if i.name == "Value" and i.type == 'VECTOR'), None)
+    vec_out = next((o for o in side.outputs if o.type == 'VECTOR'), None)
+    if vec_in is not None and vec_out is not None:
+        L(real.outputs[0], side.inputs[0])
+        L(side_n.outputs["Normal"], vec_in)
+        # the side's direction AT the nearest point the distance came from, so a point about
+        # as far from two pieces can't take one's distance and the other's direction
+        L(prox.outputs["Position"], side.inputs["Sample Position"])
+        L(pos.outputs["Position"], away.inputs[0])
+        L(prox.outputs["Position"], away.inputs[1])
+        L(away.outputs["Vector"], signed.inputs[0])
+        L(vec_out, signed.inputs[1])
+        L(signed.outputs["Value"], behind.inputs[0])
+        L(prox.outputs["Distance"], close.inputs[0])
+        L(gi.outputs["Softness"], close.inputs[1])
+        L(behind.outputs[0], inside.inputs[0])
+        L(close.outputs[0], inside.inputs[1])
+        L(inside.outputs[0], outside.inputs[1])
+        L(outside.outputs[0], eff.inputs[0])
+        L(prox.outputs["Distance"], eff.inputs[1])
+        L(eff.outputs[0], fall.inputs["Value"])
+    else:   # a Blender whose sampling node can't give a vector: plain distance
+        for n in (side, side_n, pos, away, signed, behind, close, inside, outside, eff):
+            ng.nodes.remove(n)
+        side = side_n = pos = away = signed = behind = close = inside = outside = eff = None
+        L(prox.outputs["Distance"], fall.inputs["Value"])
+    L(gi.outputs["Softness"], fall.inputs["From Max"])
+    L(fall.outputs["Result"], deep.inputs[0])
+    L(gi.outputs["Depth"], deep.inputs[1])
+    L(deep.outputs[0], inward.inputs[0])
+    L(normal.outputs["Normal"], scale.inputs["Vector"])
+    L(inward.outputs[0], scale.inputs["Scale"])
+    L(sub.outputs[0], setp.inputs["Geometry"])
+    L(scale.outputs["Vector"], setp.inputs["Offset"])
+    L(setp.outputs["Geometry"], go.inputs["Geometry"])
+    for i, n in enumerate(n for n in (gi, sub, info, real, prox, side, side_n, pos, away,
+                                      signed, behind, close, inside, outside, eff, fall, deep,
+                                      inward, normal, scale, setp, go) if n is not None):
+        n.location = (220 * i, 0)
+    return ng
+
+
+def _press_input_ids(ng):
+    return {it.name: it.identifier for it in ng.interface.items_tree
+            if getattr(it, "item_type", "") == 'SOCKET' and it.in_out == 'INPUT'}
+
+
+def _world_coords(o, me=None):
+    import numpy as np
+    me = me or o.data
+    co = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    m = np.array(o.matrix_world)
+    return co @ m[:3, :3].T + m[:3, 3]
+
+
+def _press_measure(obj, presser):
+    """Main thread. Sizes that decide the automatic depth, softness and detail:
+    thickness of the presser's pieces (median of each piece's smallest side), the surface's
+    median edge length and face count, with any earlier press-in turned off."""
+    import numpy as np
+    pieces = _loose_pieces(presser) or [list(range(len(presser.data.polygons)))]
+    world = _world_coords(presser)
+    me = presser.data
+    polys_v = [p.vertices for p in me.polygons]
+    piece_verts, thick = [], []
+    for faces in pieces:
+        vs = np.unique(np.fromiter((v for f in faces for v in polys_v[f]), dtype=np.int64))
+        if not len(vs):
+            continue
+        piece_verts.append(vs)
+        pts = world[vs] - world[vs].mean(axis=0)
+        if len(vs) < 4:
+            thick.append(float(np.ptp(pts, axis=0).max()))
+            continue
+        # the piece's own axes, so a sprinkle lying at an angle is as thick as it really is
+        _, axes = np.linalg.eigh(pts.T @ pts)
+        thick.append(float(np.ptp(pts @ axes, axis=0).min()))
+    t = float(np.median(thick)) if thick else 0.0
+    if t <= 1e-6:   # flat pieces (decals, planes): go by their size instead
+        sizes = [float(np.ptp(world[vs], axis=0).max()) for vs in piece_verts]
+        t = 0.2 * float(np.median(sizes)) if sizes else 0.01
+    off = [m for m in obj.modifiers if m.type == 'NODES' and m.node_group is not None and
+           m.node_group.get("v12_press") == 1 and m.show_viewport]
+    prior = 0   # the detail earlier press-ins already add: the levels of each one multiply
+    for m in off:
+        try:
+            prior += int(_gn_get(m, _press_input_ids(m.node_group)["Detail"]))
+        except Exception:
+            pass
+        m.show_viewport = False
+    try:
+        _view_layer().update()
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev = obj.evaluated_get(dg)
+        mesh = ev.to_mesh()
+        try:
+            faces = len(mesh.polygons)
+            co = _world_coords(obj, mesh)
+            ed = np.empty(len(mesh.edges) * 2, dtype=np.int64)
+            mesh.edges.foreach_get("vertices", ed)
+            ed = ed.reshape(-1, 2)
+            edge = float(np.median(np.linalg.norm(co[ed[:, 0]] - co[ed[:, 1]], axis=1))) \
+                if len(ed) else 0.0
+        finally:
+            ev.to_mesh_clear()
+    finally:
+        for m in off:
+            m.show_viewport = True
+    gap, under = _press_room(obj, presser, piece_verts, world, t)
+    return {"pieces": piece_verts, "thickness": t, "faces": faces, "edge": edge,
+            "prior": prior, "gap": gap, "under": under}
+
+
+def _press_room(obj, presser, piece_verts, world, t):
+    """How far the surface can go in before it reaches what is beneath it: another object
+    (the donut under its icing) or its own other side (a thick shell). Measured straight in
+    from the surface under each piece; the 10th percentile, so few dents can go through.
+    -> (gap in meters or None when nothing is beneath within reach, the name of what is)."""
+    import numpy as np
+    from mathutils.bvhtree import BVHTree
+    dg = bpy.context.evaluated_depsgraph_get()
+    mine = BVHTree.FromObject(obj, dg)
+    mw, mw_inv = obj.matrix_world, obj.matrix_world.inverted()
+    nmat = mw_inv.transposed().to_3x3()
+    lo, hi = _hierarchy_bbox(obj)
+    others = []
+    for o in bpy.context.view_layer.objects:
+        if o in (obj, presser) or o.type != 'MESH' or not o.visible_get():
+            continue
+        olo, ohi = _hierarchy_bbox(o)
+        if all(olo[i] <= hi[i] and ohi[i] >= lo[i] for i in range(3)):
+            others.append((o, BVHTree.FromObject(o, dg), o.matrix_world.inverted()))
+    reach = max(10 * t, 1e-4)
+    hits, names = [], {}
+    step = max(1, len(piece_verts) // 400)
+    for vs in piece_verts[::step]:
+        c = world[vs].mean(axis=0)
+        loc, n, _, _ = mine.find_nearest(mw_inv @ Vector(c))
+        if loc is None:
+            continue
+        p = mw @ loc
+        nw = (nmat @ n).normalized()
+        start = p - nw * (1e-4 * max(1.0, reach))
+        best, who = None, None
+        hit = mine.ray_cast(mw_inv @ start, (mw_inv.to_3x3() @ -nw).normalized(), reach)
+        if hit[0] is not None:
+            best, who = ((mw @ hit[0]) - p).length, obj.name
+        for o, tree, inv in others:
+            h = tree.ray_cast(inv @ start, (inv.to_3x3() @ -nw).normalized(), reach)
+            if h[0] is not None:
+                d = ((o.matrix_world @ h[0]) - p).length
+                if best is None or d < best:
+                    best, who = d, o.name
+        if best is not None:
+            hits.append(best)
+            names[who] = names.get(who, 0) + 1
+    if len(hits) < max(3, len(piece_verts[::step]) // 4):
+        return None, ""
+    return float(np.percentile(hits, 10)), max(names, key=names.get)
+
+
+def _press_settings(meas, depth=0.0, softness=0.0):
+    """Automatic values: dents 40% of a piece's thickness deep, soft edges reaching as far as
+    it is thick, and enough smooth subdivision that the soft edge spans four of the surface's
+    edges (fewer makes a groove's outline jagged) — within PRESS_FACE_LIMIT faces."""
+    t = meas["thickness"]
+    gap = meas.get("gap")
+    notes = []
+    if not depth:
+        depth = 0.4 * t
+        if gap is not None and depth > 0.6 * gap:   # leave room above what is beneath
+            depth = 0.6 * gap
+            notes.append(f"dents kept to {depth * 1000:.3g} mm so they don't reach "
+                         f"'{meas.get('under', '')}' beneath ({gap * 1000:.3g} mm in)")
+    elif gap is not None and depth > 0.8 * gap:
+        notes.append(f"dents {depth * 1000:.3g} mm deep reach '{meas.get('under', '')}' beneath "
+                     f"({gap * 1000:.3g} mm in), so it may show through")
+    softness = softness or t
+    want_edge = max(1e-6, min(t, softness) / 4)
+    prior = meas.get("prior", 0)   # an earlier press-in on this surface already subdivides
+    level = 0
+    while level < 6 and meas["edge"] / (2 ** (prior + level)) > want_edge:
+        level += 1
+    while level and meas["faces"] * 4 ** (prior + level) > PRESS_FACE_LIMIT:
+        level -= 1
+        if not any("coarse" in n for n in notes):
+            notes.append("the surface can't be made fine enough for these dents within "
+                         f"{PRESS_FACE_LIMIT:,} faces, so they will look coarse")
+    return depth, softness, level, notes
+
+
+def _press_check(obj_name, presser_name, depth, softness):
+    """Main thread, while planning: what pressing in will do, in numbers."""
+    o, pr = _find_object(obj_name), _find_object(presser_name)
+    if o is None or pr is None:
+        return []
+    if o.type != 'MESH' or pr.type != 'MESH':
+        return []
+    meas = _press_measure(o, pr)
+    d, s, level, notes = _press_settings(meas, depth, softness)
+    total = meas["faces"] * 4 ** (meas["prior"] + level)
+    out = [f"{len(meas['pieces'])} piece(s) of '{pr.name}', about {meas['thickness'] * 1000:.3g} "
+           f"mm thick: dents {d * 1000:.3g} mm deep with soft edges {s * 1000:.3g} mm wide; "
+           f"'{o.name}' smoothly subdivided {level}x more ({total:,} faces)"]
+    for m in o.modifiers:
+        if m.type == 'BOOLEAN' and getattr(m, "object", None) == pr:
+            out.append(f"'{o.name}' still has the boolean cut '{m.name}' by '{pr.name}': remove "
+                       "it if the grooves should be soft (this step leaves it)")
+    if pr.display_type in ('WIRE', 'BOUNDS') or pr.hide_render:
+        out.append(f"'{pr.name}' is shown as a wireframe or left out of renders (an earlier "
+                   "cut does that): it will be shown normally again")
+    return out + notes
+
+
+def _prepare_press(cfg, request, step, args, usage, report):
+    return args, _call_on_main(_press_check, args.get("object", ""), args.get("presser", ""),
+                               float(args.get("depth") or 0.0),
+                               float(args.get("softness") or 0.0))
+
+
+@tool("press_into", "modeling", "modifiers",
+      "Press one object softly into another's surface: soft dents or grooves wherever it "
+      "touches or nearly touches it, and each of its pieces lowered into its dent — "
+      "sprinkles settled into icing or glaze, pebbles pressed into sand, a ball resting in a "
+      "cushion, studs sunk into leather. Both objects stay visible. The dents are an "
+      "editable Geometry Nodes modifier (depth, softness, detail). Not a hole: for that, a "
+      "boolean cut.",
+      params={
+          "object": P_obj("the soft surface that gets the dents (icing, glaze, sand, cushion)"),
+          "presser": P_obj("the object pressed into it (sprinkles, pebbles, a ball)"),
+          "depth": P_num("how deep the dents are, in meters (0 = automatic: 40% of the "
+                         "thickness of the presser's pieces)", 0.0, 0.0, 10.0),
+          "softness": P_num("how far the dents' soft edges reach beyond the presser, in "
+                            "meters (0 = automatic)", 0.0, 0.0, 10.0),
+          "sink": P_bool("also lower each piece of the presser into its dent so it rests in "
+                         "it", True),
+      }, prepare=_prepare_press)
+def t_press_into(a, st):
+    import numpy as np
+    from mathutils.bvhtree import BVHTree
+    obj, pr = a["object"], a["presser"]
+    if obj == pr:
+        raise ToolError("An object can't be pressed into itself")
+    _require_mesh(obj)
+    _require_mesh(pr)
+    meas = _press_measure(obj, pr)
+    depth, soft, level, notes = _press_settings(meas, a["depth"], a["softness"])
+    total = meas["faces"] * 4 ** (meas["prior"] + level)
+    if total > PRESS_FACE_LIMIT:
+        raise ToolError(f"Refused: '{obj.name}' already has {meas['faces']:,} faces; pressing "
+                        f"in needs it under {PRESS_FACE_LIMIT:,}")
+    # 1. the modifier, still flat (Depth 0): the surface as it will be once subdivided
+    ng = _press_group()
+    mod = obj.modifiers.new("Press In", 'NODES')
+    mod.node_group = ng
+    ids = _press_input_ids(ng)
+    _gn_set(mod, ids["Presser"], pr)
+    _gn_set(mod, ids["Depth"], 0.0)
+    _gn_set(mod, ids["Softness"], float(soft))
+    _gn_set(mod, ids["Detail"], int(level))
+    _view_layer().update()
+    world = _world_coords(pr)
+    if not a["depth"]:
+        # smooth subdivision draws a coarse surface in a little: measure the room again on
+        # the subdivided surface, so the dents can't go through what is beneath
+        gap, under = _press_room(obj, pr, meas["pieces"], world, meas["thickness"])
+        if gap is not None and depth > 0.6 * gap:
+            depth = 0.6 * gap
+            notes = [n for n in notes if not n.startswith("dents kept to")]
+            notes.append(f"dents kept to {depth * 1000:.3g} mm so they don't reach '{under}' "
+                         f"beneath ({gap * 1000:.3g} mm in)")
+    # 2. lower each piece into the surface, along the surface's normal where it is nearest
+    sunk = 0
+    if a["sink"]:
+        if pr.data.users > 1:
+            notes.append(f"pieces not lowered: '{pr.name}' shares its mesh with other objects")
+        elif pr.data.shape_keys is not None:
+            notes.append(f"pieces not lowered: '{pr.name}' has shape keys")
+        else:
+            dg = bpy.context.evaluated_depsgraph_get()
+            tree = BVHTree.FromObject(obj, dg)
+            mw, mw_inv = obj.matrix_world, obj.matrix_world.inverted()
+            nmat = mw_inv.transposed().to_3x3()
+            local = np.empty(len(pr.data.vertices) * 3)
+            pr.data.vertices.foreach_get("co", local)
+            local = local.reshape(-1, 3)
+            to_local = np.array(pr.matrix_world.inverted().to_3x3())
+            reach = meas["thickness"] + soft
+            for vs in meas["pieces"]:
+                c = world[vs].mean(axis=0)
+                loc, n, _, _ = tree.find_nearest(mw_inv @ Vector(c))
+                if loc is None:
+                    continue
+                if ((mw @ loc) - Vector(c)).length > reach + float(np.ptp(world[vs], axis=0)
+                                                                    .max()) / 2:
+                    continue   # not resting on this surface
+                nw = (nmat @ n).normalized()
+                local[vs] += to_local @ (-np.array(nw) * depth)
+                sunk += 1
+            pr.data.vertices.foreach_set("co", local.ravel())
+            pr.data.update()
+    # 3. the dents
+    _gn_set(mod, ids["Depth"], float(depth))
+    shown = ""
+    if pr.display_type in ('WIRE', 'BOUNDS') or pr.hide_render:
+        pr.display_type, pr.hide_render = 'TEXTURED', False
+        shown = f"; '{pr.name}' shown normally again"
+    _view_layer().update()
+    left = [m.name for m in obj.modifiers if m.type == 'BOOLEAN' and
+            getattr(m, "object", None) == pr]
+    if left:
+        notes.append(f"the boolean cut '{left[0]}' by '{pr.name}' is still on '{obj.name}'")
+    msg = (f"'{pr.name}' pressed into '{obj.name}': dents {depth * 1000:.3g} mm deep, soft "
+           f"edges {soft * 1000:.3g} mm, detail {level} ({total:,} faces)"
+           + (f"; {sunk} of {len(meas['pieces'])} pieces lowered into them" if a["sink"] else "")
+           + shown + ". Depth, Softness and Detail are on its 'Press In' modifier")
+    return msg + (f" ({'; '.join(notes)})" if notes else ""), obj
 
 
 
@@ -7873,6 +8338,12 @@ on depth of field on Shot Camera", "Set the roughness of the material of Vase to
 on transparent background in the render settings". For 'twice as…' or '20% less' say "x2" or \
 "-20%". Never add a second modifier, light or material to change one that is there. "What \
 the objects this is about are made of" lists each object's modifiers and their values.
+- To press one object softly into another's surface (sprinkles settled into icing, \
+pebbles pressed into sand, soft dents or grooves where they rest), ONE step: "Press \
+Sprinkles into Icing, leaving soft grooves". A boolean cut is for sharp-edged holes made by a \
+shape that is then hidden; it is not for parts that stay visible.
+- To show or hide something, say what should be seen: "Show Sprinkles in the viewport", \
+"Hide Vase in renders", "Show Sprinkles as solid, not as a wireframe".
 - To remove, apply or reorder a modifier, ONE step: "Remove the Subdivision modifier from \
 Table", "Apply the Mirror modifier of Table", "Move the Bevel modifier of Table to the top".
 - If geometry nodes on an object are broken or the dossier lists a PROBLEM with them, ONE \
@@ -9012,6 +9483,43 @@ def _settle_setting(cfg, choice, conf, probs, keys, value, check_links=True):
     return None, ("value" if committed else "none"), conf
 
 
+# On/off settings whose name says the opposite of what people ask for: "make it visible" is
+# 'Disable in Viewports' OFF. (0.19.3 on a real donut: a fix step "Make Object_8 visible (set
+# its visibility to true)" switched 'Disable in Viewports' ON and hid the sprinkles.)
+_NEG_SWITCH = {"disable", "disabled", "hide", "hidden", "exclude", "excluded", "holdout",
+               "mute", "muted"}
+_POS_WORDS = {"visible", "visibility", "show", "shown", "showing", "unhide", "selectable",
+              "enable", "enabled", "renderable", "appear", "see", "seen"}
+_NEG_WORDS = {"hide", "hidden", "invisible", "disable", "disabled", "unselectable", "exclude",
+              "excluded", "unrenderable"}
+
+
+def _words_flip_switch(s, words):
+    """Planning didn't ask Jev (an object made earlier in the same plan): does the step say
+    the opposite of the setting's name? 'visibility on' for 'Disable in Viewports'."""
+    if s["kind"] != "bool":
+        return False
+    name = set(re.findall(r"[a-z]+", f"{s['name']} {s['id']}".lower()))
+    said = set(re.findall(r"[a-z]+", str(words).lower()))
+    negative_setting = bool(name & _NEG_SWITCH) or s["id"].startswith("hide_")
+    return negative_setting and bool(said & _POS_WORDS) and not (said & _NEG_WORDS)
+
+
+def _ask_on_or_off(cfg, request, step, owner, s, usage):
+    """Jev: should this on/off setting be ON when the step is done? The planner's 'true' or
+    'off' says what the STEP wants, in its own words; whether that means this setting on or
+    off depends on how the setting is named."""
+    leaf = s["name"].split(" > ")[-1]
+    ans = jev_ask(cfg, {"user_request": request, "this_step": step,
+                        "setting": _setting_line(owner, s)},
+                  {"on": {"type": "noul", "instructions":
+                          f"When this step is done, should '{leaf}' be ON? Judge by what the "
+                          "step wants to achieve, not by its words for the value: if the step "
+                          "wants something seen, shown or used, a setting that disables or "
+                          "hides it must be OFF."}}, usage)
+    return float(ans.get("on", {}).get("noul", 0.5))
+
+
 def _prepare_setting(cfg, request, step, args, usage, report):
     """Planning: find the setting the step means (Jev chooses among the closest matches) and
     check the value against it, so the plan shows 'Width: 0.02 m -> 0.05 m' before it runs."""
@@ -9046,13 +9554,31 @@ def _prepare_setting(cfg, request, step, args, usage, report):
         raise StepBlocked(f"Couldn't tell which setting '{words}' is on {where} (closest: "
                           f"{near}). Name it as Blender does.", step_args=args)
     owner, s = keys[pick]
+    switch = []
+    if s["kind"] == "bool":
+        report("Jev: on or off…")
+        p_on = _ask_on_or_off(cfg, request, step, owner, s, usage)
+        want = "on" if p_on >= 0.5 else "off"
+        try:
+            said = _parse_setting_value(s, value)[1]
+        except ValueError:
+            said = ""
+        if said and said != want:
+            switch.append(f"the step's '{words}' = '{value}' means '{s['name']}' {want.upper()} "
+                          f"(Jev {max(p_on, 1 - p_on):.0%})")
+        if 0.25 < p_on < 0.75:
+            switch.append(f"Jev unsure whether '{s['name']}' should be on or off "
+                          f"({p_on:.0%} on)")
+        value = want
     try:
         _, shown, vnotes = _parse_setting_value(s, value)
     except ValueError as e:
         raise StepBlocked(f"'{s['name']}' can't take that value: {e}", step_args=args)
-    args = dict(args, owner=owner["key"], path=s["id"])
+    args = dict(args, owner=owner["key"], path=s["id"], value=value)
     notes = [f"'{words}' = {owner.get('short') or owner['label'].split(' (')[0]} > "
-             f"{s['name']}: {_show_value(s)} → {shown} (Jev {share:.0%})"] + vnotes
+             f"{s['name']}: {_show_value(s)} → {shown} (Jev {share:.0%})"] + switch + vnotes
+    if _show_value(s) == shown:
+        notes.append(f"'{s['name']}' is already {shown}: this step changes nothing")
     if owner.get("shared"):
         notes.append(owner["shared"])
     if s.get("off_by"):
@@ -9133,6 +9659,11 @@ def t_change_setting(a, st):
         value, shown, notes = _parse_setting_value(s, a.get("value", ""))
     except ValueError as e:
         raise ToolError(f"'{s['name']}' can't take that value: {e}")
+    guessed = not (a.get("owner") and a.get("path"))
+    if guessed and _words_flip_switch(s, f"{a.get('setting', '')} {a.get('value', '')}"):
+        value = not value   # 'visibility on' for 'Disable in Viewports'
+        shown = _show_value(s, value)
+        notes.append(f"'{a.get('setting', '')}' read as '{s['name']}' {shown}")
     was = _show_value(s)
     how, target = _owner_target(key)
     if how == "rna" and s["kind"] == "integer":
@@ -12070,6 +12601,11 @@ class V12Preferences(bpy.types.AddonPreferences):
         description="Steps routed below this confidence are blocked")
     autorun: bpy.props.BoolProperty(
         name="Run immediately when every step is confident", default=True)
+    show_benchmarks: bpy.props.BoolProperty(
+        name="Show benchmarks in the V12 panel",
+        description="The Part, Planner, Routing and Settings benchmarks measure V12 itself. "
+                    "They are for developing V12, not for regular use",
+        default=False)
 
     def draw(self, context):
         col = self.layout.column()
@@ -12146,6 +12682,9 @@ class V12Preferences(bpy.types.AddonPreferences):
         row.prop(self, "auto_threshold")
         row.prop(self, "reject_threshold")
         box.prop(self, "autorun")
+        box = col.box()
+        box.label(text="Development", icon='EXPERIMENTAL')
+        box.prop(self, "show_benchmarks")
 
 
 class _Defaults:
@@ -12191,6 +12730,7 @@ class _Defaults:
     auto_threshold = 0.90
     reject_threshold = 0.50
     autorun = True
+    show_benchmarks = False
 
 
 def get_prefs():
@@ -13442,6 +13982,8 @@ ROUTE_CASES = [
     ("Parent Vase to Table", "parent_object"),
     ("Join Crate into Table", "join_objects"),
     ("Cut a hole through Table with Crate", "boolean_cut"),
+    ("Press Ball into Ground, leaving a soft dent", "press_into"),
+    ("Settle Ball into Ground so it rests in a soft groove", "press_into"),
     ("Build a red toy car from parts named Toy Car", "build_assembly"),
     ("Paint Vase glossy red", "set_material"),
     ("Give Table a procedural wood grain pattern", "set_procedural_material"),
@@ -13581,9 +14123,9 @@ def _route_report(result):
 class V12_OT_route_benchmark(bpy.types.Operator):
     bl_idname = "v12.route_benchmark"
     bl_label = "Run routing benchmark"
-    bl_description = ("Measure whether Jev sends each kind of step to the right tool: 75 steps "
+    bl_description = ("Measure whether Jev sends each kind of step to the right tool: 77 steps "
                       "covering every tool, the borders between similar tools, and steps "
-                      "nothing should take. About 230 Jev calls (about two cents). Nothing is "
+                      "nothing should take. About 235 Jev calls (about two cents). Nothing is "
                       "planned or run and your scene isn't read; the report goes to the Text "
                       "Editor ('V12 Routing Benchmark')")
 
@@ -14835,12 +15377,14 @@ class V12_PT_panel(bpy.types.Panel):
         tb = layout.box()
         row = tb.row(align=True)
         row.operator("v12.test", icon='LINKED')
-        row = tb.row(align=True)
-        row.operator("v12.part_benchmark", text="Part benchmark", icon='EXPERIMENTAL')
-        row.operator("v12.planner_benchmark", text="Planner benchmark", icon='TIME')
-        row = tb.row(align=True)
-        row.operator("v12.route_benchmark", text="Routing benchmark", icon='TRACKING')
-        row.operator("v12.setting_benchmark", text="Settings benchmark", icon='PREFERENCES')
+        if getattr(get_prefs(), "show_benchmarks", False):
+            row = tb.row(align=True)
+            row.operator("v12.part_benchmark", text="Part benchmark", icon='EXPERIMENTAL')
+            row.operator("v12.planner_benchmark", text="Planner benchmark", icon='TIME')
+            row = tb.row(align=True)
+            row.operator("v12.route_benchmark", text="Routing benchmark", icon='TRACKING')
+            row.operator("v12.setting_benchmark", text="Settings benchmark",
+                         icon='PREFERENCES')
         if st.test_result:
             for kind, msg in json.loads(st.test_result):
                 _wrap(tb, msg, width - 20, icon={"OK": 'CHECKMARK', "INFO": 'INFO'}.get(
