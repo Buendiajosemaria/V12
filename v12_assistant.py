@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 20, 0),
+    "version": (0, 20, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -524,6 +524,21 @@ def t_scale(a, st):
     return f"Scaled '{obj.name}' to {tuple(round(x, 3) for x in obj.scale)}", obj
 
 
+def _own_scale(obj):
+    """The object's scale in the scene, parents included (uneven: the average). Sizes that a
+    modifier measures in the object's own units are divided by this, so "2 cm" is 2 cm in the
+    scene even on a model under a scaled root (an import scaled 17x)."""
+    s = obj.matrix_world.to_scale()
+    k = (abs(s.x) + abs(s.y) + abs(s.z)) / 3
+    return k if k > 1e-9 else 1.0
+
+
+def _scale_note(obj):
+    k = _own_scale(obj)
+    return "" if abs(k - 1) < 1e-3 else f"; '{obj.name}' is scaled {k:.4g}x in the scene, " \
+                                        "so its modifier holds that size divided by it"
+
+
 @tool("add_bevel", "modeling", "modifiers",
       "Round off / chamfer the sharp edges of a mesh (Bevel modifier). Not smoothing the "
       "whole surface.",
@@ -536,10 +551,11 @@ def t_bevel(a, st):
     obj = a["object"]
     _require_mesh(obj)
     m = obj.modifiers.new("Bevel", 'BEVEL')
-    m.width = a["width"]
+    m.width = a["width"] / _own_scale(obj)
     m.segments = a["segments"]
     m.limit_method = 'ANGLE'
-    return f"Bevel on '{obj.name}' (width {a['width']:g} m, {a['segments']} segments)", obj
+    return (f"Bevel on '{obj.name}' (width {a['width']:g} m, {a['segments']} segments"
+            f"{_scale_note(obj)})"), obj
 
 
 @tool("add_subdivision", "modeling", "modifiers",
@@ -605,8 +621,8 @@ def t_solidify(a, st):
     obj = a["object"]
     _require_mesh(obj)
     m = obj.modifiers.new("Solidify", 'SOLIDIFY')
-    m.thickness = a["thickness"]
-    return f"Solidify {a['thickness']:g} m on '{obj.name}'", obj
+    m.thickness = a["thickness"] / _own_scale(obj)
+    return f"Solidify {a['thickness']:g} m on '{obj.name}'{_scale_note(obj)}", obj
 
 
 @tool("set_shading", "modeling", "shading",
@@ -1023,14 +1039,26 @@ def t_boolean(a, st):
 # two objects never depend on each other's result (that would be a dependency cycle).
 PRESS_FACE_LIMIT = 2_000_000
 PRESS_GROUP = "V12 Press In"
+# 2 (0.20.1): Depth and Softness are scene metres, converted inside the group to the surface's
+# own units. Version 1 used them as the surface's own units, so a model under a scaled root
+# (an import scaled 17x) got dents 17x too deep and too wide.
+PRESS_GROUP_VERSION = 2
+# The soft edge reaches this share of a piece's thickness beyond it (0.20.0: all of it, which
+# made each dent about three times as wide as its sprinkle).
+PRESS_SOFT_SHARE = 0.3
+
+
+def _is_press_group(ng):
+    return ng is not None and (ng.get("v12_press") or 0) >= 1
 
 
 def _press_group():
-    ng = bpy.data.node_groups.get(PRESS_GROUP)
-    if ng is not None and ng.get("v12_press") == 1:
+    ng = next((g for g in bpy.data.node_groups
+               if g.get("v12_press") == PRESS_GROUP_VERSION), None)
+    if ng is not None:
         return ng
     ng = bpy.data.node_groups.new(PRESS_GROUP, "GeometryNodeTree")
-    ng["v12_press"] = 1
+    ng["v12_press"] = PRESS_GROUP_VERSION
     try:
         ng.is_modifier = True
     except AttributeError:
@@ -1097,6 +1125,28 @@ def _press_group():
     scale = N("ShaderNodeVectorMath")
     scale.operation = 'SCALE'
     setp = N("GeometryNodeSetPosition")
+    # Distances below are measured in the surface's own units (the pressing object comes in
+    # relative to it); Depth and Softness are scene metres. Convert with the surface's scale in
+    # the scene, parents included (uneven scales: their average).
+    me_obj = N("GeometryNodeSelfObject")
+    me_info = N("GeometryNodeObjectInfo")
+    me_info.transform_space = 'ORIGINAL'
+    me_abs = N("ShaderNodeVectorMath")
+    me_abs.operation = 'ABSOLUTE'
+    me_avg = N("ShaderNodeVectorMath")
+    me_avg.operation = 'DOT_PRODUCT'
+    me_avg.inputs[1].default_value = (1 / 3, 1 / 3, 1 / 3)
+    depth_own = N("ShaderNodeMath")
+    depth_own.operation = 'DIVIDE'
+    soft_own = N("ShaderNodeMath")
+    soft_own.operation = 'DIVIDE'
+    L(me_obj.outputs[0], me_info.inputs["Object"])
+    L(me_info.outputs["Scale"], me_abs.inputs[0])
+    L(me_abs.outputs["Vector"], me_avg.inputs[0])
+    L(gi.outputs["Depth"], depth_own.inputs[0])
+    L(me_avg.outputs["Value"], depth_own.inputs[1])
+    L(gi.outputs["Softness"], soft_own.inputs[0])
+    L(me_avg.outputs["Value"], soft_own.inputs[1])
     L(gi.outputs["Geometry"], sub.inputs[0])
     L(gi.outputs["Detail"], sub.inputs["Level"])
     L(gi.outputs["Presser"], info.inputs["Object"])
@@ -1116,7 +1166,7 @@ def _press_group():
         L(vec_out, signed.inputs[1])
         L(signed.outputs["Value"], behind.inputs[0])
         L(prox.outputs["Distance"], close.inputs[0])
-        L(gi.outputs["Softness"], close.inputs[1])
+        L(soft_own.outputs[0], close.inputs[1])
         L(behind.outputs[0], inside.inputs[0])
         L(close.outputs[0], inside.inputs[1])
         L(inside.outputs[0], outside.inputs[1])
@@ -1128,9 +1178,9 @@ def _press_group():
             ng.nodes.remove(n)
         side = side_n = pos = away = signed = behind = close = inside = outside = eff = None
         L(prox.outputs["Distance"], fall.inputs["Value"])
-    L(gi.outputs["Softness"], fall.inputs["From Max"])
+    L(soft_own.outputs[0], fall.inputs["From Max"])
     L(fall.outputs["Result"], deep.inputs[0])
-    L(gi.outputs["Depth"], deep.inputs[1])
+    L(depth_own.outputs[0], deep.inputs[1])
     L(deep.outputs[0], inward.inputs[0])
     L(normal.outputs["Normal"], scale.inputs["Vector"])
     L(inward.outputs[0], scale.inputs["Scale"])
@@ -1141,6 +1191,8 @@ def _press_group():
                                       signed, behind, close, inside, outside, eff, fall, deep,
                                       inward, normal, scale, setp, go) if n is not None):
         n.location = (220 * i, 0)
+    for i, n in enumerate((me_obj, me_info, me_abs, me_avg, depth_own, soft_own)):
+        n.location = (220 * i, -420)
     return ng
 
 
@@ -1159,10 +1211,85 @@ def _world_coords(o, me=None):
     return co @ m[:3, :3].T + m[:3, 3]
 
 
-def _press_measure(obj, presser):
+def _press_earlier(obj, presser):
+    """V12 press-ins already on `obj` by this same presser: running the step again replaces
+    them instead of stacking a second set of dents (and lowering the pieces twice)."""
+    out = []
+    for m in obj.modifiers:
+        if m.type != 'NODES' or not _is_press_group(m.node_group):
+            continue
+        try:
+            if _gn_get(m, _press_input_ids(m.node_group)["Presser"]) == presser:
+                out.append(m)
+        except Exception:
+            pass
+    return out
+
+
+def _press_sunk(obj, mod):
+    """How far an earlier press-in lowered the pieces. Recorded on the surface object from
+    0.20.1; before that (0.20.0) the pieces were lowered by exactly the Depth it was given."""
+    rec = obj.get("v12_press_sunk")
+    if rec is not None and mod.name in rec.keys():
+        return float(rec[mod.name]), True
+    try:
+        return float(_gn_get(mod, _press_input_ids(mod.node_group)["Depth"])), False
+    except Exception:
+        return 0.0, False
+
+
+def _press_record(obj, mod_name, sunk):
+    rec = obj.get("v12_press_sunk")
+    if rec is None:
+        obj["v12_press_sunk"] = {}
+        rec = obj["v12_press_sunk"]
+    rec[mod_name] = float(sunk)
+
+
+def _press_forget(obj, mod_name):
+    rec = obj.get("v12_press_sunk")
+    if rec is not None and mod_name in rec.keys():
+        del rec[mod_name]
+
+
+def _press_move_pieces(obj, presser, pieces, amount, reach, outward):
+    """Move each piece of `presser` that rests on `obj` by `amount` along the surface's normal
+    where it is nearest: inward to lower it into its dent, outward to lift it back out.
+    The surface as it is evaluated now. -> how many pieces moved."""
+    import numpy as np
+    from mathutils.bvhtree import BVHTree
+    dg = bpy.context.evaluated_depsgraph_get()
+    tree = BVHTree.FromObject(obj, dg)
+    mw, mw_inv = obj.matrix_world, obj.matrix_world.inverted()
+    nmat = mw_inv.transposed().to_3x3()
+    world = _world_coords(presser)
+    local = np.empty(len(presser.data.vertices) * 3)
+    presser.data.vertices.foreach_get("co", local)
+    local = local.reshape(-1, 3)
+    to_local = np.array(presser.matrix_world.inverted().to_3x3())
+    sign = 1.0 if outward else -1.0
+    moved = 0
+    for vs in pieces:
+        c = world[vs].mean(axis=0)
+        loc, n, _, _ = tree.find_nearest(mw_inv @ Vector(c))
+        if loc is None:
+            continue
+        if ((mw @ loc) - Vector(c)).length > reach + float(np.ptp(world[vs], axis=0).max()) / 2:
+            continue   # not resting on this surface
+        nw = (nmat @ n).normalized()
+        local[vs] += to_local @ (sign * np.array(nw) * amount)
+        moved += 1
+    presser.data.vertices.foreach_set("co", local.ravel())
+    presser.data.update()
+    return moved
+
+
+def _press_measure(obj, presser, replacing=()):
     """Main thread. Sizes that decide the automatic depth, softness and detail:
     thickness of the presser's pieces (median of each piece's smallest side), the surface's
-    median edge length and face count, with any earlier press-in turned off."""
+    median edge length and face count, and the room beneath it, with every earlier press-in
+    turned off. Earlier press-ins in `replacing` don't count towards the detail already
+    added (they are about to be removed)."""
     import numpy as np
     pieces = _loose_pieces(presser) or [list(range(len(presser.data.polygons)))]
     world = _world_coords(presser)
@@ -1185,14 +1312,15 @@ def _press_measure(obj, presser):
     if t <= 1e-6:   # flat pieces (decals, planes): go by their size instead
         sizes = [float(np.ptp(world[vs], axis=0).max()) for vs in piece_verts]
         t = 0.2 * float(np.median(sizes)) if sizes else 0.01
-    off = [m for m in obj.modifiers if m.type == 'NODES' and m.node_group is not None and
-           m.node_group.get("v12_press") == 1 and m.show_viewport]
+    off = [m for m in obj.modifiers if m.type == 'NODES' and _is_press_group(m.node_group)
+           and m.show_viewport]
     prior = 0   # the detail earlier press-ins already add: the levels of each one multiply
     for m in off:
-        try:
-            prior += int(_gn_get(m, _press_input_ids(m.node_group)["Detail"]))
-        except Exception:
-            pass
+        if m not in replacing:
+            try:
+                prior += int(_gn_get(m, _press_input_ids(m.node_group)["Detail"]))
+            except Exception:
+                pass
         m.show_viewport = False
     try:
         _view_layer().update()
@@ -1209,10 +1337,13 @@ def _press_measure(obj, presser):
                 if len(ed) else 0.0
         finally:
             ev.to_mesh_clear()
+        # the room beneath the surface as it was before any dent (0.20.0 measured it with
+        # earlier dents on, which made a second press-in's room look smaller than it is)
+        gap, under = _press_room(obj, presser, piece_verts, world, t)
     finally:
         for m in off:
             m.show_viewport = True
-    gap, under = _press_room(obj, presser, piece_verts, world, t)
+        _view_layer().update()
     return {"pieces": piece_verts, "thickness": t, "faces": faces, "edge": edge,
             "prior": prior, "gap": gap, "under": under}
 
@@ -1266,9 +1397,10 @@ def _press_room(obj, presser, piece_verts, world, t):
 
 
 def _press_settings(meas, depth=0.0, softness=0.0):
-    """Automatic values: dents 40% of a piece's thickness deep, soft edges reaching as far as
-    it is thick, and enough smooth subdivision that the soft edge spans four of the surface's
-    edges (fewer makes a groove's outline jagged) — within PRESS_FACE_LIMIT faces."""
+    """Automatic values: dents 40% of a piece's thickness deep, soft edges reaching
+    PRESS_SOFT_SHARE of its thickness beyond it, and enough smooth subdivision that a piece
+    spans four of the surface's edges and its soft edge two (fewer makes a groove's outline
+    jagged) — within PRESS_FACE_LIMIT faces."""
     t = meas["thickness"]
     gap = meas.get("gap")
     notes = []
@@ -1281,17 +1413,19 @@ def _press_settings(meas, depth=0.0, softness=0.0):
     elif gap is not None and depth > 0.8 * gap:
         notes.append(f"dents {depth * 1000:.3g} mm deep reach '{meas.get('under', '')}' beneath "
                      f"({gap * 1000:.3g} mm in), so it may show through")
-    softness = softness or t
-    want_edge = max(1e-6, min(t, softness) / 4)
+    softness = softness or PRESS_SOFT_SHARE * t
+    want_edge = max(1e-6, min(t / 4, softness / 2))
     prior = meas.get("prior", 0)   # an earlier press-in on this surface already subdivides
     level = 0
     while level < 6 and meas["edge"] / (2 ** (prior + level)) > want_edge:
         level += 1
     while level and meas["faces"] * 4 ** (prior + level) > PRESS_FACE_LIMIT:
         level -= 1
-        if not any("coarse" in n for n in notes):
-            notes.append("the surface can't be made fine enough for these dents within "
-                         f"{PRESS_FACE_LIMIT:,} faces, so they will look coarse")
+    got = meas["edge"] / (2 ** (prior + level))
+    if got > 1.5 * want_edge:   # a little short of the aim doesn't show; this much does
+        notes.append(f"the surface can't be made fine enough for these dents within "
+                     f"{PRESS_FACE_LIMIT:,} faces (its edges {got * 1000:.3g} mm, against "
+                     f"{want_edge * 1000:.3g} mm wanted), so they will look coarse")
     return depth, softness, level, notes
 
 
@@ -1302,12 +1436,28 @@ def _press_check(obj_name, presser_name, depth, softness):
         return []
     if o.type != 'MESH' or pr.type != 'MESH':
         return []
-    meas = _press_measure(o, pr)
+    earlier = _press_earlier(o, pr)
+    meas = _press_measure(o, pr, replacing=earlier)
     d, s, level, notes = _press_settings(meas, depth, softness)
     total = meas["faces"] * 4 ** (meas["prior"] + level)
     out = [f"{len(meas['pieces'])} piece(s) of '{pr.name}', about {meas['thickness'] * 1000:.3g} "
            f"mm thick: dents {d * 1000:.3g} mm deep with soft edges {s * 1000:.3g} mm wide; "
            f"'{o.name}' smoothly subdivided {level}x more ({total:,} faces)"]
+    for m in earlier:
+        sunk, recorded = _press_sunk(o, m)
+        if recorded:
+            out.append(f"replaces the earlier press-in '{m.name}' by '{pr.name}': its dents are "
+                       f"removed and the pieces lifted back {sunk * 1000:.3g} mm first")
+        else:
+            out.append(f"replaces the earlier press-in '{m.name}' by '{pr.name}' (made by V12 "
+                       f"0.20.0, which got the dents' size wrong on scaled models): its dents are "
+                       f"removed and the pieces lifted back by its Depth, {sunk * 1000:.3g} mm, "
+                       "before pressing in again. Unsure if that Depth was edited by hand since: "
+                       "waits for your approval (Ctrl+Z on that earlier run is the exact undo)")
+    sc = o.matrix_world.to_scale()
+    if max(abs(x) for x in sc) > 1.02 * min(abs(x) for x in sc):
+        out.append(f"'{o.name}' is scaled unevenly in the scene ({sc.x:.3g}, {sc.y:.3g}, "
+                   f"{sc.z:.3g}): the dents' sizes are only approximate")
     for m in o.modifiers:
         if m.type == 'BOOLEAN' and getattr(m, "object", None) == pr:
             out.append(f"'{o.name}' still has the boolean cut '{m.name}' by '{pr.name}': remove "
@@ -1349,8 +1499,39 @@ def t_press_into(a, st):
         raise ToolError("An object can't be pressed into itself")
     _require_mesh(obj)
     _require_mesh(pr)
+    can_move = pr.data.users == 1 and pr.data.shape_keys is None
+    notes = []
+    # 0. an earlier press-in by the same presser is replaced, not stacked: its dents go and
+    #    its pieces are lifted back out first, so they aren't lowered twice
+    earlier = _press_earlier(obj, pr)
+    if earlier:
+        lift = 0.0
+        names = []
+        for m in earlier:
+            sunk_m, _ = _press_sunk(obj, m)
+            lift += sunk_m
+            names.append(m.name)
+            # flat again but still subdivided: the very surface the pieces were lowered along,
+            # so lifting them retraces the same normals
+            try:
+                _gn_set(m, _press_input_ids(m.node_group)["Depth"], 0.0)
+            except Exception:
+                pass
+        _view_layer().update()
+        back = 0
+        if lift > 0 and can_move:
+            pre = _press_measure(obj, pr)
+            back = _press_move_pieces(obj, pr, pre["pieces"], lift,
+                                      2 * pre["thickness"] + lift, outward=True)
+        for m in earlier:
+            _press_forget(obj, m.name)
+            obj.modifiers.remove(m)
+        _view_layer().update()
+        notes.append(f"replaced the earlier press-in {', '.join(repr(n) for n in names)}"
+                     + (f": {back} pieces lifted back {lift * 1000:.3g} mm first" if back else ""))
     meas = _press_measure(obj, pr)
-    depth, soft, level, notes = _press_settings(meas, a["depth"], a["softness"])
+    depth, soft, level, more = _press_settings(meas, a["depth"], a["softness"])
+    notes += more
     total = meas["faces"] * 4 ** (meas["prior"] + level)
     if total > PRESS_FACE_LIMIT:
         raise ToolError(f"Refused: '{obj.name}' already has {meas['faces']:,} faces; pressing "
@@ -1383,28 +1564,10 @@ def t_press_into(a, st):
         elif pr.data.shape_keys is not None:
             notes.append(f"pieces not lowered: '{pr.name}' has shape keys")
         else:
-            dg = bpy.context.evaluated_depsgraph_get()
-            tree = BVHTree.FromObject(obj, dg)
-            mw, mw_inv = obj.matrix_world, obj.matrix_world.inverted()
-            nmat = mw_inv.transposed().to_3x3()
-            local = np.empty(len(pr.data.vertices) * 3)
-            pr.data.vertices.foreach_get("co", local)
-            local = local.reshape(-1, 3)
-            to_local = np.array(pr.matrix_world.inverted().to_3x3())
-            reach = meas["thickness"] + soft
-            for vs in meas["pieces"]:
-                c = world[vs].mean(axis=0)
-                loc, n, _, _ = tree.find_nearest(mw_inv @ Vector(c))
-                if loc is None:
-                    continue
-                if ((mw @ loc) - Vector(c)).length > reach + float(np.ptp(world[vs], axis=0)
-                                                                    .max()) / 2:
-                    continue   # not resting on this surface
-                nw = (nmat @ n).normalized()
-                local[vs] += to_local @ (-np.array(nw) * depth)
-                sunk += 1
-            pr.data.vertices.foreach_set("co", local.ravel())
-            pr.data.update()
+            sunk = _press_move_pieces(obj, pr, meas["pieces"], depth,
+                                      2 * meas["thickness"] + soft, outward=False)
+    # remembered, so running the step again can lift them back out before pressing anew
+    _press_record(obj, mod.name, depth if sunk else 0.0)
     # 3. the dents
     _gn_set(mod, ids["Depth"], float(depth))
     shown = ""
