@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 20, 1),
+    "version": (0, 21, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -61,7 +61,7 @@ import zlib
 
 import bmesh
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Euler, Matrix, Vector
 
 
 # =============================================================================
@@ -476,7 +476,16 @@ def t_add_primitive(a, st):
     _link(obj)
     obj.location = a["location"]
     _select_only(obj)
-    return f"Created {shape.replace('_', ' ')} '{obj.name}' ({s:g} m)", obj
+    return f"Created {shape.replace('_', ' ')} '{obj.name}' ({s * _scene_unit():g} m)", obj
+
+
+def _set_world_location(obj, loc):
+    """Place an object's origin at a point in the scene, whatever it hangs from (0.20 set the
+    position in its parent's space: on an import under a scaled root it landed far away)."""
+    mw = obj.matrix_world.copy()
+    mw.translation = Vector(loc)
+    obj.matrix_world = mw
+    _view_layer().update()
 
 
 @tool("move_object", "modeling", "transform",
@@ -489,8 +498,9 @@ def t_add_primitive(a, st):
 def t_move(a, st):
     obj = a["object"]
     v = Vector(a["location"])
-    obj.location = obj.location + v if a["relative"] else v
-    return f"Moved '{obj.name}' to {tuple(round(x, 3) for x in obj.location)}", obj
+    _set_world_location(obj, obj.matrix_world.translation + v if a["relative"] else v)
+    w = obj.matrix_world.translation
+    return f"Moved '{obj.name}' to {tuple(round(x, 3) for x in w)}", obj
 
 
 @tool("rotate_object", "modeling", "transform",
@@ -501,12 +511,25 @@ def t_move(a, st):
           "relative": P_bool("true = rotate BY this amount, false = set this rotation", True),
       })
 def t_rotate(a, st):
+    """About the scene's own X, Y and Z, around the object's origin (0.20 turned the object about
+    its parent's axes, which an import's root has turned)."""
     obj = a["object"]
-    obj.rotation_mode = 'XYZ'
-    r = Vector([math.radians(d) for d in a["rotation_degrees"]])
-    obj.rotation_euler = (Vector(obj.rotation_euler) + r) if a["relative"] else r
-    deg = tuple(round(math.degrees(x), 1) for x in obj.rotation_euler)
-    return f"Rotated '{obj.name}' to {deg} degrees", obj
+    R = Euler([math.radians(d) for d in a["rotation_degrees"]], 'XYZ').to_matrix().to_4x4()
+    mw = obj.matrix_world.copy()
+    t = mw.translation.copy()
+    if a["relative"]:
+        new = Matrix.Translation(t) @ R @ Matrix.Translation(-t) @ mw
+    else:
+        loc, _, sca = mw.decompose()
+        new = Matrix.LocRotScale(loc, R.to_quaternion(), sca)
+    obj.matrix_world = new
+    _view_layer().update()
+    deg = tuple(round(math.degrees(x), 1) for x in obj.matrix_world.to_euler('XYZ'))
+    note = ""
+    if obj.parent is not None and _uneven(obj.parent):
+        note = (f" (approximate: '{obj.parent.name}' is scaled unevenly, and a turn under it "
+                "would need a slant Blender's objects can't hold)")
+    return f"Rotated '{obj.name}' to {deg} degrees{note}", obj
 
 
 @tool("scale_object", "modeling", "transform",
@@ -533,8 +556,16 @@ def _own_scale(obj):
     return k if k > 1e-9 else 1.0
 
 
+def _uneven(obj):
+    sc = [abs(x) for x in obj.matrix_world.to_scale()]
+    return max(sc) > 1.02 * min(sc)
+
+
 def _scale_note(obj):
     k = _own_scale(obj)
+    if _uneven(obj):
+        return (f"; '{obj.name}' is scaled unevenly in the scene, so the size is only right on "
+                "average: Blender's modifier keeps one size in the object's own units")
     return "" if abs(k - 1) < 1e-3 else f"; '{obj.name}' is scaled {k:.4g}x in the scene, " \
                                         "so its modifier holds that size divided by it"
 
@@ -554,7 +585,7 @@ def t_bevel(a, st):
     m.width = a["width"] / _own_scale(obj)
     m.segments = a["segments"]
     m.limit_method = 'ANGLE'
-    return (f"Bevel on '{obj.name}' (width {a['width']:g} m, {a['segments']} segments"
+    return (f"Bevel on '{obj.name}' (width {a['width'] * _scene_unit():g} m, {a['segments']} segments"
             f"{_scale_note(obj)})"), obj
 
 
@@ -622,7 +653,7 @@ def t_solidify(a, st):
     _require_mesh(obj)
     m = obj.modifiers.new("Solidify", 'SOLIDIFY')
     m.thickness = a["thickness"] / _own_scale(obj)
-    return f"Solidify {a['thickness']:g} m on '{obj.name}'{_scale_note(obj)}", obj
+    return f"Solidify {a['thickness'] * _scene_unit():g} m on '{obj.name}'{_scale_note(obj)}", obj
 
 
 @tool("set_shading", "modeling", "shading",
@@ -668,7 +699,12 @@ def t_set_dimensions(a, st):
     to_world = [max(range(3), key=lambda j: abs(rot.col[i][j])) for i in range(3)]
     if sorted(to_world) != [0, 1, 2]:
         to_world = [0, 1, 2]  # odd angle: fall back to the object's own axes
-    local = Vector(obj.dimensions)
+    # its size in the scene along each of its own axes, parents' scale included (0.20 read
+    # obj.dimensions, which leaves out the parents: an import's root made sizes 17x off)
+    mw3 = obj.matrix_world.to_3x3()
+    bb = [Vector(c) for c in obj.bound_box]
+    local = Vector([(max(c[i] for c in bb) - min(c[i] for c in bb)) * mw3.col[i].length
+                    for i in range(3)])
     cur = [0.0, 0.0, 0.0]
     for i in range(3):
         cur[to_world[i]] = local[i]
@@ -689,10 +725,12 @@ def t_set_dimensions(a, st):
                 raise ToolError(f"'{obj.name}' is flat along {'XYZ'[i]}, so it can't be "
                                 "given a size there — use add_solidify for thickness")
             new[i] = want[i]
-    obj.dimensions = [new[to_world[i]] for i in range(3)]
+    for i in range(3):
+        if local[i] > 1e-12:
+            obj.scale[i] = obj.scale[i] * new[to_world[i]] / local[i]
     _view_layer().update()
     lo, hi = _world_bbox(obj)
-    d = tuple(round(x, 3) for x in (hi - lo))
+    d = tuple(round(x * _scene_unit(), 3) for x in (hi - lo))
     return f"'{obj.name}' is now {d[0]} x {d[1]} x {d[2]} m (width x length x height)", obj
 
 
@@ -1408,11 +1446,11 @@ def _press_settings(meas, depth=0.0, softness=0.0):
         depth = 0.4 * t
         if gap is not None and depth > 0.6 * gap:   # leave room above what is beneath
             depth = 0.6 * gap
-            notes.append(f"dents kept to {depth * 1000:.3g} mm so they don't reach "
-                         f"'{meas.get('under', '')}' beneath ({gap * 1000:.3g} mm in)")
+            notes.append(f"dents kept to {depth * _scene_unit() * 1000:.3g} mm so they don't reach "
+                         f"'{meas.get('under', '')}' beneath ({gap * _scene_unit() * 1000:.3g} mm in)")
     elif gap is not None and depth > 0.8 * gap:
-        notes.append(f"dents {depth * 1000:.3g} mm deep reach '{meas.get('under', '')}' beneath "
-                     f"({gap * 1000:.3g} mm in), so it may show through")
+        notes.append(f"dents {depth * _scene_unit() * 1000:.3g} mm deep reach '{meas.get('under', '')}' beneath "
+                     f"({gap * _scene_unit() * 1000:.3g} mm in), so it may show through")
     softness = softness or PRESS_SOFT_SHARE * t
     want_edge = max(1e-6, min(t / 4, softness / 2))
     prior = meas.get("prior", 0)   # an earlier press-in on this surface already subdivides
@@ -1424,8 +1462,8 @@ def _press_settings(meas, depth=0.0, softness=0.0):
     got = meas["edge"] / (2 ** (prior + level))
     if got > 1.5 * want_edge:   # a little short of the aim doesn't show; this much does
         notes.append(f"the surface can't be made fine enough for these dents within "
-                     f"{PRESS_FACE_LIMIT:,} faces (its edges {got * 1000:.3g} mm, against "
-                     f"{want_edge * 1000:.3g} mm wanted), so they will look coarse")
+                     f"{PRESS_FACE_LIMIT:,} faces (its edges {got * _scene_unit() * 1000:.3g} mm, against "
+                     f"{want_edge * _scene_unit() * 1000:.3g} mm wanted), so they will look coarse")
     return depth, softness, level, notes
 
 
@@ -1434,6 +1472,8 @@ def _press_check(obj_name, presser_name, depth, softness):
     o, pr = _find_object(obj_name), _find_object(presser_name)
     if o is None or pr is None:
         return []
+    u = _scene_unit()           # the planner's metres, in this scene's units (as run_step does)
+    depth, softness = (depth or 0.0) / u, (softness or 0.0) / u
     if o.type != 'MESH' or pr.type != 'MESH':
         return []
     earlier = _press_earlier(o, pr)
@@ -1441,17 +1481,17 @@ def _press_check(obj_name, presser_name, depth, softness):
     d, s, level, notes = _press_settings(meas, depth, softness)
     total = meas["faces"] * 4 ** (meas["prior"] + level)
     out = [f"{len(meas['pieces'])} piece(s) of '{pr.name}', about {meas['thickness'] * 1000:.3g} "
-           f"mm thick: dents {d * 1000:.3g} mm deep with soft edges {s * 1000:.3g} mm wide; "
+           f"mm thick: dents {d * _scene_unit() * 1000:.3g} mm deep with soft edges {s * _scene_unit() * 1000:.3g} mm wide; "
            f"'{o.name}' smoothly subdivided {level}x more ({total:,} faces)"]
     for m in earlier:
         sunk, recorded = _press_sunk(o, m)
         if recorded:
             out.append(f"replaces the earlier press-in '{m.name}' by '{pr.name}': its dents are "
-                       f"removed and the pieces lifted back {sunk * 1000:.3g} mm first")
+                       f"removed and the pieces lifted back {sunk * _scene_unit() * 1000:.3g} mm first")
         else:
             out.append(f"replaces the earlier press-in '{m.name}' by '{pr.name}' (made by V12 "
                        f"0.20.0, which got the dents' size wrong on scaled models): its dents are "
-                       f"removed and the pieces lifted back by its Depth, {sunk * 1000:.3g} mm, "
+                       f"removed and the pieces lifted back by its Depth, {sunk * _scene_unit() * 1000:.3g} mm, "
                        "before pressing in again. Unsure if that Depth was edited by hand since: "
                        "waits for your approval (Ctrl+Z on that earlier run is the exact undo)")
     sc = o.matrix_world.to_scale()
@@ -1528,7 +1568,7 @@ def t_press_into(a, st):
             obj.modifiers.remove(m)
         _view_layer().update()
         notes.append(f"replaced the earlier press-in {', '.join(repr(n) for n in names)}"
-                     + (f": {back} pieces lifted back {lift * 1000:.3g} mm first" if back else ""))
+                     + (f": {back} pieces lifted back {lift * _scene_unit() * 1000:.3g} mm first" if back else ""))
     meas = _press_measure(obj, pr)
     depth, soft, level, more = _press_settings(meas, a["depth"], a["softness"])
     notes += more
@@ -1554,8 +1594,8 @@ def t_press_into(a, st):
         if gap is not None and depth > 0.6 * gap:
             depth = 0.6 * gap
             notes = [n for n in notes if not n.startswith("dents kept to")]
-            notes.append(f"dents kept to {depth * 1000:.3g} mm so they don't reach '{under}' "
-                         f"beneath ({gap * 1000:.3g} mm in)")
+            notes.append(f"dents kept to {depth * _scene_unit() * 1000:.3g} mm so they don't reach '{under}' "
+                         f"beneath ({gap * _scene_unit() * 1000:.3g} mm in)")
     # 2. lower each piece into the surface, along the surface's normal where it is nearest
     sunk = 0
     if a["sink"]:
@@ -1579,8 +1619,8 @@ def t_press_into(a, st):
             getattr(m, "object", None) == pr]
     if left:
         notes.append(f"the boolean cut '{left[0]}' by '{pr.name}' is still on '{obj.name}'")
-    msg = (f"'{pr.name}' pressed into '{obj.name}': dents {depth * 1000:.3g} mm deep, soft "
-           f"edges {soft * 1000:.3g} mm, detail {level} ({total:,} faces)"
+    msg = (f"'{pr.name}' pressed into '{obj.name}': dents {depth * _scene_unit() * 1000:.3g} mm deep, soft "
+           f"edges {soft * _scene_unit() * 1000:.3g} mm, detail {level} ({total:,} faces)"
            + (f"; {sunk} of {len(meas['pieces'])} pieces lowered into them" if a["sink"] else "")
            + shown + ". Depth, Softness and Detail are on its 'Press In' modifier")
     return msg + (f" ({'; '.join(notes)})" if notes else ""), obj
@@ -4749,7 +4789,7 @@ def t_bind(a, st):
         raise ToolError(f"'{arm.name}' is not an armature")
     _select_only(mesh, arm, active=arm)
     with _override(active=arm, selected=[mesh, arm]):
-        bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+        bpy.ops.object.parent_set(type='ARMATURE_AUTO', keep_transform=True)
     if mesh.parent != arm:
         raise ToolError("Blender could not bind the mesh (check the console)")
     groups = len(mesh.vertex_groups)
@@ -4776,12 +4816,15 @@ def t_bind(a, st):
       })
 def t_keyframe(a, st):
     obj, ch, v = a["object"], a["channel"], a["value"]
-    if ch == "location":
-        obj.location = v
+    if ch == "location":          # a position in the scene, whatever the object hangs from
+        _set_world_location(obj, v)
         path = "location"
-    elif ch == "rotation":
+    elif ch == "rotation":        # a turn in the scene's own axes
         obj.rotation_mode = 'XYZ'
-        obj.rotation_euler = [math.radians(x) for x in v]
+        loc, _, sca = obj.matrix_world.decompose()
+        q = Euler([math.radians(x) for x in v], 'XYZ').to_quaternion()
+        obj.matrix_world = Matrix.LocRotScale(loc, q, sca)
+        _view_layer().update()
         path = "rotation_euler"
     else:
         obj.scale = [max(1e-4, x) for x in v]
@@ -4874,7 +4917,10 @@ _CLOTH = {
 def t_cloth(a, st):
     obj = a["object"]
     _require_mesh(obj)
-    m = obj.modifiers.new("Cloth", 'CLOTH')
+    m = next((x for x in obj.modifiers if x.type == 'CLOTH'), None)
+    again = m is not None            # Blender allows one cloth per object
+    if m is None:
+        m = obj.modifiers.new("Cloth", 'CLOTH')
     s, p = m.settings, _CLOTH[a["fabric"]]
     s.quality = a["quality"]
     s.mass = p["mass"]
@@ -4882,7 +4928,8 @@ def t_cloth(a, st):
     s.compression_stiffness = p["compression"]
     s.shear_stiffness = p["shear"]
     s.bending_stiffness = p["bending"]
-    msg = f"Cloth ({a['fabric']}) on '{obj.name}'"
+    msg = (f"'{obj.name}' was already cloth; its settings are now {a['fabric']}" if again
+           else f"Cloth ({a['fabric']}) on '{obj.name}'")
     has_subdiv = any(md.type in ('SUBSURF', 'MULTIRES') for md in obj.modifiers)
     if len(obj.data.vertices) < 100 and not has_subdiv:
         msg += " — tip: subdivide it first, cloth needs many vertices to fold"
@@ -4898,6 +4945,13 @@ def t_collision(a, st):
     if not any(m.type == 'COLLISION' for m in obj.modifiers):
         obj.modifiers.new("Collision", 'COLLISION')
     return f"Collision on '{obj.name}'", obj
+
+
+def _fluid_modifier(obj):
+    """The object's fluid modifier, made if it has none (Blender allows one per object; 0.20
+    crashed when a fluid step ran twice)."""
+    m = next((x for x in obj.modifiers if x.type == 'FLUID'), None)
+    return m if m is not None else obj.modifiers.new("Fluid", 'FLUID')
 
 
 def _fluid_domains():
@@ -4920,7 +4974,7 @@ def _fluid_domains():
 def t_fluid_domain(a, st):
     obj = a["object"]
     _require_mesh(obj)
-    m = obj.modifiers.new("Fluid", 'FLUID')
+    m = _fluid_modifier(obj)
     m.fluid_type = 'DOMAIN'
     ds = m.domain_settings
     ds.domain_type = 'LIQUID' if a["domain_type"] == "liquid" else 'GAS'
@@ -4957,7 +5011,7 @@ def t_fluid_flow(a, st):
     if not domains:
         raise ToolError("No fluid domain in the scene yet — make a domain first "
                         "(e.g. 'make the big box a liquid domain')")
-    m = obj.modifiers.new("Fluid", 'FLUID')
+    m = _fluid_modifier(obj)
     m.fluid_type = 'FLOW'
     fs = m.flow_settings
     fs.flow_type = {"liquid": 'LIQUID', "smoke": 'SMOKE', "fire": 'FIRE',
@@ -4985,7 +5039,7 @@ def t_fluid_flow(a, st):
 def t_fluid_effector(a, st):
     obj = a["object"]
     _require_mesh(obj)
-    m = obj.modifiers.new("Fluid", 'FLUID')
+    m = _fluid_modifier(obj)
     m.fluid_type = 'EFFECTOR'
     m.effector_settings.effector_type = a["effector"].upper()
     return f"Fluid {a['effector']} effector on '{obj.name}'", obj
@@ -6434,7 +6488,7 @@ def t_animate_drive(a, st):
     how = ("the body and wheels follow the 'distance' curve live" if res["mode"] == "straight"
            else f"following the steering, it turns {abs(res['heading']):.0f}° "
                 f"{'left' if res['heading'] > 0 else 'right'} overall ({res['keys']} path keys)")
-    return (f"'{arm.name}' drives {abs(a['distance']):g} m "
+    return (f"'{arm.name}' drives {abs(a['distance']) * _scene_unit():g} m "
             f"{'forward' if a['distance'] > 0 else 'in reverse'} over {a['seconds']:g} s "
             f"(frames {start}–{start + frames}, 2 keys on its 'distance' curve"
             f"{', easing in and out' if a['ease'] else ', constant speed'}); {how}{end}"), arm
@@ -9827,6 +9881,16 @@ def t_change_setting(a, st):
         value = not value   # 'visibility on' for 'Disable in Viewports'
         shown = _show_value(s, value)
         notes.append(f"'{a.get('setting', '')}' read as '{s['name']}' {shown}")
+    obj_name0, kind0, _ = _owner_parts(key)
+    if (kind0 in ("modifier", "nodes") and s.get("sub") == "DISTANCE" and isinstance(value, float)
+            and _relative_factor(str(a.get("value", "")).strip().lower()) is None):
+        # "5 mm" is 5 mm in the scene; the modifier keeps it in the object's own units
+        # (0.20: on an import under a 17x root, "5 mm" became 85 mm)
+        held0 = _find_object(obj_name0)
+        k = (_own_scale(held0) if held0 is not None else 1.0) * _scene_unit()
+        if abs(k - 1.0) > 1e-9:
+            value = value / k
+            notes.append(f"{shown} in the scene = {value:.6g} in '{obj_name0}''s own units")
     was = _show_value(s)
     how, target = _owner_target(key)
     if how == "rna" and s["kind"] == "integer":
@@ -12515,6 +12579,190 @@ def _resolve_object(ref, st):
     return obj
 
 
+# Sizes the planner gives in metres, per tool: "len" a length, "vec" a position or offset,
+# "per" a density per metre, "loc" a vector that is a position only for the location channel,
+# "box" a density per metre only for box mapping, "parts" build_assembly's parts list.
+LENGTH_PARAMS = {
+    "add_primitive": {"size": "len", "location": "vec"},
+    "move_object": {"location": "vec"},
+    "add_bevel": {"width": "len"},
+    "add_solidify": {"thickness": "len"},
+    "set_dimensions": {"dimensions": "vec"},
+    "place_relative": {"gap": "len", "inset_front_back": "len", "inset_left_right": "len",
+                       "offset": "vec"},
+    "duplicate_object": {"offset": "vec"},
+    "press_into": {"depth": "len", "softness": "len"},
+    "set_procedural_material": {"scale": "per"},
+    "add_stripes": {"width": "len", "gap": "len"},
+    "apply_image_texture": {"scale": "box"},
+    "apply_library_texture": {"size": "len"},
+    "keyframe_transform": {"value": "loc"},
+    "add_light": {"location": "vec"},
+    "add_camera": {"location": "vec"},
+    "build_assembly": {"gap": "len", "parts": "parts"},
+    "import_asset": {"size": "len", "location": "vec"},
+    "animate_drive": {"distance": "len"},
+}
+# Tools whose effect is a file, not the scene: "nothing changed" doesn't apply.
+_OUTSIDE_SCENE = {"export_gltf", "render"}
+
+
+def _scene_unit():
+    """How many metres one Blender unit is in this scene (the scene's Unit Scale)."""
+    try:
+        u = float(_scene().unit_settings.scale_length)
+    except Exception:
+        u = 1.0
+    return u if u > 1e-9 else 1.0
+
+
+def _unit_words(u):
+    for k, w in ((1.0, "1 m"), (0.01, "1 cm"), (0.001, "1 mm"), (0.1, "10 cm"), (1000.0, "1 km")):
+        if abs(u - k) < 1e-9 * max(1.0, k):
+            return w
+    return f"{u:g} m"
+
+
+def _to_scene_units(tool_name, resolved):
+    """Metres -> Blender units, in place. -> True if this scene's units aren't metres. V12
+    measures and builds in Blender units; only what the planner gives in metres is converted
+    (0.20: a centimetre scene got every size 100 times too small)."""
+    u = _scene_unit()
+    spec = LENGTH_PARAMS.get(tool_name)
+    if abs(u - 1.0) < 1e-12 or not spec:
+        return False
+    for k, how in spec.items():
+        if k not in resolved or resolved[k] is None:
+            continue
+        v = resolved[k]
+        try:
+            if how == "len":
+                resolved[k] = float(v) / u
+            elif how == "vec" or (how == "loc" and resolved.get("channel") == "location"):
+                resolved[k] = [float(x) / u for x in v]
+            elif how == "per" or (how == "box" and resolved.get("mapping", "box") == "box"):
+                resolved[k] = float(v) * u
+            elif how == "parts":
+                out = []
+                for p in v:
+                    q = dict(p)
+                    for f in ("dimensions", "offset"):
+                        if isinstance(q.get(f), (list, tuple)):
+                            q[f] = [float(x) / u for x in q[f]]
+                    for f in ("inset_front_back", "inset_left_right"):
+                        if q.get(f) is not None:
+                            q[f] = float(q[f]) / u
+                    out.append(q)
+                resolved[k] = out
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _rna_print(struct):
+    """A comparable print of a struct's plain values (numbers, switches, options, names)."""
+    out = []
+    try:
+        props = struct.bl_rna.properties
+    except Exception:
+        return ()
+    for p in props:
+        ident = p.identifier
+        if ident == "rna_type" or p.type == 'COLLECTION':
+            continue
+        try:
+            v = getattr(struct, ident)
+        except Exception:
+            continue
+        if p.type == 'POINTER':
+            v = getattr(v, "name", None) if v is not None else None
+        elif getattr(p, "is_array", False) or (hasattr(v, "__len__") and not isinstance(v, str)):
+            try:
+                v = tuple(round(x, 6) if isinstance(x, float) else x for x in v)
+            except TypeError:
+                v = repr(v)
+        elif isinstance(v, float):
+            v = round(v, 6)
+        out.append((ident, v))
+    return tuple(out)
+
+
+def _keys_print(id_):
+    ad = getattr(id_, "animation_data", None)
+    act = ad.action if ad else None
+    if act is None:
+        return None
+    try:
+        fcs = list(act.fcurves)
+    except AttributeError:
+        fcs = [fc for layer in getattr(act, "layers", []) for strip in layer.strips
+               for bag in getattr(strip, "channelbags", []) for fc in bag.fcurves]
+    return tuple((fc.data_path, fc.array_index,
+                  tuple((round(k.co[0], 4), round(k.co[1], 6)) for k in fc.keyframe_points))
+                 for fc in fcs)
+
+
+def _state_print(deep):
+    """What a step could change, cheaply: every object's placement, modifiers, materials,
+    constraints and keys; the full shape of the objects it was given; the scene's settings
+    and how many of each kind of data there are."""
+    import numpy as np
+    sc = _scene()
+    objs = []
+    for o in sorted(sc.objects, key=lambda o: o.name):
+        mods = []
+        for m in o.modifiers:
+            extra = ()
+            if m.type == 'NODES':
+                try:
+                    extra = tuple(sorted((k, repr(m[k])) for k in m.keys()))
+                except Exception:
+                    pass
+            mods.append((m.name, _rna_print(m), extra))
+        p = [o.name, tuple(x for row in o.matrix_world for x in row),
+             o.parent.name if o.parent else "", o.hide_viewport, o.hide_render, o.hide_select,
+             o.display_type, tuple(sl.material.name if sl.material else "" for sl in o.material_slots),
+             tuple(mods), tuple(_rna_print(c) for c in o.constraints), _keys_print(o),
+             o.rigid_body.type if o.rigid_body else None]
+        if o.name in deep and o.type == 'MESH':
+            me = o.data
+            co = np.empty(len(me.vertices) * 3)
+            me.vertices.foreach_get("co", co)
+            p += [len(me.vertices), round(float(np.abs(co).sum()), 5),
+                  sum(1 for f in me.polygons if f.use_smooth), tuple(l.name for l in me.uv_layers),
+                  tuple(g.name for g in o.vertex_groups)]
+            if me.uv_layers.active is not None and len(me.loops):
+                uv = np.empty(len(me.loops) * 2)
+                me.uv_layers.active.data.foreach_get("uv", uv)
+                p.append(round(float(np.abs(uv).sum()), 5))
+        if o.type in ('LIGHT', 'CAMERA') and o.data is not None:
+            p.append(_rna_print(o.data))
+        if o.type == 'ARMATURE' and o.data is not None:
+            p += [len(o.data.bones), _keys_print(o.data)]
+        objs.append(tuple(p))
+    r = sc.render
+    scene = (sc.frame_start, sc.frame_end, r.fps, r.resolution_x, r.resolution_y, r.engine,
+             sc.unit_settings.scale_length, sc.world.name if sc.world else "",
+             sc.camera.name if sc.camera else "", sc.rigidbody_world is not None,
+             tuple(len(c) for c in (bpy.data.objects, bpy.data.meshes, bpy.data.materials,
+                                    bpy.data.node_groups, bpy.data.images, bpy.data.actions,
+                                    bpy.data.lights, bpy.data.cameras, bpy.data.armatures,
+                                    bpy.data.collections, bpy.data.curves)))
+    return tuple(objs), scene
+
+
+def _same_print(a, b, tol=1e-5):
+    """Two state prints equal, with numbers compared to a tolerance (float noise isn't change)."""
+    if isinstance(a, float) or isinstance(b, float):
+        try:
+            return abs(float(a) - float(b)) <= tol * max(1.0, abs(float(a)))
+        except (TypeError, ValueError):
+            return False
+    if isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)):
+        return len(a) == len(b) and all(_same_print(x, y, tol) for x, y in zip(a, b))
+    return a == b
+
+
 def run_step(tool_name, args, st):
     tdef = TOOLS[tool_name]
     resolved = {}
@@ -12529,7 +12777,29 @@ def run_step(tool_name, args, st):
             resolved[k] = _resolve_object(v, st)
         else:
             resolved[k] = v
+    converted = _to_scene_units(tool_name, resolved)
+    deep = set()
+    for v in resolved.values():
+        if isinstance(v, bpy.types.Object):
+            deep.add(v.name)
+            deep.update(c.name for c in v.children_recursive)
+    before = None
+    if tool_name not in _OUTSIDE_SCENE:
+        try:
+            before = _state_print(deep)
+        except Exception:
+            before = None
     msg, obj = tdef["fn"](resolved, st)
+    if before is not None:
+        try:
+            _view_layer().update()
+            if _same_print(_state_print(deep), before) and "already" not in msg.lower():
+                msg = msg.rstrip(".") + ". Nothing changed: it was already like this."
+        except Exception:
+            pass
+    if converted:
+        msg += (f" (this scene's unit is {_unit_words(_scene_unit())}; sizes were converted "
+                "from metres)")
     touched = st.setdefault("touched", [])
     for v in [obj, *(x for x in resolved.values() if isinstance(x, bpy.types.Object))]:
         if v is not None and v not in touched:
@@ -12620,7 +12890,7 @@ class V12Preferences(bpy.types.AddonPreferences):
         name="Local model", default="qwen3.8:27b",
         description="Exact Ollama model name, as shown by 'ollama list'. The default, "
                     "qwen3.8:27b (an 18 GB download), is the strongest local planner and needs "
-                    "about 24 GB of graphics memory; Test connections says whether it fits and "
+                    "about 22 GB of graphics memory; Test connections says whether it fits and "
                     "names a smaller model if it doesn't")
     keep_alive: bpy.props.StringProperty(
         name="Keep model loaded for", default="5m",
