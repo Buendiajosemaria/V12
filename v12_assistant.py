@@ -24,7 +24,7 @@ __author__ = "José Ortega"
 bl_info = {
     "name": "V12 Assistant (Local LLM + Jev)",
     "author": "José Ortega",
-    "version": (0, 21, 0),
+    "version": (0, 21, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > V12",
     "description": "Local LLM plans, Jev routes and gates, Blender executes typed tools",
@@ -244,7 +244,10 @@ CATEGORIES = {
         "camera": "Adding a new camera, framing an existing camera on an object from a "
                   "direction, or spreading all cameras around an object at distances that "
                   "suit their lenses.",
-        "settings": "Render engine, quality/samples and output resolution.",
+        "settings": "A render quality preset (preview / work in progress / final): engine, "
+                    "samples, noise threshold, denoising and resolution together. A single "
+                    "named render setting (the device, one sample count, transparent "
+                    "background) is 'adjust > setting'.",
         "output": "Actually rendering: the current frame or the whole animation to image files.",
     },
     "scene": {
@@ -5314,43 +5317,146 @@ def t_light_around(a, st):
             f"{note})"), target
 
 
+def _gpu_ready():
+    """True / False: whether Blender's preferences have a GPU set up for Cycles; None if that
+    can't be read (no Cycles add-on, no window)."""
+    try:
+        return bool(bpy.context.preferences.addons["cycles"].preferences.has_active_device())
+    except Exception:
+        return None
+
+
+def _engine_words(engine):
+    return {"CYCLES": "Cycles", "BLENDER_WORKBENCH": "Workbench"}.get(
+        engine, "EEVEE" if engine.startswith("BLENDER_EEVEE") else engine.title())
+
+
+def _render_words(sc=None):
+    """The render settings in one line, as the planner and the checks see them (0.21.1: the
+    planner saw only the engine, so 'maximum quality' had nothing to compare against)."""
+    sc = sc or _scene()
+    r = sc.render
+    eng = _engine_words(r.engine)
+    parts = []
+    if r.engine == 'CYCLES':
+        c = sc.cycles
+        gpu = _gpu_ready()
+        dev = "GPU Compute" if c.device == 'GPU' else "CPU"
+        dev += ("" if gpu is None else
+                " (a GPU is set up in Blender's preferences)" if gpu else
+                ", but no GPU is set up in Blender's preferences, so it renders on the CPU"
+                if c.device == 'GPU' else " (no GPU is set up in Blender's preferences)")
+        parts.append(f"Cycles on {dev}")
+        if c.use_adaptive_sampling:
+            thr = "automatic" if c.adaptive_threshold <= 0 else f"{c.adaptive_threshold:g}"
+            parts.append(f"render samples up to {c.samples} (noise threshold {thr}: each pixel "
+                         f"stops once it is that clean)")
+        else:
+            parts.append(f"render samples {c.samples} (fixed)")
+        parts.append(f"render denoising {'on' if c.use_denoising else 'off'}")
+        parts.append(f"viewport samples {c.preview_samples}")
+        try:
+            parts.append(f"light bounces up to {c.max_bounces}")
+        except AttributeError:
+            pass
+    else:
+        parts.append(eng)
+        try:
+            parts.append(f"render samples {sc.eevee.taa_render_samples}")
+        except AttributeError:
+            pass
+    parts.append(f"resolution {r.resolution_x}x{r.resolution_y} at "
+                 f"{r.resolution_percentage}%")
+    if r.film_transparent:
+        parts.append("transparent background")
+    return "; ".join(parts)
+
+
+def _set_if(changes, owner, attr, new, label, show=str):
+    """Set a value and note it as 'label old → new' (nothing noted when it already was)."""
+    old = getattr(owner, attr)
+    same = abs(old - new) < 1e-9 if isinstance(old, float) else old == new
+    if not same:
+        setattr(owner, attr, new)
+        changes.append(f"{label} {show(old)} → {show(new)}")
+
+
 @tool("render_settings", "rendering", "settings",
-      "Set the render engine, quality/samples and resolution from a quality preset.",
+      "Set up rendering from a quality preset: the render engine, samples, noise threshold "
+      "and denoising, and Cycles on the GPU when one is set up. 'final' only ever raises "
+      "quality: a value that is already better is kept. Resolution changes only when given.",
       params={
           "quality": P_choice("what the render is for", {
               "preview": "Quick look / test / draft: fast real-time EEVEE at half resolution.",
               "work_in_progress": "Reviewing lighting and materials: Cycles at 128 samples "
-                                  "with denoising.",
-              "final": "Final, high-quality, production or portfolio output: Cycles at "
-                       "1024 samples with denoising.",
+                                  "with denoising (fewer samples than now if more were set: "
+                                  "it is meant to be quick).",
+              "final": "Final, high-quality, maximum-quality, production or portfolio output: "
+                       "Cycles with at least 1024 samples, a noise threshold of 0.01 or finer "
+                       "and denoising; values already better are kept.",
           }, "work_in_progress"),
-          "resolution_x": P_int("width in pixels", 1920, 16, 16384),
-          "resolution_y": P_int("height in pixels", 1080, 16, 16384),
+          "resolution_x": P_int("width in pixels; 0 keeps the current width (give a size only "
+                                "when the user asks for one)", 0, 0, 16384),
+          "resolution_y": P_int("height in pixels; 0 keeps the current height", 0, 0, 16384),
       })
 def t_render_settings(a, st):
     sc, q = _scene(), a["quality"]
-    sc.render.resolution_x, sc.render.resolution_y = a["resolution_x"], a["resolution_y"]
+    r, ch, kept = sc.render, [], []
+    if a.get("resolution_x"):
+        _set_if(ch, r, "resolution_x", int(a["resolution_x"]), "width")
+    if a.get("resolution_y"):
+        _set_if(ch, r, "resolution_y", int(a["resolution_y"]), "height")
+    old_engine = r.engine
     if q == "preview":
         engine = _set_engine(sc, "eevee")
         try:
-            sc.eevee.taa_render_samples = 16
+            _set_if(ch, sc.eevee, "taa_render_samples", 16, "EEVEE samples")
         except Exception:
             pass
-        sc.render.resolution_percentage = 50
+        _set_if(ch, r, "resolution_percentage", 50, "resolution scale", lambda v: f"{v}%")
     else:
         engine = _set_engine(sc, "cycles")
-        sc.cycles.samples = 128 if q == "work_in_progress" else 1024
-        sc.cycles.use_denoising = True
-        sc.cycles.use_adaptive_sampling = True
-        sc.cycles.adaptive_threshold = 0.05 if q == "work_in_progress" else 0.01
-        sc.render.resolution_percentage = 100
-        try:
-            if bpy.context.preferences.addons["cycles"].preferences.has_active_device():
-                sc.cycles.device = 'GPU'
-        except Exception:
-            pass
-    return (f"{q.replace('_', ' ').title()} preset: {engine}, "
-            f"{a['resolution_x']}x{a['resolution_y']} @ {sc.render.resolution_percentage}%"), None
+        c = sc.cycles
+        if q == "work_in_progress":
+            _set_if(ch, c, "samples", 128, "render samples")
+            _set_if(ch, c, "use_adaptive_sampling", True, "noise threshold", lambda v: "on" if v else "off")
+            _set_if(ch, c, "adaptive_threshold", 0.05, "noise threshold", lambda v: f"{v:g}")
+            _set_if(ch, r, "resolution_percentage", 100, "resolution scale", lambda v: f"{v}%")
+        else:  # final: raise, never lower (0.21.1: 'maximum' took 4096 samples down to 1024)
+            if c.samples >= 1024:
+                kept.append(f"render samples {c.samples}")
+            else:
+                _set_if(ch, c, "samples", 1024, "render samples")
+            if c.use_adaptive_sampling and 0 < c.adaptive_threshold <= 0.01:
+                kept.append(f"noise threshold {c.adaptive_threshold:g}")
+            else:
+                if not c.use_adaptive_sampling:
+                    _set_if(ch, c, "use_adaptive_sampling", True, "noise threshold",
+                            lambda v: "on" if v else "off")
+                _set_if(ch, c, "adaptive_threshold", 0.01, "noise threshold",
+                        lambda v: "automatic" if v <= 0 else f"{v:g}")
+            if r.resolution_percentage >= 100:
+                kept.append(f"resolution scale {r.resolution_percentage}%")
+            else:
+                _set_if(ch, r, "resolution_percentage", 100, "resolution scale",
+                        lambda v: f"{v}%")
+        _set_if(ch, c, "use_denoising", True, "render denoising", lambda v: "on" if v else "off")
+        gpu = _gpu_ready()
+        if gpu:
+            _set_if(ch, c, "device", 'GPU', "device",
+                    lambda v: "GPU Compute" if v == 'GPU' else "CPU")
+        elif c.device != 'GPU':
+            ch.append("device stays CPU (" + ("no GPU is set up in Blender's preferences > "
+                                              "System" if gpu is False else
+                                              "couldn't check for a GPU") + ")")
+    if old_engine != engine:
+        ch.insert(0, f"engine {_engine_words(old_engine)} → {_engine_words(engine)}")
+    msg = f"{q.replace('_', ' ').capitalize()} preset: " + ("; ".join(ch) if ch else
+                                                            "every value was already set")
+    if kept:
+        msg += f" (kept, already better than the preset: {', '.join(kept)})"
+    msg += f". Now: {r.resolution_x}x{r.resolution_y} at {r.resolution_percentage}%"
+    return msg, None
 
 
 @tool("render", "rendering", "output",
@@ -8555,6 +8661,11 @@ on depth of field on Shot Camera", "Set the roughness of the material of Vase to
 on transparent background in the render settings". For 'twice as…' or '20% less' say "x2" or \
 "-20%". Never add a second modifier, light or material to change one that is there. "What \
 the objects this is about are made of" lists each object's modifiers and their values.
+- The scene's current render settings are listed under "render". Read them before changing \
+any: a step that asks for more quality, less noise or a faster render must not move a value \
+the other way, and a step that changes nothing ("turn on denoising" when it is already on) \
+should be left out. To render on the graphics card, ONE step: "Set the Cycles device to GPU \
+Compute".
 - To press one object softly into another's surface (sprinkles settled into icing, \
 pebbles pressed into sand, soft dents or grooves where they rest), ONE step: "Press \
 Sprinkles into Icing, leaving soft grooves". A boolean cut is for sharp-edged holes made by a \
@@ -9737,6 +9848,52 @@ def _ask_on_or_off(cfg, request, step, owner, s, usage):
     return float(ans.get("on", {}).get("noul", 0.5))
 
 
+_UP_WORDS = {"increase", "increased", "raise", "more", "higher", "maximize", "maximise",
+             "maximum", "max", "boost", "brighter", "brighten", "stronger", "bigger", "larger",
+             "double", "longer", "faster"}
+_DOWN_WORDS = {"decrease", "decreased", "lower", "reduce", "reduced", "less", "fewer", "dim",
+               "dimmer", "minimize", "minimise", "minimum", "min", "smaller", "weaker", "darker",
+               "darken", "halve", "shorter", "slower", "soften", "softer"}
+
+
+def _step_direction(text):
+    """'up' / 'down' when the step's words point one way only, else ''."""
+    w = set(re.findall(r"[a-z]+", (text or "").lower()))
+    up, down = bool(w & _UP_WORDS), bool(w & _DOWN_WORDS)
+    return "up" if up and not down else "down" if down and not up else ""
+
+
+def _goes_against(cfg, request, step, owner, s, newv, shown, usage, report):
+    """'Goes the way asked' (0.21.1): a number that moves against the step's own words
+    ('maximum quality' taking samples from 4096 to 1024) is put to Jev, which knows that a
+    lower noise threshold is MORE quality. Returns a note that makes the step wait, or ''."""
+    old = s.get("raw")
+    if s["kind"] not in ("number", "integer") or isinstance(old, bool) or \
+            not isinstance(old, (int, float)) or not isinstance(newv, (int, float)) or \
+            abs(newv - old) <= 1e-9 * max(1.0, abs(old)):
+        return ""
+    want = _step_direction(step)
+    moved = "up" if newv > old else "down"
+    if not want or want == moved:
+        return ""
+    report("Jev: does this go the way the step asks…")
+    what = owner.get("short") or owner["label"].split(" (")[0]
+    try:
+        ans = jev_ask(cfg, {"user_request": request, "this_step": step},
+                      {"way": {"type": "noul", "instructions":
+                               f"Changing '{s['name']}' of {what} from {_show_value(s)} to "
+                               f"{shown}: does that move the result the way this step asks "
+                               f"(for example, a LOWER noise threshold means LESS noise and "
+                               f"more quality; FEWER samples means more noise)?"}}, usage)
+        p = float(ans.get("way", {}).get("noul", 0.0))
+    except ServiceError:
+        p = 0.0
+    if p >= 0.5:
+        return ""
+    return (f"'{s['name']}' would go {moved} ({_show_value(s)} → {shown}), against what the "
+            f"step asks (Jev {p:.0%} that it fits): this step waits for your approval")
+
+
 def _prepare_setting(cfg, request, step, args, usage, report):
     """Planning: find the setting the step means (Jev chooses among the closest matches) and
     check the value against it, so the plan shows 'Width: 0.02 m -> 0.05 m' before it runs."""
@@ -9788,9 +9945,12 @@ def _prepare_setting(cfg, request, step, args, usage, report):
                           f"({p_on:.0%} on)")
         value = want
     try:
-        _, shown, vnotes = _parse_setting_value(s, value)
+        newv, shown, vnotes = _parse_setting_value(s, value)
     except ValueError as e:
         raise StepBlocked(f"'{s['name']}' can't take that value: {e}", step_args=args)
+    against = _goes_against(cfg, request, step, owner, s, newv, shown, usage, report)
+    if against:
+        vnotes = vnotes + [against]
     args = dict(args, owner=owner["key"], path=s["id"], value=value)
     notes = [f"'{words}' = {owner.get('short') or owner['label'].split(' (')[0]} > "
              f"{s['name']}: {_show_value(s)} → {shown} (Jev {share:.0%})"] + switch + vnotes
@@ -9900,6 +10060,9 @@ def t_change_setting(a, st):
     _apply_setting(key, sid, value)
     if s.get("off_by"):
         notes.append(f"it does nothing while '{s['off_by']}' is off")
+    if key == "|cycles" and sid == "device" and value == 'GPU' and _gpu_ready() is False:
+        notes.append("no GPU is set up in Blender's preferences > System > Cycles Render "
+                     "Devices, so Cycles still renders on the CPU until one is")
     obj_name, kind, name = _owner_parts(key)
     what = _KIND_WORDS.get(kind, kind) + (f" '{name}'" if name else "")
     if kind == "data":
@@ -10839,7 +11002,8 @@ def scene_snapshot():
            "object_count": len(allo), "objects": objs, "_dossier": dossier,
            "outliner": _outliner_lines(sc), "world": _world_words(sc),
            "frame_range": [sc.frame_start, sc.frame_end], "fps": round(_fps(), 3),
-           "render_engine": sc.render.engine, "_all_names": [o.name for o in allo],
+           "render_engine": sc.render.engine, "render": _render_words(sc),
+           "_all_names": [o.name for o in allo],
            "_parts": parts, "_top_of": top_of}
     if rigs:
         out["vehicle_rigs"] = rigs
@@ -10853,7 +11017,8 @@ def _llm_scene(scene, limit=40):
     """The snapshot as models see it: code-only keys removed and one short line per object
     (JSON with coordinate arrays costs the local model ~3x the tokens)."""
     out = {k: v for k, v in scene.items() if not k.startswith("_") and k not in
-           ("objects", "note") and not (k == "outliner" and not v)}
+           ("objects", "note") and not (k == "outliner" and not v)
+           and not (k == "render_engine" and scene.get("render"))}
     lines = []
     for o in scene["objects"][:limit]:
         line = f"{o['name']} ({o['type']}"
@@ -10928,6 +11093,12 @@ def jev_route(cfg, prompt, instr, scene, usage, exclude=()):
         if conf >= cfg["reject"]:
             confs.append(conf)
             return choice, None
+        # A close second 'unsupported' means this branch may be the wrong one: look elsewhere,
+        # as a clear 'unsupported' does (0.21.1: 'set the device to GPU' stopped at the
+        # render preset, 56% against 44%, and the setting tool was never asked).
+        p_none = dict(top).get("unsupported", 0.0)
+        if fallible and p_none >= 0.25 and "unsupported" in [k for k, _ in top[:2]]:
+            raise _NoFit(f"Probably no tool here ({label}: {_fmt_top(top)})")
         pair = [k for k, _ in top[:2] if k in options]
         if len(pair) == 2 and sum(pv for _, pv in top[:2]) >= 0.85:
             return None, pair
@@ -12079,6 +12250,8 @@ def scene_facts(focus=()):
                 dist = f", {(p - cc).length:.1f} m from {ref.name}"
             lines.append(f"- {li.name} ({li.data.type.lower()}, {li.data.energy:g} W) at "
                          f"({p.x:.1f}, {p.y:.1f}, {p.z:.1f}){dist}.")
+    lines.append(f"Render settings (read from Blender): {_render_words(sc)}.")
+    lines.append(f"World: {_world_words(sc)}.")
     return "\n".join(lines)
 
 
@@ -12659,9 +12832,13 @@ def _to_scene_units(tool_name, resolved):
     return True
 
 
-def _rna_print(struct):
-    """A comparable print of a struct's plain values (numbers, switches, options, names)."""
+def _rna_print(struct, depth=1):
+    """A comparable print of a struct's plain values (numbers, switches, options, names).
+    Settings held in a struct of their own (a cloth modifier's 'settings', a fluid domain's)
+    are printed too, `depth` levels down; a pointer to a data-block is printed by name."""
     out = []
+    if struct is None:
+        return ()
     try:
         props = struct.bl_rna.properties
     except Exception:
@@ -12675,7 +12852,12 @@ def _rna_print(struct):
         except Exception:
             continue
         if p.type == 'POINTER':
-            v = getattr(v, "name", None) if v is not None else None
+            if v is None or isinstance(v, bpy.types.ID):
+                v = getattr(v, "name", None) if v is not None else None
+            elif depth > 0:
+                v = _rna_print(v, depth - 1)
+            else:
+                v = type(v).__name__
         elif getattr(p, "is_array", False) or (hasattr(v, "__len__") and not isinstance(v, str)):
             try:
                 v = tuple(round(x, 6) if isinstance(x, float) else x for x in v)
@@ -12737,18 +12919,71 @@ def _state_print(deep):
                 p.append(round(float(np.abs(uv).sum()), 5))
         if o.type in ('LIGHT', 'CAMERA') and o.data is not None:
             p.append(_rna_print(o.data))
+            if getattr(o.data, "node_tree", None) is not None:
+                p.append(_nodes_print(o.data.node_tree))
         if o.type == 'ARMATURE' and o.data is not None:
             p += [len(o.data.bones), _keys_print(o.data)]
+        if o.rigid_body is not None:
+            p.append(_rna_print(o.rigid_body, 0))
         objs.append(tuple(p))
     r = sc.render
+    # 0.21.1: the scene's own settings in full. Before, only frames, fps, resolution and
+    # engine were compared, so every render / colour / world change by change_setting was
+    # reported as "Nothing changed: it was already like this".
+    structs = [r, sc.view_settings, sc.display_settings, sc.unit_settings]
+    for name in ("cycles", "eevee"):
+        if hasattr(sc, name):
+            structs.append(getattr(sc, name))
+    settings = tuple(_rna_print(x) for x in structs)
+    w = sc.world
+    world = (_rna_print(w, 0), _nodes_print(w.node_tree) if w and w.node_tree else ()) if w \
+        else ()
+    mats, groups = {}, {}
+    for o in sc.objects:
+        for slot in getattr(o, "material_slots", ()):
+            m = slot.material
+            if m is not None and m.name not in mats:
+                mats[m.name] = (_rna_print(m, 0),
+                                _nodes_print(m.node_tree) if m.node_tree else ())
+        for md in o.modifiers:
+            ng = getattr(md, "node_group", None)
+            if ng is not None and ng.name not in groups:
+                groups[ng.name] = _nodes_print(ng)
     scene = (sc.frame_start, sc.frame_end, r.fps, r.resolution_x, r.resolution_y, r.engine,
              sc.unit_settings.scale_length, sc.world.name if sc.world else "",
              sc.camera.name if sc.camera else "", sc.rigidbody_world is not None,
              tuple(len(c) for c in (bpy.data.objects, bpy.data.meshes, bpy.data.materials,
                                     bpy.data.node_groups, bpy.data.images, bpy.data.actions,
                                     bpy.data.lights, bpy.data.cameras, bpy.data.armatures,
-                                    bpy.data.collections, bpy.data.curves)))
+                                    bpy.data.collections, bpy.data.curves)),
+             settings, world, tuple(sorted(mats.items())), tuple(sorted(groups.items())))
     return tuple(objs), scene
+
+
+def _nodes_print(nt):
+    """The values a person can set in a node tree: each node's own settings and the inputs
+    that aren't wired to anything."""
+    out = []
+    for n in sorted(nt.nodes, key=lambda n: n.name):
+        ins = []
+        for s in n.inputs:
+            if s.is_linked or not hasattr(s, "default_value"):
+                continue
+            v = s.default_value
+            try:
+                v = tuple(round(x, 6) for x in v) if hasattr(v, "__len__") and \
+                    not isinstance(v, str) else (round(v, 6) if isinstance(v, float) else
+                                                 getattr(v, "name", v))
+            except TypeError:
+                v = repr(v)
+            ins.append((s.identifier, v))
+        own = tuple(x for x in _rna_print(n, 0) if x[0] not in ("location", "width", "height",
+                                                                  "dimensions", "select",
+                                                                  "show_options", "hide"))
+        out.append((n.name, n.bl_idname, own, tuple(ins)))
+    out.append(tuple(sorted((l.from_node.name, l.from_socket.identifier, l.to_node.name,
+                             l.to_socket.identifier) for l in nt.links)))
+    return tuple(out)
 
 
 def _same_print(a, b, tol=1e-5):
@@ -13501,7 +13736,8 @@ def _do_run(st):
             if skip:
                 st.status += f" (Visual check skipped: {skip}.)"
             else:
-                begin_visual_check(st, touched, st.verify_round, cfg, after_run=True)
+                begin_visual_check(st, touched, st.verify_round, cfg, after_run=True,
+                                   pictures=not _settings_only(todo))
     else:
         st.status = (f"Step {failed + 1} failed: {st.steps[failed].result}. Earlier steps were "
                      "applied (Ctrl+Z to undo them).")
@@ -13528,8 +13764,31 @@ def _skip_check_reason(tools):
     return ""
 
 
-def begin_visual_check(st, focus, round_no, cfg=None, keep_checks=None, after_run=False):
-    """Main thread: capture views + measurements, then judge/fix on a background job."""
+_SETTINGS_TOOLS = {"render_settings", "set_frame_range"}
+
+
+def _settings_only(steps):
+    """True when every step only changed scene-wide settings (render, output, colour, world),
+    which no picture of the objects shows (0.21.1)."""
+    for s in steps:
+        if s.tool in _SETTINGS_TOOLS:
+            continue
+        if s.tool == "change_setting":
+            try:
+                owner = json.loads(s.args_json or "{}").get("owner", "")
+            except ValueError:
+                owner = ""
+            if owner.startswith("|"):
+                continue
+        return False
+    return bool(steps)
+
+
+def begin_visual_check(st, focus, round_no, cfg=None, keep_checks=None, after_run=False,
+                       pictures=True):
+    """Main thread: capture views + measurements, then judge/fix on a background job.
+    pictures=False: a plan that only changed settings is judged from the settings as read
+    back from Blender (they are in the facts), not from pictures that can't show them."""
     cfg = cfg or cfg_from_prefs()
     request = st.last_request or st.prompt.strip()
     if not request:
@@ -13540,7 +13799,7 @@ def begin_visual_check(st, focus, round_no, cfg=None, keep_checks=None, after_ru
     st.status = "Capturing views…"
     try:
         facts = scene_facts(focus)
-        views = capture_views(focus, cfg) if cfg.get("max_views", 4) > 0 else []
+        views = capture_views(focus, cfg) if pictures and cfg.get("max_views", 4) > 0 else []
     except ToolError as e:
         st.status = f"Visual check skipped: {e}."
         return False
@@ -13554,7 +13813,8 @@ def begin_visual_check(st, focus, round_no, cfg=None, keep_checks=None, after_ru
     log("FACTS\n" + facts)
     checks = [c.question for c in st.checks] if keep_checks else []
     light_views = [{"label": v["label"], "b64": v["b64"]} for v in views]
-    _LAST_CAPTURE.update(request=request, facts=facts, views=light_views)
+    _LAST_CAPTURE.update(request=request, facts=facts, views=light_views,
+                         settings_only=not pictures)
     _start_job(verify_job, (cfg, request, checks, facts, light_views, round_no),
                _on_verify_done,
                on_error=lambda msg: ("Plan applied, but the visual check couldn't run: "
@@ -13587,8 +13847,10 @@ def _on_verify_done(result):
     n, k = len(result["checks"]), len(failed)
     u = result["usage"]
     cost = u.get("jev_cost", 0.0) + u.get("llm_cost", 0.0)
-    mode = " (judged from measurements only: Jev didn't accept the images)" \
-        if result["text_only"] else ""
+    mode = (" (judged from the settings as read back from Blender: pictures can't show them)"
+            if _LAST_CAPTURE.get("settings_only") else
+            " (judged from measurements only: Jev didn't accept the images)"
+            if result["text_only"] else "")
     if any(q == "(fallback)" for q, _ in result.get("rejected", [])):
         mode += " (the planner's checks were unusable, so each part of your request was checked)"
     log(f"VERIFY round {result['round']}: {n - k}/{n} passed{mode} :: {_usage_summary(u)}")
@@ -14477,6 +14739,9 @@ ROUTE_CASES = [
     ("Make Vase a bit glossier", ("change_setting", "set_material")),
     ("Set the scene to 30 fps", ("set_frame_range", "change_setting")),
     ("Use 256 render samples", ("render_settings", "change_setting")),
+    ("Set the Cycles device to GPU Compute", "change_setting"),
+    ("Enable GPU Compute as the Cycles render device", "change_setting"),
+    ("Set the render quality to maximum for the final image", "render_settings"),
     # nothing should take these
     ("Sculpt wrinkles into the forehead of Figure", "unsupported"),
     ("Add a glow to the render in the compositor", "unsupported"),
