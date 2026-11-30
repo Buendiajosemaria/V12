@@ -1,0 +1,7 @@
+# test runs
+tests/results_*.json
+tests/checker.png
+tests/out/
+tests/census.json
+tests/trials.json
+__pycache__/
