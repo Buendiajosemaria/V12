@@ -89,11 +89,25 @@
 <li>every step that uses one of Blender's own mesh or UV commands;</li>
 <li>any step V12's code flags as unsure, such as a setting that does nothing while its switch is off, a value far outside the usual range, or a value that moves the opposite way to what the step asked.</li>
 </ul>
-
+</div>
+<div class="side">
+<div>
+<h3>A real plan, read through the gates</h3>
+<p>An early plan for "Make a car model", from before V12 could copy objects, shows all three outcomes:</p>
+<ul>
+<li><b>A tick:</b> the shapes and moves Jev was sure enough of to need no approval of their own.</li>
+<li><b>A warning and an OK box:</b> two moves at 81% and 86%, which wait until OK is ticked.</li>
+<li><b>A cross and "no tool":</b> the three steps that copy a wheel. Jev answered that no tool covers them, 77% and 81% sure, instead of forcing them onto the move tool. The middle one was too unclear even to sort into a kind of work, and asks to be reworded.</li>
+</ul>
+<p>Copying arrived in version 0.3.0.</p>
+</div>
+<figure><a class="zoom" href="img/car-model-plan.webp"><img src="img/car-model-plan.webp" width="444" height="1166" alt="The V12 panel with an eleven-step plan for Make a car model. Steps that add and move shapes are ticked; two moves carry a warning, 81% and 86%, with an OK box; three steps that duplicate the front wheel are marked no tool." loading="lazy" decoding="async"></a><figcaption>From one of the first versions: the plan, with each step's tool and, where needed, a note on how sure Jev was.</figcaption></figure>
+</div>
+<div class="col">
 <h2>What the models are shown</h2>
 <p>Neither model reads the Blender file. V12's code reads it and hands over two things: measured facts written as text, and pictures it draws itself in a hidden copy of the scene. These aren't screenshots, so they don't depend on what the screen shows, and the real scene is never touched.</p>
 </div>
-<figure class="wide"><img src="img/what-the-models-see.jpg" width="1600" height="439" alt="Four renders of a toy car: the planner's view of the car as it looks; Jev's view with each candidate part painted a flat colour; the chosen mesh shown alone with its parts coloured; and the four wheels in four colours."><figcaption>What the models see when a step names a part. First, the planner's picture of the object as it looks now. Then Jev's pictures, with every candidate part painted one flat colour, narrowing from the whole car to a mesh inside it to one of four matching wheels. Drawn by V12 from a test model.</figcaption></figure>
+<figure class="wide"><a class="zoom" href="img/what-the-models-see.jpg"><img src="img/what-the-models-see.jpg" width="1600" height="439" alt="Four renders of a toy car: the planner&#x27;s view of the car as it looks; Jev&#x27;s view with each candidate part painted a flat colour; the chosen mesh shown alone with its parts coloured; and the four wheels in four colours." loading="lazy" decoding="async"></a><figcaption>What the models see when a step names a part. First, the planner's picture of the object as it looks now. Then Jev's pictures, with every candidate part painted one flat colour, narrowing from the whole car to a mesh inside it to one of four matching wheels. Drawn by V12 from a test model.</figcaption></figure>
 <div class="col">
 <h2>Finding the part a phrase means</h2>
 <p>Requests name things in everyday words: "the bottle cap", "the front-left leg", "the inside of the bowl", "the windows". V12 has to find them on models it has never seen, with meaningless names. It does this from the model's structure alone:</p>
