@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What it can do | V12</title>
+<meta name="description" content="V12&#x27;s 56 tools by area, and which kinds of Blender work it reaches and doesn&#x27;t reach yet.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cline x1='12' y1='13' x2='12' y2='2' stroke='%232763c9' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='2.5' y2='19' stroke='%23c8372d' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='22' y2='18' stroke='%233b8526' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar"><div class="bar-in">
+<a class="mark" href="index.html" aria-label="V12 home"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="13" x2="12" y2="2" stroke="var(--z)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="2.5" y2="19" stroke="var(--x)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="22" y2="18" stroke="var(--y)" stroke-width="2.6" stroke-linecap="round"/></svg>V12</a>
+<nav class="nav" aria-label="Pages"><a href="how-it-works.html">How it works</a><a href="what-it-does.html" aria-current="page">What it can do</a><a href="real-use.html">Real use</a><a href="history.html">Every version</a><a href="testing.html">Testing</a><a href="setup.html">Install and use</a><a href="limits.html">Limits and next steps</a><a href="glossary.html">Glossary</a></nav>
+</div></header>
+<main id="main">
+
+<div class="page-head"><h1>What it can do</h1>
+<p class="lede">56 tools in 9 areas, plus any setting Blender lists and, since version 0.22.0, Blender's own mesh and UV commands. Here is what that covers, and what it doesn't cover yet.</p></div>
+<div class="col"><h2>The tools, by area</h2></div>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Area</th><th scope="col" class="num">Tools</th><th scope="col">What they do</th></tr></thead>
+<tbody><tr><th scope="row">Modeling</th><td class="num">19</td><td>Add shapes; move, turn and size them, also to exact measurements; place one object on, under or beside another; copy and mirror; attach and join; bevel, smooth, mirror, repeat and thicken effects; cut one shape out of another; press one object softly into another; build a whole object from a list of parts; and edit the mesh itself with Blender's own commands.</td></tr><tr><th scope="row">Texturing</th><td class="num">8</td><td>A colour with a finish (paint, metal, chrome, glass, plastic, rubber) on an object or one part of it; procedural patterns such as wood or bricks; racing stripes on the outside of the paint; image files; photo-scanned textures from a library; UV unwrapping by part and Blender's own UV commands; putting the original materials back.</td></tr><tr><th scope="row">Rigging</th><td class="num">3</td><td>Chains of bones; binding a mesh to bones so it bends with them; rigging a car so its wheels spin and steer.</td></tr><tr><th scope="row">Animation</th><td class="num">5</td><td>Keyframes; frame range and speed; steering and driving a rigged car; resetting animation and position.</td></tr><tr><th scope="row">Simulation</th><td class="num">6</td><td>Falling and colliding objects (rigid bodies); cloth; collision surfaces; fluids, with a container, a source and obstacles.</td></tr><tr><th scope="row">Rendering</th><td class="num">7</td><td>Add lights and cameras; aim a camera at an object; spread several cameras around it; light it from three sides; render quality presets; render to image files.</td></tr><tr><th scope="row">Scene</th><td class="num">2</td><td>Delete objects; export to glTF, a common 3D file format.</td></tr><tr><th scope="row">Assets</th><td class="num">1</td><td>Find a free, ready-made model in online libraries, bring it in at real size, and record its author and licence.</td></tr><tr><th scope="row">Adjust</th><td class="num">5</td><td>Change any value of anything that exists; remove, apply or reorder effects; check and repair geometry-node setups.</td></tr></tbody></table></div>
+<div class="col">
+<h2>Blender's work, covered and not yet</h2>
+<p>The pattern: V12 can add things, adjust anything that already exists, and now reshape meshes with Blender's own commands. What it mostly can't do yet is pick out single edges or points by description, build node setups, and work in Blender's other editors (compositor, animation curves, video).</p>
+</div>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Kind of work</th><th scope="col">Reached</th><th scope="col">Not reached yet</th></tr></thead>
+<tbody><tr><th scope="row">Modeling</th><td>Shapes, sizes, placement, copies, attaching, joining, cuts, pressing in, objects built from parts, effects and their values, and Blender's own mesh commands on a part or area of a model</td><td>Picking out single edges or points by description, edits that follow the mouse (loop cut, knife), sculpting, retopology, curves, text</td></tr><tr><th scope="row">Geometry nodes</th><td>Reading a setup, changing its inputs and inner values, finding problems, two safe repairs</td><td>Building or rewiring node setups from a request</td></tr><tr><th scope="row">Materials and UVs</th><td>Finishes, patterns, stripes, image and library textures, unwrapping by part, Blender's own UV commands, putting originals back, any value of an existing material</td><td>Building new shader setups beyond V12's own, texture painting, baking</td></tr><tr><th scope="row">Rigging</th><td>Bone chains, automatic weights, car rigs, constraint values</td><td>Character rigs (limbs that follow, controls), weight painting, shape keys, drivers</td></tr><tr><th scope="row">Animation</th><td>Keyframes, frame range, steering and driving cars, resetting</td><td>Editing animation curves, combining animation clips, camera moves along a path</td></tr><tr><th scope="row">Simulation</th><td>Rigid bodies, cloth, collision, fluids, and their values</td><td>Saving simulations to disk (baking), particles and hair, soft bodies, force fields</td></tr><tr><th scope="row">Lights, cameras, render</th><td>Adding, aiming and arranging them, three-point lighting, presets, rendering, every light, camera, render, colour and world value</td><td>Compositing, render layers and passes, setting up sky images</td></tr><tr><th scope="row">Scene and files</th><td>Deleting, glTF export, free model imports, visibility</td><td>Collections as targets, other file formats, linking from other files</td></tr><tr><th scope="row">Not touched at all</th><td><span class="muted">Nothing yet</span></td><td>Grease pencil drawing, video editing, motion tracking, scripting</td></tr></tbody></table></div>
+<div class="col">
+<h2>Free libraries instead of generated models</h2>
+<p>V12 doesn't generate meshes or textures. It brings in real ones made by people: models from Poly Haven, Icosa Gallery (the free successor of Google Poly), Poly Pizza and Sketchfab, and photo-scanned textures from Poly Haven. Every download waits for approval. Models are checked against size limits, scaled to real size, and marked with their author and licence. Licences that forbid changes are always left out, and non-commercial ones are left out unless allowed in the preferences.</p>
+
+<h2>Cars that steer and drive</h2>
+<p>V12 can find the wheels of a car model, whether they're separate parts or inside one mesh, and add a rig so each wheel spins and the front ones steer. It can then animate it: turns, straight stretches and pauses in one step, with every wheel rolling by the right amount. Editing the steering or distance by hand and pressing Update vehicle path recomputes where the car goes.</p>
+
+<h2>Pressing one object into another</h2>
+<p>Made for the request "integrate the sprinkles into the glazing, adding soft grooves for each sprinkle". V12 adds an adjustable effect to the soft surface that dents it gently wherever the other object rests, and lowers each piece into its dent. Depth, softness and detail are worked out from measurements and stay adjustable afterwards.</p>
+</div>
+<figure class="wide"><img src="img/press-in-test.jpg" width="1600" height="565" alt="Close-up of a test donut: on the left, sprinkles resting on the glaze; on the right, each sprinkle settled into a soft groove."><figcaption>On a test donut built for this. Left: sprinkles resting on the glaze. Right: after pressing in, each sprinkle sits in its own soft groove.</figcaption></figure>
+
+<nav class="next" aria-label="Read next"><a href="real-use.html">Real use</a><a href="limits.html">Limits and next steps</a></nav>
+</main>
+<footer><div class="foot">
+<p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+</div></footer>
+<script src="site.js"></script>
+</body>
+</html>

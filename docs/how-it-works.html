@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How it works | V12</title>
+<meta name="description" content="How V12 turns a request into Blender work: the path of a request, routing, approval gates, the part finder, the settings layer, and checks.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cline x1='12' y1='13' x2='12' y2='2' stroke='%232763c9' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='2.5' y2='19' stroke='%23c8372d' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='22' y2='18' stroke='%233b8526' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar"><div class="bar-in">
+<a class="mark" href="index.html" aria-label="V12 home"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="13" x2="12" y2="2" stroke="var(--z)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="2.5" y2="19" stroke="var(--x)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="22" y2="18" stroke="var(--y)" stroke-width="2.6" stroke-linecap="round"/></svg>V12</a>
+<nav class="nav" aria-label="Pages"><a href="how-it-works.html" aria-current="page">How it works</a><a href="what-it-does.html">What it can do</a><a href="real-use.html">Real use</a><a href="history.html">Every version</a><a href="testing.html">Testing</a><a href="setup.html">Install and use</a><a href="limits.html">Limits and next steps</a><a href="glossary.html">Glossary</a></nav>
+</div></header>
+<main id="main">
+
+<div class="page-head"><h1>How it works</h1>
+<p class="lede">A request goes through eight steps, from words to a finished, checked result. The AI models plan and choose; only Blender's own code changes the scene, and only after V12's checks.</p></div>
+<div class="col">
+<h2>The path of a request</h2>
+<p>Each step below is done by one party: <span class="r-x">the planner</span>, <span class="r-y">Jev</span>, V12's own code, or <span class="r-z">Blender</span>.</p>
+</div>
+<ol class="path">
+<li class="x"><div><b>Split the request into steps</b>The planner reads the request, a list of what's in the scene, and a short description of the objects it's about. It writes small steps, each doing one thing: "Press Sprinkles into Icing, leaving soft grooves".</div></li>
+<li class="y"><div><b>Send each step to a tool</b>Jev picks the area of work, then the kind of work, then the tool. Three small questions are more reliable than one question with 56 answers.</div></li>
+<li class="x"><div><b>Fill in the numbers</b>The planner fills in the tool's values (sizes in metres, angles in degrees, colours, names) in a fixed format that V12 checks.</div></li>
+<li class="y"><div><b>Make the remaining choices</b>Jev chooses everything else that has fixed answers: which part of a model the words mean, which setting a step refers to, which finish or light type.</div></li>
+<li><div><b>Check and decide what may run</b>V12's own code checks every value, measures what each step will do, writes notes on the plan, and decides which steps must wait for approval.</div></li>
+<li class="z"><div><b>Run</b>After Run is pressed (or by itself, when every step is sure enough), Blender carries out the steps as one action that a single Ctrl+Z undoes.</div></li>
+<li class="x"><div><b>Write checks</b>The planner writes yes or no questions about the result: "Is the donut's glazing dark chocolate?"</div></li>
+<li class="y"><div><b>Answer them from pictures</b>V12 draws up to four views of the result, and Jev answers each question from them. Failed checks can be turned into a fix plan, which is shown and approved like any other plan.</div></li>
+</ol>
+<div class="col">
+<p>Steps 1 to 5 happen in the background, so Blender never freezes while the models think. Only step 6 changes anything.</p>
+
+<h2>Sending a step to the right tool</h2>
+<p>Jev answers best when it chooses from a short list of clearly different options. So a step is routed in three questions: first the area (modeling, texturing, rigging and so on), then the kind of work, then the tool. There are 9 areas, 36 kinds and 56 tools.</p>
+</div>
+<div class="scroll"><svg class="diagram" viewBox="0 0 960 400" role="img" aria-labelledby="rt-t rt-d">
+<title id="rt-t">One step routed in three questions</title>
+<desc id="rt-d">The step "Press Sprinkles into Icing, leaving soft grooves" is routed by three questions to Jev. First the area, out of nine: modeling. Then the kind of modeling work, out of eight: modifiers. Then the tool, out of eight: press_into. "Unsupported" is an answer at every level.</desc>
+<rect class="box" x="0" y="0" width="960" height="44" rx="4"/>
+<text class="t-md" x="16" y="28">Step: "Press Sprinkles into Icing, leaving soft grooves"</text>
+<text class="t-md" x="0" y="80">1. Which area?</text><text class="t-sm t-mute" x="0" y="98">9 areas</text>
+<text class="t-md" x="330" y="80">2. Which kind of modeling?</text><text class="t-sm t-mute" x="330" y="98">8 kinds</text>
+<text class="t-md" x="660" y="80">3. Which tool?</text><text class="t-sm t-mute" x="660" y="98">7 tools for modifiers</text>
+<g class="t-sm">
+<rect class="fill-y" x="0" y="112" width="270" height="24" rx="3"/>
+<text x="10" y="129" style="font-weight:700">modeling</text>
+<text x="10" y="157">texturing</text><text x="10" y="181">rigging</text><text x="10" y="205">animation</text>
+<text x="10" y="229">simulation</text><text x="10" y="253">rendering</text><text x="10" y="277">scene</text>
+<text x="10" y="301">assets</text><text x="10" y="325">adjust</text><text x="10" y="349" class="t-mute">unsupported</text>
+<text x="340" y="129">primitives</text><text x="340" y="153">transform</text><text x="340" y="177">placement</text>
+<text x="340" y="201">duplicate</text><text x="340" y="225">assembly</text>
+<rect class="fill-y" x="330" y="232" width="270" height="24" rx="3"/>
+<text x="340" y="249" style="font-weight:700">modifiers</text>
+<text x="340" y="273">shading</text><text x="340" y="297">edit the mesh</text><text x="340" y="321" class="t-mute">unsupported</text>
+<text x="670" y="129">add_bevel</text><text x="670" y="153">add_subdivision</text><text x="670" y="177">add_mirror</text>
+<text x="670" y="201">add_array</text><text x="670" y="225">add_solidify</text><text x="670" y="249">boolean_cut</text>
+<rect class="fill-y" x="660" y="256" width="300" height="24" rx="3"/>
+<text x="670" y="273" style="font-weight:700">press_into</text>
+<text x="670" y="297" class="t-mute">unsupported</text>
+</g>
+<path class="line" d="M272 124 C300 124, 300 244, 328 244"/>
+<path class="line" d="M602 244 C630 244, 630 268, 658 268"/>
+<text class="t-sm t-mute" x="0" y="390">The chosen answer at each level is shaded. Each option comes with a description of what it covers and how it differs from its neighbours.</text>
+</svg></div>
+<div class="col">
+<ul>
+<li><b>"Unsupported" is always an option.</b> Without it, a step such as "move the camera" would be forced onto the only camera tool there is, "add camera".</li>
+<li><b>A second try.</b> If a branch turns out to have no tool for the step, Jev is told which branch was ruled out and asked again. A step that needed this always waits for approval.</li>
+<li><b>Torn between two.</b> If Jev's top two answers together hold 85% or more, it picks from the tools of both.</li>
+</ul>
+
+<h2>When a step may run by itself</h2>
+<p>Each step gets the confidence of its least sure answer from Jev. The confidence decides what happens:</p>
+</div>
+<div class="gates" role="img" aria-label="Below 50%: blocked. 50 to 90%: shown with a note and waits for approval. 90% and above: can run by itself.">
+<div class="g1">Blocked: the step needs rewording</div><div class="g2">Shown with a note; waits for approval</div><div class="g3">Can run</div>
+</div>
+<div class="gates-scale" aria-hidden="true"><span>0%</span><span>50%</span><span>90%</span></div>
+<div class="col">
+<p>Nothing runs before Run is pressed, unless every step is in the "can run" band and that option is switched on. Some steps always wait, however sure Jev is:</p>
+<ul>
+<li>steps that delete, join or reset things;</li>
+<li>steps that write files, render or download;</li>
+<li>every step that uses one of Blender's own mesh or UV commands;</li>
+<li>any step V12's code flags as unsure, such as a setting that does nothing while its switch is off, a value far outside the usual range, or a value that moves the opposite way to what the step asked.</li>
+</ul>
+
+<h2>What the models are shown</h2>
+<p>Neither model reads the Blender file. V12's code reads it and hands over two things: measured facts written as text, and pictures it draws itself in a hidden copy of the scene. These aren't screenshots, so they don't depend on what the screen shows, and the real scene is never touched.</p>
+</div>
+<figure class="wide"><img src="img/what-the-models-see.jpg" width="1600" height="439" alt="Four renders of a toy car: the planner's view of the car as it looks; Jev's view with each candidate part painted a flat colour; the chosen mesh shown alone with its parts coloured; and the four wheels in four colours."><figcaption>What the models see when a step names a part. First, the planner's picture of the object as it looks now. Then Jev's pictures, with every candidate part painted one flat colour, narrowing from the whole car to a mesh inside it to one of four matching wheels. Drawn by V12 from a test model.</figcaption></figure>
+<div class="col">
+<h2>Finding the part a phrase means</h2>
+<p>Requests name things in everyday words: "the bottle cap", "the front-left leg", "the inside of the bowl", "the windows". V12 has to find them on models it has never seen, with meaningless names. It does this from the model's structure alone:</p>
+<ul>
+<li>separate objects; inside one mesh, its material slots, its loose pieces, its bone weights, or the places where the surface folds inward;</li>
+<li>repeats grouped together: "4 matching upright round discs";</li>
+<li>each candidate described by measurement: where it sits, how big it is, its shape, whether it can be seen from outside.</li>
+</ul>
+<p>Jev chooses from those descriptions and the coloured pictures. When the words say which one ("front-left", "third", "top"), V12 narrows the choice. Areas such as "the top" or "the inside" are found from which way each face points and how enclosed it is. Paint and UV unwrapping then apply to exactly those faces, without cutting the model apart.</p>
+
+<h2>Changing anything that exists</h2>
+<p>Writing one tool per Blender feature would never end. But everything in Blender describes its own settings to scripts: its name, what it does, its range, its options. V12 reads that list for whatever the step is about. Its own word matching shortlists 12 settings, Jev picks the one the step means, and Blender sets it.</p>
+<p>That one mechanism covers every value of every effect (modifier), constraint, light, camera, material, the world, physics, and the render and colour settings. It only changes values; it never adds or rewires anything, and every result says what the old value was.</p>
+
+<h2>Using Blender's own commands</h2>
+<p>Since version 0.22.0, V12 can also use Blender's own mesh and UV commands, the ones a person reaches with keyboard shortcuts: extrude, inset, fill holes, merge points, flip faces, pack UVs and many more. V12 reads Blender's list of commands while it runs, leaves out the ones that only select things, follow the mouse, or once crashed Blender, and shortlists 12 that match the step. Jev picks one, the planner fills in only the values the request gives, and V12 runs it on the named part in edit mode, then puts everything back as it was. Every such step waits for approval.</p>
+
+<h2>Checking the result</h2>
+<p>With the check switched on (it is by default), V12 draws up to four views of the result, the planner writes yes or no questions about the request, and Jev answers each from the views. Failed checks are listed with their confidence. Any that look wrong can be unticked before pressing Plan fix, and the fix goes through the same steps and gates as any plan. Plans that only change settings, such as render quality, are checked by reading the settings back from Blender instead, because pictures can't show them.</p>
+
+<h2>Why it stays safe</h2>
+<ul>
+<li><b>Nothing runs unseen.</b> The plan shows each step, its tool, what it matched and how sure Jev was, before anything changes.</li>
+<li><b>Doubt waits.</b> Anything V12 or Jev is unsure about waits for approval.</li>
+<li><b>No model writes code.</b> Every change is made by tools written and tested for V12, or by Blender's own commands.</li>
+<li><b>One undo.</b> A whole run is one step in Blender's undo history, and every changed value is reported with what it was before.</li>
+</ul>
+</div>
+
+<nav class="next" aria-label="Read next"><a href="what-it-does.html">What it can do</a><a href="real-use.html">Real use</a></nav>
+</main>
+<footer><div class="foot">
+<p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+</div></footer>
+<script src="site.js"></script>
+</body>
+</html>

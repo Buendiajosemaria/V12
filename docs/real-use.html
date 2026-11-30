@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Real use | V12</title>
+<meta name="description" content="What happened when V12 was used on real scenes, from a crate and cars to a VW Beetle and a donut, and what each lesson changed.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cline x1='12' y1='13' x2='12' y2='2' stroke='%232763c9' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='2.5' y2='19' stroke='%23c8372d' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='22' y2='18' stroke='%233b8526' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar"><div class="bar-in">
+<a class="mark" href="index.html" aria-label="V12 home"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="13" x2="12" y2="2" stroke="var(--z)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="2.5" y2="19" stroke="var(--x)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="22" y2="18" stroke="var(--y)" stroke-width="2.6" stroke-linecap="round"/></svg>V12</a>
+<nav class="nav" aria-label="Pages"><a href="how-it-works.html">How it works</a><a href="what-it-does.html">What it can do</a><a href="real-use.html" aria-current="page">Real use</a><a href="history.html">Every version</a><a href="testing.html">Testing</a><a href="setup.html">Install and use</a><a href="limits.html">Limits and next steps</a><a href="glossary.html">Glossary</a></nav>
+</div></header>
+<main id="main">
+
+<div class="page-head"><h1>Real use</h1>
+<p class="lede">V12 has been tried on real scenes in Blender since October 2026. Most of its important changes came from these runs: a request went wrong, the cause was found, and V12 was changed so the whole kind of mistake couldn't happen again.</p></div>
+<div class="col">
+<h2>A crate, then a car built from blocks</h2>
+<p class="muted small">22 to 29 October, the first versions</p>
+<p><b>Asked:</b> "Setup a cube called Crate, glossy metallic, 3 lights and 4 cameras around it: wide, telephoto, closeup, stable 50mm".<br><b>What happened:</b> all four cameras, and the lights, were created on the same spot.<br><b>What changed:</b> a tool that spreads cameras around an object at the distance each lens needs, and one that lights an object from three sides.</p>
+<p><b>Asked:</b> "Make a model of a red car above the Crate cube".<br><b>What happened:</b> the planner made a single box with a car's measurements.<br><b>What changed:</b> a tool that builds a whole object from a list of simple parts in one step (body, cabin, mirrored wheels, headlights), each placed using the real sizes of the others.</p>
+</div>
+<figure class="wide"><img src="img/cars.jpg" width="1600" height="439" alt="Left: a red car built from simple blocks sitting on a crate. Middle and right: a free toy car model with black twin racing stripes, seen from the side and from above; the stripes stay off the windows."><figcaption>Left: a car built from parts on top of the crate in one step. Middle and right: black twin stripes added to a free toy car model; they follow the body and stay off the windows. Drawn by V12's own tests.</figcaption></figure>
+<div class="col">
+<h2>Cars from the free libraries</h2>
+<p class="muted small">29 October to 5 November</p>
+<p><b>Asked:</b> "Get a model of a car and rig it".<br><b>What happened:</b> the plan only fetched the car, twice in a row.<br><b>What changed:</b> V12 now cuts each request at "and", "then", commas and full stops, and adds a step for any piece the plan left out.</p>
+<p><b>Asked:</b> steer the car left, then right.<br><b>What happened:</b> the planner tried to turn the two front-wheel objects by name, with a separate "wait" step between turns.<br><b>What changed:</b> steering and driving became tools of their own, taking turns, straight stretches and pauses in one step; rigged cars are listed first for the planner.</p>
+<p><b>Asked:</b> "Delete all keyframes and reset the car's position".<br><b>What changed:</b> a reset tool, and a second routing try when a branch turns out to have no tool for a step.</p>
+<p><b>Asked:</b> "Add black race stripes running down the middle of the car".<br><b>What happened:</b> no tool could paint stripes.<br><b>What changed:</b> a stripes tool that paints them into the material, so they stay editable.</p>
+
+<h2>A perfume bottle</h2>
+<p class="muted small">5 November</p>
+<p><b>Asked:</b> a wooden cap with detailed grain and a high-quality glass body.<br><b>What changed:</b> materials on one part of an object, the first part finder, and a guard against made-up colours (the planner had tinted the glass pink because it was a perfume bottle).</p>
+
+<h2>A VW Beetle</h2>
+<p class="muted small">11 to 14 November</p>
+<p>A downloaded model made of three meshes with meaningless names. One mesh held both the window panes and the tyres. It was asked to make the windows clear glass, give the paint a glossy white and black finish with a racing stripe, and fit new wheels with white rims and rubber tyres; later, to undo the material changes.</p>
+<ul>
+<li><b>"High-end rubber"</b> was sent to the photo-texture library, whose only "rubber" was floor tiles. Now paint, glass, chrome, plastic and rubber are plain materials, and photo textures are for natural and built surfaces.</li>
+<li><b>Undoing</b> was planned as rebuilding the old look by hand. Now V12 remembers original materials and puts them back in one step.</li>
+<li><b>The stripe</b> landed on a mesh underneath the body. Now V12 works out which faces can be seen from outside, and stripes go only there.</li>
+<li><b>"The windows"</b> also made the tyres glass, because they were one mesh. Now a mesh holding different things far apart is split into candidates, and Jev answers yes or no for each one.</li>
+</ul>
+
+<h2>A donut</h2>
+<p class="muted small">17 to 28 November</p>
+<p><b>Asked:</b> "make the donut's glazing dark chocolate". It worked first time (see <a href="index.html">the home page</a>).</p>
+<p><b>Asked:</b> "Integrate the sprinkles into the donut's glazing, adding soft grooves into the glazing for each sprinkle mesh".<br><b>What happened:</b> no tool fitted, so a boolean cut was used, which turned the sprinkles into wireframes. A planned fix to "make the sprinkles visible" then hid them, because "visible" matched a setting called "Disable in Viewports".<br><b>What changed:</b> a tool for pressing one object into another; on/off settings are now read the right way round.</p>
+<p><b>Then:</b> the first real try of pressing in made dents 17 times too wide and deep. The imported donut was stored 16.952 times smaller than it looked, and V12 had measured in the wrong scale. Sizes are now converted into each model's own scale. On 28 November, with automatic tests behind that fix, the press-in worked on the real donut: 816 of 816 sprinkles lowered into their grooves.</p>
+</div>
+<figure class="wide"><img src="img/press-in-scale-fix.jpg" width="1600" height="821" alt="Two rows of close-ups of a test donut held at the same scale as the real import. Top row, version 0.20.0: dents far too deep and wide, the glaze sunk into the dough. Bottom row, version 0.20.1: grooves the size of each sprinkle with a narrow soft edge."><figcaption>The scale fix, on a test donut held the way the real import was. Top, 0.20.0: dents 17 times too deep and wide. Bottom, 0.20.1: grooves the size of each sprinkle.</figcaption></figure>
+<div class="col">
+<h2>Lights and render settings</h2>
+<p class="muted small">28 November</p>
+<p><b>Asked:</b> "Add 3 lights on the scene that highlight the donut. Add a simple bone white background mesh made of a curved plane." It added three lights and a flat plane: V12 couldn't bend a plane yet.<br><b>Asked:</b> "Dim the lights slightly and make sure each light fulfills their own profile correctly". The key, fill and rim lights each got their own strength and colour. This worked as asked.</p>
+<p><b>Asked:</b> "Adjust the Scene settings to maximize quality and reduce noise, while optimizing frame rendering time for Cycles using GPU Compute".<br><b>What happened:</b> the render samples went down from 4096 to 1024, the step for the graphics card was blocked, and a step to turn on denoising changed nothing because it was already on.<br><b>Why:</b> the planner couldn't see the current render settings, the quality preset always wrote fixed numbers, and V12 wrongly reported setting changes as "nothing changed".<br><b>What changed</b> (0.21.1): the planner sees the render settings, presets only raise quality, a value moving against the request waits for approval, and the graphics-card step reaches the right tool.</p>
+</div>
+
+<nav class="next" aria-label="Read next"><a href="history.html">Every version</a><a href="testing.html">Testing</a></nav>
+</main>
+<footer><div class="foot">
+<p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+</div></footer>
+<script src="site.js"></script>
+</body>
+</html>

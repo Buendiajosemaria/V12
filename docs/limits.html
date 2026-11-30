@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Limits and next steps | V12</title>
+<meta name="description" content="What V12 can&#x27;t do yet, what hasn&#x27;t been tested, and the plan for what comes next.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cline x1='12' y1='13' x2='12' y2='2' stroke='%232763c9' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='2.5' y2='19' stroke='%23c8372d' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='22' y2='18' stroke='%233b8526' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar"><div class="bar-in">
+<a class="mark" href="index.html" aria-label="V12 home"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="13" x2="12" y2="2" stroke="var(--z)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="2.5" y2="19" stroke="var(--x)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="22" y2="18" stroke="var(--y)" stroke-width="2.6" stroke-linecap="round"/></svg>V12</a>
+<nav class="nav" aria-label="Pages"><a href="how-it-works.html">How it works</a><a href="what-it-does.html">What it can do</a><a href="real-use.html">Real use</a><a href="history.html">Every version</a><a href="testing.html">Testing</a><a href="setup.html">Install and use</a><a href="limits.html" aria-current="page">Limits and next steps</a><a href="glossary.html">Glossary</a></nav>
+</div></header>
+<main id="main">
+
+<div class="page-head"><h1>Limits and next steps</h1>
+<p class="lede">What V12 can't do yet, what hasn't been tested, and where it's going.</p></div>
+<div class="col">
+<h2>Not tested enough yet</h2>
+<ul>
+<li><b>Real files at scale.</b> Five real scenes so far, each with a handful of requests. Large downloaded scenes and real geometry-node assets are largely untested.</li>
+<li><b>The planner's own wording.</b> The benchmarks give Jev steps worded the way V12's rules ask the planner to word them. What the local model writes for loose requests ("make the lamp a bit moodier") hasn't been measured for the newer areas.</li>
+<li><b>Blender's own commands</b> (0.22.0) are tested on built shapes without Blender's window, not yet in Blender 5.3 or on a real model. The 40 that need Blender's window are untested, and Jev's choice of command hasn't been measured: its benchmark is written but not run.</li>
+<li><b>The benchmarks are dated.</b> The latest runs are 0.18.1 (Part), 0.19.0 (Routing) and 0.19.3 (Settings). The Planner and Operator benchmarks have never been run.</li>
+</ul>
+
+<h2>Known limits</h2>
+<ul>
+<li><b>Single edges and points.</b> A step can name a part or an area (the top, the sides), but not "the back edge of the plane". So a curved backdrop still can't be bent from a flat plane.</li>
+<li><b>Unevenly stretched models.</b> Widths and thicknesses are only right on average, and V12 says so.</li>
+<li><b>Light power</b> follows Blender's own units, as Blender's renderers do, so lights in a scene measured in centimetres need far more power for the same look.</li>
+<li><b>Fixes can choose badly.</b> A fix planned from a failed check can itself be wrong, which is why fixes are shown before they run.</li>
+<li><b>Parts of smooth, organic models</b> with no folds, materials or bone weights (a scan, a sculpt) can't be told apart: "the nose" of a scanned head doesn't work, though areas like "the top" do. More than 12 matching parts can't be told apart one by one.</li>
+<li><b>No memory between requests,</b> and no undo of V12's own: Blender's undo is the way back, and every changed value is reported with what it was.</li>
+</ul>
+
+<h2>Not reached</h2>
+<p>Sculpting, retopology, building node setups, texture painting and baking, character rigs, editing animation curves, saving simulations to disk, particles and hair, the compositor, and video editing.</p>
+
+<h2>Where it's going</h2>
+<p>The plan, agreed on 28 November 2026, moves V12 away from one hand-written tool per problem and towards Blender's own commands, reached the same general way as its settings. Each phase ends with its numbers reviewed before the next begins.</p>
+</div>
+<ol class="path">
+<li class="y"><div><b>Census of Blender's commands (done, 28 November)</b>All 2,490 commands sorted by rule; the 218 mesh and UV ones tried one by one.</div></li>
+<li class="y"><div><b>Rule tests (done, version 0.21.0)</b>Every tool run through the rules on five versions of the same scene; the sizes, scene-space and "nothing changed" bugs fixed.</div></li>
+<li class="y"><div><b>Mesh and UV commands (done, version 0.22.0)</b>Blender's command list read live, a shortlist and Jev's choice, values in real units, mode and selection put back, every step waiting for approval.</div></li>
+<li><div><b>Wider reach and recipes (next, 0.23.0)</b>Object, curve, armature and animation commands. Effects that aren't one command become general, reusable node setups: pressing in already works for sprinkles in glaze, pebbles in sand or studs in leather; scattering and copies along a curve come next.</div></li>
+<li><div><b>Fewer hand-written tools (later, 0.24.0)</b>Hand-written tools that the general layers cover are retired, but only once the general way matches them on the routing benchmark.</div></li>
+</ol>
+<div class="col">
+<h3>What stays hand-written</h3>
+<p>Tools that carry real know-how stay: rigging and animating cars, building objects from parts, pressing in, and the part finder itself. The rest of V12 (routing, the gates, the settings layer, the visual check, the rule tests) is the machinery the general layers run on.</p>
+</div>
+
+<nav class="next" aria-label="Read next"><a href="history.html">Every version</a><a href="index.html">Home</a></nav>
+</main>
+<footer><div class="foot">
+<p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+</div></footer>
+<script src="site.js"></script>
+</body>
+</html>

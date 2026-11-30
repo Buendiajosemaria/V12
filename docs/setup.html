@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install and use | V12</title>
+<meta name="description" content="What V12 needs, how to install it in Blender, and how to use its panel.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cline x1='12' y1='13' x2='12' y2='2' stroke='%232763c9' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='2.5' y2='19' stroke='%23c8372d' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='22' y2='18' stroke='%233b8526' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar"><div class="bar-in">
+<a class="mark" href="index.html" aria-label="V12 home"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="13" x2="12" y2="2" stroke="var(--z)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="2.5" y2="19" stroke="var(--x)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="22" y2="18" stroke="var(--y)" stroke-width="2.6" stroke-linecap="round"/></svg>V12</a>
+<nav class="nav" aria-label="Pages"><a href="how-it-works.html">How it works</a><a href="what-it-does.html">What it can do</a><a href="real-use.html">Real use</a><a href="history.html">Every version</a><a href="testing.html">Testing</a><a href="setup.html" aria-current="page">Install and use</a><a href="limits.html">Limits and next steps</a><a href="glossary.html">Glossary</a></nav>
+</div></header>
+<main id="main">
+
+<div class="page-head"><h1>Install and use</h1>
+<p class="lede">V12 is one file, installed like any Blender add-on. It needs a free program to run the planner, and a key for Jev.</p></div>
+<div class="col"><h2>What's needed</h2></div>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Part</th><th scope="col">What's needed</th></tr></thead>
+<tbody>
+<tr><th scope="row">Blender</th><td>Version 4.2 or newer. V12 is used on Blender 5.3 on Windows and tested on 5.2.</td></tr>
+<tr><th scope="row">Ollama</th><td>The free program that runs the planner model on the same computer, from ollama.com.</td></tr>
+<tr><th scope="row">The planner model</th><td><code>qwen3.8:27b</code> by default: an 18 GB download that needs about 22 GB of graphics memory. On an RTX 4090 it writes about 35 tokens (pieces of words) a second. Smaller cards can use <code>gemma4:12b</code> (11 GB or more), <code>qwen3.5:9b</code> (8.5 GB or more) or <code>qwen3.5:4b</code> (5 GB or more).</td></tr>
+<tr><th scope="row">Jev</th><td>A key from OpenRouter (it starts with <code>sk-or-</code>), which reaches <code>typesafe/jev-1.14</code>, or a key from TypeSafe itself.</td></tr>
+<tr><th scope="row">Optional</th><td>A free Poly Pizza key and a free Sketchfab token, for two more model libraries.</td></tr>
+</tbody></table></div>
+<div class="col">
+<h2>Installing</h2>
+</div>
+<ol class="path">
+<li><div><b>Get the planner model</b>Install Ollama, then open a Command Prompt window and type <code>ollama pull qwen3.8:27b</code>. Leave Ollama running.</div></li>
+<li><div><b>Download V12</b>Download <a data-repo="/blob/main/v12_assistant.py" href="#"><code>v12_assistant.py</code></a> from the repository (the download button is at the top right of the file view).</div></li>
+<li><div><b>Install it in Blender</b>In Blender, open Edit, then Preferences, then Add-ons. Click the small arrow at the top right, choose Install from Disk, pick <code>v12_assistant.py</code>, and tick the box to turn it on.</div></li>
+<li><div><b>Add the Jev key</b>Open V12's preferences in the same list, paste the Jev key, and check that the model name matches the one pulled in Ollama.</div></li>
+<li><div><b>Open the panel</b>In the 3D view, press N and open the V12 tab.</div></li>
+<li><div><b>Test connections</b>Press Test connections. It loads the planner with a tiny real request, reports its speed and how much of it fits on the graphics card, suggests the strongest model that fits, checks each library, and makes one Jev call.</div></li>
+</ol>
+<div class="col">
+<p class="note">Each version is installed under its own file name, so its preferences start fresh: paste the Jev key again after installing a new version.</p>
+
+<h2>Using the panel</h2>
+</div>
+<ol class="path">
+<li><div><b>Ask</b>Type a request and press Go. The plan appears, with a note under each step: what was matched, measured values, and why a step waits.</div></li>
+<li><div><b>Review</b>Untick or remove any step that isn't wanted. Steps marked with a warning wait for approval.</div></li>
+<li><div><b>Run</b>Press Run. One Ctrl+Z undoes the whole run.</div></li>
+<li><div><b>Read the check</b>To fix failed checks, untick any that look wrong and press Plan fix. The fix is shown before it runs.</div></li>
+</ol>
+<div class="col">
+<h2>Requests that work well</h2>
+<p>Say what should change, and on what: "give the table's legs a dark walnut finish", "make the bevel on the crate twice as wide", "extrude the top of the box 20 cm upward". Names from Blender's Outliner help, but plain descriptions work too ("the front-left leg", "the windows").</p>
+
+<h2>What it costs</h2>
+<ul>
+<li><b>The planner:</b> nothing but electricity when it runs on the computer. A cloud planner through OpenRouter is optional, and Test connections shows its live price.</li>
+<li><b>Jev:</b> paid per use through OpenRouter, a fraction of a cent per request. The donut glaze plan cost about $0.0003, and checking it about $0.0003 more.</li>
+</ul>
+</div>
+
+<nav class="next" aria-label="Read next"><a href="glossary.html">Glossary</a><a href="index.html">Home</a></nav>
+</main>
+<footer><div class="foot">
+<p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+</div></footer>
+<script src="site.js"></script>
+</body>
+</html>

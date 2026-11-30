@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V12</title>
+<meta name="description" content="V12 turns plain requests into real, editable Blender work: a local planner thinks, Jev decides, and Blender executes.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cline x1='12' y1='13' x2='12' y2='2' stroke='%232763c9' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='2.5' y2='19' stroke='%23c8372d' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='22' y2='18' stroke='%233b8526' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar"><div class="bar-in">
+<a class="mark" href="index.html" aria-label="V12 home"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="13" x2="12" y2="2" stroke="var(--z)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="2.5" y2="19" stroke="var(--x)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="22" y2="18" stroke="var(--y)" stroke-width="2.6" stroke-linecap="round"/></svg>V12</a>
+<nav class="nav" aria-label="Pages"><a href="how-it-works.html">How it works</a><a href="what-it-does.html">What it can do</a><a href="real-use.html">Real use</a><a href="history.html">Every version</a><a href="testing.html">Testing</a><a href="setup.html">Install and use</a><a href="limits.html">Limits and next steps</a><a href="glossary.html">Glossary</a></nav>
+</div></header>
+<main id="main">
+
+<section class="hero">
+<div>
+<h1>V12 turns plain requests into real Blender work.</h1>
+<ul class="principle" aria-label="The principle">
+<li><span class="who x">Planner</span><span class="what">thinks.</span></li>
+<li><span class="who y">Jev</span><span class="what">decides.</span></li>
+<li><span class="who z">Blender</span><span class="what">executes.</span></li>
+</ul>
+<p class="after">Nothing is made that can't be opened and edited by hand. V12 is an add-on for Blender, the free 3D program: a request such as "make the donut's glazing dark chocolate" becomes a short plan, the plan is shown first, and Blender's own tools carry it out.</p>
+</div>
+<svg class="gizmo" viewBox="0 0 360 330" role="img" aria-labelledby="gz-t gz-d">
+<title id="gz-t">Three axes, three jobs</title>
+<desc id="gz-d">A drawing of Blender's axis gizmo. The red X axis is the planner, which thinks; the green Y axis is Jev, which decides; the blue Z axis is Blender, which executes.</desc>
+<line class="back" x1="170" y1="200" x2="170" y2="290" stroke="var(--z)"/>
+<line class="back" x1="170" y1="200" x2="260" y2="155" stroke="var(--x)"/>
+<line class="back" x1="170" y1="200" x2="80" y2="155" stroke="var(--y)"/>
+<line class="axis z" x1="170" y1="200" x2="170" y2="62" stroke="var(--z)"/>
+<line class="axis x" x1="170" y1="200" x2="62" y2="254" stroke="var(--x)"/>
+<line class="axis y" x1="170" y1="200" x2="292" y2="252" stroke="var(--y)"/>
+<g class="tip z-on"><circle cx="170" cy="50" r="15" fill="var(--z)"/><text x="170" y="55" text-anchor="middle" fill="#fff" style="font:800 14px var(--display)">Z</text></g>
+<g class="tip x-on"><circle cx="52" cy="259" r="15" fill="var(--x)"/><text x="52" y="264" text-anchor="middle" fill="#fff" style="font:800 14px var(--display)">X</text></g>
+<g class="tip y-on"><circle cx="302" cy="256" r="15" fill="var(--y)"/><text x="302" y="261" text-anchor="middle" fill="#fff" style="font:800 14px var(--display)">Y</text></g>
+<text class="lbl z-on" x="194" y="55" fill="var(--z)">Blender</text>
+<text class="lbl x-on" x="22" y="300" fill="var(--x)">Planner</text>
+<text class="lbl y-on" x="290" y="297" fill="var(--y)">Jev</text>
+</svg>
+</section>
+
+<div class="col">
+<h2>Why it exists</h2>
+<p>Many AI tools for 3D work generate the result directly: a model, a texture or a video produced by a neural network. What comes out is often a one-off that can't be adjusted properly afterwards. Its shape can't be reworked cleanly, it can't be rigged, and the next try looks different.</p>
+<p>V12 takes the opposite route. AI is used only to understand the request and make choices. Every change to the scene is made by Blender itself, with the same kinds of tools a person would use. The result is ordinary Blender data: real shapes, real materials, real bones, real keyframes. All of it can be opened and changed by hand.</p>
+<p>The name comes from the project's first description. Blender's thousands of built-in commands are the engine, a V12, and V12's job is to help it run.</p>
+
+<h2>Three parties, three jobs</h2>
+<p>V12 splits the work between three parties. On these pages each one keeps its colour, borrowed from Blender's own X, Y and Z axes.</p>
+</div>
+<div class="roles">
+<div class="role x"><h3>The planner</h3><p>A language model that runs on the same computer, through a free program called Ollama. It reads the request and the scene and writes the plan: short steps in plain words, with the numbers filled in.</p><p class="never">It never chooses the tool or writes code that runs.</p></div>
+<div class="role y"><h3>Jev</h3><p>A fast AI classifier made by TypeSafe. It answers questions that have a fixed set of answers: which tool, which part of a model, which setting. Every answer comes with a confidence, and that confidence decides whether a step may run.</p><p class="never">It never writes text or changes anything.</p></div>
+<div class="role z"><h3>Blender</h3><p>Does the actual work, through 56 tools written for V12 and through Blender's own settings and commands. A whole run can be undone with one Ctrl+Z.</p><p class="never">It never receives anything that hasn't passed V12's checks.</p></div>
+</div>
+<div class="col">
+<p>Around them sits V12's own code. It measures the scene, draws the pictures the models look at, checks every number, and decides which steps must wait for approval. None of the AI models ever measures anything or runs code of its own.</p>
+
+<h2>One request, start to finish</h2>
+<p>On 17 November 2026 V12 was asked, in Blender 5.3, to "make the donut's glazing dark chocolate".</p>
+</div>
+<div class="pair">
+<figure><img src="img/donut-plan.png" width="556" height="408" alt="The V12 panel showing a one-step plan: give the icing of Donut a dark chocolate brown glossy finish, with a note that routing was 69% sure and that the icing was matched to Object_6 at 100% from pictures."><figcaption>Before anything changes, the plan is shown: one step, the tool it uses, and which part of the model "the glazing" was matched to. Jev was only 69% sure of the tool, below the 90% needed to run unasked, so the step waited for approval.</figcaption></figure>
+<figure><img src="img/donut-check.png" width="553" height="498" alt="The V12 panel after running: the visual check passed 4 of 4 questions, between 91% and 99% sure."><figcaption>After Run, the planner wrote four yes or no questions about the result, and Jev answered all four from pictures of the scene: passed, 91% to 99% sure.</figcaption></figure>
+</div>
+<div class="col">
+<p>The whole plan took 8.7 seconds: two calls to the planner on the local graphics card, which cost nothing, and six calls to Jev, which cost about $0.0003. The new glaze is an ordinary Blender material on the glaze's own slot, so it can be edited, and V12 can put the original back in one step.</p>
+
+<h2>What it can do today</h2>
+<ul>
+<li><b>Build and shape:</b> add shapes, move and size them exactly, place things on or beside each other, build an object from parts, and reshape a model with Blender's own commands such as extrude, inset or fill holes.</li>
+<li><b>Paint:</b> colours and finishes on a whole object or one part of it, patterns, racing stripes, photo-scanned textures, and UV unwrapping, the step that lets a picture wrap around a surface.</li>
+<li><b>Rig and animate:</b> bones, keyframes, and cars whose wheels steer and roll.</li>
+<li><b>Simulate:</b> falling objects, cloth and fluids.</li>
+<li><b>Light and render:</b> lights, cameras, three-point lighting, render quality.</li>
+<li><b>Adjust anything that exists:</b> any setting Blender lists for an object, a material, a light, a camera or the scene.</li>
+<li><b>Fetch free models and textures</b> from online libraries, with their licences recorded.</li>
+</ul>
+<p><a href="what-it-does.html">The full list</a> also says what V12 can't do yet.</p>
+
+<h2>How it got here</h2>
+<p>V12 started as a single file of about 2,000 lines on 22 October 2026. By 28 November it had grown to about 17,000 lines over 34 kept versions, and from 29 tools to 56. Almost every change came from a real request that went wrong. <a href="history.html">Every version</a> is explained in plain words, with a link to the exact change in the code.</p>
+</div>
+
+<nav class="next" aria-label="Read next"><a href="how-it-works.html">How it works</a><a href="history.html">Every version</a></nav>
+</main>
+<footer><div class="foot">
+<p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+</div></footer>
+<script src="site.js"></script>
+</body>
+</html>

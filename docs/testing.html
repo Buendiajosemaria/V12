@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testing | V12</title>
+<meta name="description" content="How V12 is tested: benchmarks that measure the AI&#x27;s choices, rule tests for every tool, and a census of Blender&#x27;s commands.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cline x1='12' y1='13' x2='12' y2='2' stroke='%232763c9' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='2.5' y2='19' stroke='%23c8372d' stroke-width='3' stroke-linecap='round'/%3E%3Cline x1='12' y1='13' x2='22' y2='18' stroke='%233b8526' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar"><div class="bar-in">
+<a class="mark" href="index.html" aria-label="V12 home"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="13" x2="12" y2="2" stroke="var(--z)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="2.5" y2="19" stroke="var(--x)" stroke-width="2.6" stroke-linecap="round"/><line x1="12" y1="13" x2="22" y2="18" stroke="var(--y)" stroke-width="2.6" stroke-linecap="round"/></svg>V12</a>
+<nav class="nav" aria-label="Pages"><a href="how-it-works.html">How it works</a><a href="what-it-does.html">What it can do</a><a href="real-use.html">Real use</a><a href="history.html">Every version</a><a href="testing.html" aria-current="page">Testing</a><a href="setup.html">Install and use</a><a href="limits.html">Limits and next steps</a><a href="glossary.html">Glossary</a></nav>
+</div></header>
+<main id="main">
+
+<div class="page-head"><h1>Testing</h1>
+<p class="lede">Two kinds of tests check V12. Benchmarks check whether the AI chooses right. Rule tests check whether each tool does its job correctly, whatever the scene looks like.</p></div>
+<div class="col">
+<h2>Benchmarks: does the AI choose right?</h2>
+<p>Each benchmark tests one link of the chain on questions with known answers, using the real Jev, and reports what the approval gates would have done: how many answers were sure enough to run unasked, and how many of those were wrong. In every latest run, none of them was.</p>
+</div>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Benchmark</th><th scope="col">What it measures</th><th scope="col">Latest run</th><th scope="col">Right</th><th scope="col">Would have run unasked</th></tr></thead>
+<tbody><tr><th scope="row">Part</th><td>Finding the part a phrase means, on 16 test models built seven ways, every name meaningless</td><td class="nowrap">0.18.1, 14 Nov</td><td><div style="display:flex;align-items:center;gap:.6rem"><div style="flex:1;height:10px;background:var(--rule);min-width:80px"><div style="width:96%;height:10px;background:var(--y)"></div></div><span style="font-variant-numeric:tabular-nums">54 of 56</span></div></td><td>42 of 42 right</td></tr><tr><th scope="row">Routing</th><td>Sending each kind of step to the right tool, and turning down steps nothing should take</td><td class="nowrap">0.19.0, 16 Nov</td><td><div style="display:flex;align-items:center;gap:.6rem"><div style="flex:1;height:10px;background:var(--rule);min-width:80px"><div style="width:99%;height:10px;background:var(--y)"></div></div><span style="font-variant-numeric:tabular-nums">73 of 74</span></div></td><td>63 of 63 right</td></tr><tr><th scope="row">Settings</th><td>Finding the setting a step means and setting the right value</td><td class="nowrap">0.19.3, 17 Nov</td><td><div style="display:flex;align-items:center;gap:.6rem"><div style="flex:1;height:10px;background:var(--rule);min-width:80px"><div style="width:98%;height:10px;background:var(--y)"></div></div><span style="font-variant-numeric:tabular-nums">62 of 63</span></div></td><td>45 of 45 right</td></tr><tr><th scope="row">Planner</th><td>The local planner splitting requests and filling in values, scored by rules</td><td class="nowrap">not run yet</td><td><span class="muted">Written; to be run when chosen</span></td><td><span class="muted">-</span></td></tr><tr><th scope="row">Operator</th><td>Finding the Blender command a step means (new in 0.22.0)</td><td class="nowrap">not run yet</td><td><span class="muted">Written; to be run when chosen</span></td><td><span class="muted">-</span></td></tr></tbody></table></div>
+<div class="col">
+<ul>
+<li><b>Pictures matter.</b> Without the coloured pictures, the same Part runs scored 66% and 79%.</li>
+<li><b>Confidence means something.</b> Every answer sure enough to run by itself was right in the latest runs.</li>
+<li><b>Mistakes taught rules.</b> The confident mistakes in earlier runs came from a few causes, each fixed: "all" when the words meant "some", and values read in the wrong unit ("85 mm" on a camera lens read as 0.085 metres, which made a 1 mm lens).</li>
+<li><b>Cost.</b> A full round of the Part, Routing and Settings benchmarks costs about four cents. The Planner benchmark runs on the local model and is free.</li>
+</ul>
+<p>The benchmarks are run only when chosen, and their buttons are hidden in V12's panel unless switched on in the preferences.</p>
+
+<h2>Rule tests: does each tool do its job?</h2>
+<p>Benchmarks built from past failures only catch what has already gone wrong. So since version 0.21.0 every tool is also run through seven rules, without anyone writing down what the right answer is. The trick: the same scene is built five different ways that are identical in real-world metres.</p>
+<ul>
+<li>plain;</li>
+<li>each model inside a parent scaled down 100 times;</li>
+<li>each model inside a parent scaled up 16.952 times and turned on its side, the way some downloaded models arrive;</li>
+<li>each model inside a parent stretched unevenly (1, 2 and 0.5 times);</li>
+<li>a scene measured in centimetres, with everything 100 times bigger in Blender's own units.</li>
+</ul>
+<p>Because it's the same scene in metres, every tool must give the same result in all five. The seven rules:</p>
+</div>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Rule</th><th scope="col">What it checks</th></tr></thead>
+<tbody><tr><th scope="row">Real sizes</th><td>The result, measured in metres in the scene, is the same in all five versions of the scene.</td></tr><tr><th scope="row">Stays local</th><td>Objects the step wasn't about don't change.</td></tr><tr><th scope="row">Undo restores</th><td>After Blender's undo, the scene is exactly as it was.</td></tr><tr><th scope="row">Stays editable</th><td>No broken numbers, nothing made unselectable, nothing linked from another file.</td></tr><tr><th scope="row">Says when nothing happened</th><td>A step that changes nothing says so, and a step that changes something never claims it didn't.</td></tr><tr><th scope="row">Same result</th><td>Running the same step on the same scene twice gives the same result.</td></tr><tr><th scope="row">Goes the way asked</th><td>A step asked to raise something never lowers it, and the reverse.</td></tr></tbody></table></div>
+<div class="col"><h3>Results, version by version</h3></div>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Version</th><th scope="col" class="num">Cases</th><th scope="col" class="num">Real sizes</th><th scope="col" class="num">Says when nothing happened</th><th scope="col" class="num">Goes the way asked</th><th scope="col" class="num">Other four rules</th></tr></thead>
+<tbody>
+<tr><th scope="row">0.20.1, before the rules</th><td class="num">52</td><td class="num">33 of 52</td><td class="num">9 of 30</td><td class="num">-</td><td class="num">all pass</td></tr>
+<tr><th scope="row">0.21.0</th><td class="num">52</td><td class="num">44 of 52</td><td class="num">29 of 29</td><td class="num">-</td><td class="num">all pass</td></tr>
+<tr><th scope="row">0.21.1</th><td class="num">59</td><td class="num">51 of 59</td><td class="num">34 of 34</td><td class="num">4 of 4</td><td class="num">all pass</td></tr>
+<tr><th scope="row">0.22.0</th><td class="num">73</td><td class="num">60 of 73</td><td class="num">40 of 40</td><td class="num">6 of 6</td><td class="num">all pass</td></tr>
+</tbody></table></div>
+<div class="col">
+<p>"Says when nothing happened" and "goes the way asked" only apply to some cases, so they count fewer. The real-size cases that still fail are all on the unevenly stretched scene. Blender holds a bevel's width or a thickness as one number in the model's own units, so on a model stretched differently in each direction it can't be right in every direction at once. V12 says so in its result.</p>
+<p>The rules found real bugs on the first run: sizes 100 times too small in centimetre scenes, an imported model moved 16 metres off, steps that claimed success when nothing had changed, and a second cloth step that crashed.</p>
+
+<h2>A census of Blender's commands</h2>
+<p>Before V12 used Blender's own commands, all 2,490 of them were listed and sorted by rule. 1,154 should never be offered (file, window and preference commands, internal ones, ones that can't be undone). The 218 mesh and UV commands were then tried one by one on a test shape, each in its own copy of Blender, so a crash couldn't spoil the rest:</p>
+</div>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">What happened</th><th scope="col" class="num">Mesh</th><th scope="col" class="num">UV</th><th scope="col" class="num">Total</th></tr></thead>
+<tbody>
+<tr><th scope="row">Changed the shape</th><td class="num">64</td><td class="num">12</td><td class="num">76</td></tr>
+<tr><th scope="row">Changed only what was selected</th><td class="num">20</td><td class="num">10</td><td class="num">30</td></tr>
+<tr><th scope="row">Ran, but had nothing to do on that shape</th><td class="num">41</td><td class="num">14</td><td class="num">55</td></tr>
+<tr><th scope="row">Refused, saying what it needs</th><td class="num">8</td><td class="num">1</td><td class="num">9</td></tr>
+<tr><th scope="row">Cancelled (needs the mouse)</th><td class="num">6</td><td class="num">1</td><td class="num">7</td></tr>
+<tr><th scope="row">Needs Blender's window or an editor open</th><td class="num">26</td><td class="num">14</td><td class="num">40</td></tr>
+<tr><th scope="row">Crashed Blender</th><td class="num">0</td><td class="num">1</td><td class="num">1</td></tr>
+</tbody></table></div>
+<div class="col">
+<p>The one that crashed, UV Stitch, is on V12's deny list. The census also showed that undo can be tested without Blender's window, so the "undo restores" rule covers every new command automatically.</p>
+
+<h2>The test files</h2>
+<p>The tests are in the repository's <a data-repo="/tree/main/tests" href="#">tests folder</a>. They run Blender as a Python library, without its window. Its <a data-repo="/blob/main/tests/README.md" href="#">read-me</a> explains how.</p>
+</div>
+
+<nav class="next" aria-label="Read next"><a href="setup.html">Install and use</a><a href="limits.html">Limits and next steps</a></nav>
+</main>
+<footer><div class="foot">
+<p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+</div></footer>
+<script src="site.js"></script>
+</body>
+</html>
