@@ -1,8 +1,14 @@
 # V12 tests
 
-These scripts test `v12_assistant.py` (one folder up) without opening Blender's window. They run Blender as a Python library, the `bpy` package, so each tool can be tried on a scene built in code.
+These scripts test the add-on, the `v12_assistant` package one folder up, without opening Blender's window. They run Blender as a Python library, the `bpy` package, so each tool can be tried on a scene built in code.
 
 ## What each file does
+
+**Loading the add-on**
+
+| File | What it does |
+|---|---|
+| `addon.py` | Loads V12 for the other scripts, whichever shape it has: the package (0.23.0 and later) or a single `.py` file (0.22.0 and earlier, for comparing versions). `patch()` swaps a function such as `jev_ask` in every file of the package that imported it, which is how the planning checks put scripted answers in place of Jev and the planner. |
 
 **Rule tests** (since version 0.21.0)
 
@@ -50,15 +56,21 @@ The seven rules are: real sizes, stays local, undo restores, stays editable, say
    V12_BPY=bvenv/bin/python bvenv/bin/python tests/run_all.py mytag v12_assistant "add_bevel,mesh_operation extrude top"
    ```
 
-3. The two planning checks take the add-on's path:
+3. The two planning checks take the add-on's folder (or an old version's `.py` file):
 
    ```
-   bvenv/bin/python tests/route_probe.py v12_assistant.py
-   bvenv/bin/python tests/plan_probe.py v12_assistant.py
+   bvenv/bin/python tests/route_probe.py v12_assistant
+   bvenv/bin/python tests/plan_probe.py v12_assistant
+   ```
+
+4. To compare with an earlier single-file version, copy it into the top folder under another name (for example `v12_022.py`, from the commit for 0.22.0) and give that name to `run_all.py`:
+
+   ```
+   V12_BPY=bvenv/bin/python bvenv/bin/python tests/run_all.py old022 v12_022
    ```
 
 `V12_BPY` is the Python that has `bpy`. Without it, the scripts use the Python that runs them.
 
-## Expected results for 0.22.0
+## Expected results for 0.22.0 and 0.23.0
 
-73 cases. Real sizes: 60 pass, 13 fail, all 13 on the unevenly scaled scene, where Blender can't keep one width right in every direction; V12 says so in its result. Every other rule passes wherever it applies.
+The same for both: 0.23.0 split the add-on into files without changing what it does, and every case gives the same result on both versions. 73 cases. Real sizes: 60 pass, 13 fail, all 13 on the unevenly scaled scene, where Blender can't keep one width right in every direction; V12 says so in its result. Every other rule passes wherever it applies.

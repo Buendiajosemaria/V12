@@ -5,3 +5,6 @@ tests/out/
 tests/census.json
 tests/trials.json
 __pycache__/
+
+# install zips made by build_zip.py
+dist/

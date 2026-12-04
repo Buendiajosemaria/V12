@@ -1,8 +1,9 @@
 """End-to-end planning of an edit step with a scripted Jev and planner: routing -> part/area ->
 operation choice -> values -> gate -> run."""
-import bpy, sys, json, importlib.util
-spec = importlib.util.spec_from_file_location("v12", sys.argv[1])
-m = importlib.util.module_from_spec(spec); sys.modules["v12"] = m; spec.loader.exec_module(m)
+import bpy, os, sys, json
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import addon
+m = addon.load(sys.argv[1])   # the add-on: its package folder, or a single .py file
 m.register()
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 0.5)); bpy.context.object.name = "Box"
@@ -32,7 +33,8 @@ def fake_llm(cfg, system, user, schema, usage=None, images=None, hard=False):
         print("   planner saw:", [l for l in user.splitlines() if l.startswith("- ")][:3])
         return {"TRANSFORM_OT_translate.value": [0, 0, 0.2], "made_up": 3}
     return {}
-m.jev_ask, m.llm_json = fake_jev, fake_llm
+m.patch("jev_ask", fake_jev)
+m.patch("llm_json", fake_llm)
 cfg = {"reject": 0.5, "auto": 0.9}
 scene = m.scene_snapshot()
 plan = m.route_steps(cfg, "Extrude the top of Box 20 cm upward", ["Extrude the top of Box 20 cm upward"], scene, lambda *_: None, {})

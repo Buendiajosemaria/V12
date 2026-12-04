@@ -26,7 +26,8 @@ from mathutils import Matrix, Quaternion, Vector
 args_ = [a for a in sys.argv[1:]]
 CASE_ID = args_[0]
 MOD = args_[1] if len(args_) > 1 else "v12_assistant"
-V = importlib.import_module(MOD)
+import addon
+V = addon.load(MOD)   # the package, or a single-file version under another name
 import cases as C
 V.register()
 
