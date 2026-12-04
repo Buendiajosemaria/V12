@@ -17,7 +17,7 @@
 <main id="main">
 
 <div class="page-head"><h1>Install and use</h1>
-<p class="lede">V12 is one file, installed like any Blender add-on. It needs a free program to run the planner, and a key for Jev.</p></div>
+<p class="lede">V12 is installed like any Blender add-on, from a zip file. It needs a free program to run the planner, and a key for Jev.</p></div>
 <div class="col"><h2>What's needed</h2></div>
 <div class="table-wrap"><table>
 <thead><tr><th scope="col">Part</th><th scope="col">What's needed</th></tr></thead>
@@ -33,14 +33,14 @@
 </div>
 <ol class="path">
 <li><div><b>Get the planner model</b>Install Ollama, then open a Command Prompt window and type <code>ollama pull qwen3.8:27b</code>. Leave Ollama running.</div></li>
-<li><div><b>Download V12</b>Download <a data-repo="/blob/main/v12_assistant.py" href="#"><code>v12_assistant.py</code></a> from the repository (the download button is at the top right of the file view).</div></li>
-<li><div><b>Install it in Blender</b>In Blender, open Edit, then Preferences, then Add-ons. Click the small arrow at the top right, choose Install from Disk, pick <code>v12_assistant.py</code>, and tick the box to turn it on.</div></li>
+<li><div><b>Download V12</b>Download <a href="downloads/v12_assistant-0.23.0.zip"><code>v12_assistant-0.23.0.zip</code></a>. Leave it zipped: Blender opens it itself.</div></li>
+<li><div><b>Install it in Blender</b>In Blender, open Edit, then Preferences, then Add-ons. Click the small arrow at the top right, choose Install from Disk, pick the zip file, and tick the box to turn it on. If an earlier V12 is installed as a single <code>.py</code> file, untick that one first, so only one V12 panel appears.</div></li>
 <li><div><b>Add the Jev key</b>Open V12's preferences in the same list, paste the Jev key, and check that the model name matches the one pulled in Ollama.</div></li>
 <li><div><b>Open the panel</b>In the 3D view, press N and open the V12 tab.</div></li>
 <li><div><b>Test connections</b>Press Test connections. It loads the planner with a tiny real request, reports its speed and how much of it fits on the graphics card, suggests the strongest model that fits, checks each library, and makes one Jev call.</div></li>
 </ol>
 <div class="col">
-<p class="note">Each version is installed under its own file name, so its preferences start fresh: paste the Jev key again after installing a new version.</p>
+<p class="note">From 0.23.0 on, every version installs under the same name, <code>v12_assistant</code>, and replaces the one before. If the Jev key is gone after an update, paste it again.</p>
 
 <h2>Using the panel</h2>
 </div>
@@ -65,7 +65,7 @@
 </main>
 <footer><div class="foot">
 <p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
-<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.23.0 (4 December 2026). Where something hasn't been tested, the page says so.</p>
 </div></footer>
 <script src="site.js"></script>
 </body>

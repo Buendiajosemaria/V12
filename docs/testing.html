@@ -56,9 +56,10 @@
 <tr><th scope="row">0.21.0</th><td class="num">52</td><td class="num">44 of 52</td><td class="num">29 of 29</td><td class="num">-</td><td class="num">all pass</td></tr>
 <tr><th scope="row">0.21.1</th><td class="num">59</td><td class="num">51 of 59</td><td class="num">34 of 34</td><td class="num">4 of 4</td><td class="num">all pass</td></tr>
 <tr><th scope="row">0.22.0</th><td class="num">73</td><td class="num">60 of 73</td><td class="num">40 of 40</td><td class="num">6 of 6</td><td class="num">all pass</td></tr>
+<tr><th scope="row">0.23.0, split into files</th><td class="num">73</td><td class="num">60 of 73</td><td class="num">40 of 40</td><td class="num">6 of 6</td><td class="num">all pass</td></tr>
 </tbody></table></div>
 <div class="col">
-<p>"Says when nothing happened" and "goes the way asked" only apply to some cases, so they count fewer. The real-size cases that still fail are all on the unevenly stretched scene. Blender holds a bevel's width or a thickness as one number in the model's own units, so on a model stretched differently in each direction it can't be right in every direction at once. V12 says so in its result.</p>
+<p>"Says when nothing happened" and "goes the way asked" only apply to some cases, so they count fewer. For 0.23.0 every case was also compared with 0.22.0 one by one, and all 73 came out the same. The real-size cases that still fail are all on the unevenly stretched scene. Blender holds a bevel's width or a thickness as one number in the model's own units, so on a model stretched differently in each direction it can't be right in every direction at once. V12 says so in its result.</p>
 <p>The rules found real bugs on the first run: sizes 100 times too small in centimetre scenes, an imported model moved 16 metres off, steps that claimed success when nothing had changed, and a second cloth step that crashed.</p>
 
 <h2>A census of Blender's commands</h2>
@@ -86,7 +87,7 @@
 </main>
 <footer><div class="foot">
 <p>V12 is a Blender add-on by José Ortega, released under the GNU General Public License v3. The code and every version of it are in the <a data-repo="" href="#">repository</a>.</p>
-<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.22.0 (28 November 2026). Where something hasn't been tested, the page says so.</p>
+<p>The numbers on these pages come from real runs and from V12's own tests, up to version 0.23.0 (4 December 2026). Where something hasn't been tested, the page says so.</p>
 </div></footer>
 <script src="site.js"></script>
 </body>
